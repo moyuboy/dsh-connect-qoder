@@ -52,6 +52,11 @@ export interface QoderChatTemplate {
   /** 上游透传参数袋（含 `reasoning_effort`）。 */
   parameters?: Record<string, unknown>
   messages: unknown[]
+  /**
+   * 工具声明（OpenAI `function` 形状）。模板里默认不出现，只有调用方带 tools 时才赋值；
+   * 出门前会过一次 `scrubOutgoingBody`，见 `outgoing-scrub.ts`。
+   */
+  tools?: unknown[]
   business: {
     id: string
     name: string

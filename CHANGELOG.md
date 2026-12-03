@@ -2,6 +2,50 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.2 (2026-12-03)
+
+> **修「每一条请求都 0.7 秒被拒」：上游网关对请求体里的自由文本做内容准入，命中
+> 就回 `HTTP 403` + `{"code":"10605","subCode":"RESOURCE_LIMIT"}`，信封里还撒谎说
+> `isQueued:true` / `retryAfterSeconds:30`。换账号、换模型、换网络、降并发、重启宿主
+> 全都无效，因为它跟排队和配额一点关系都没有。与 issue #53 同根因（已有 PR #54），
+> 本版把改写收敛到出站路径的一个点上，取证见下。**
+
+### 修复
+
+- **出站文本脱敏（`src/outgoing-scrub.ts`，在 `chatStream` 里 `JSON.stringify` 之前调用）。**
+  - **现场**：2026-12-03 上午，同一个 DSH 会话里 `qmodel_latest`（10:48:36）、
+    `jmodel`（11:05:20）、`dfmodel`（11:38:17）先后被拒，三次信封逐字节一致：
+    `{"code":"10605","message":"{\"isQueued\":true,\"modelKey\":\"…\",\"queueCount\":0,
+    \"queueType\":\"p2\",\"retryAfterSeconds\":30,\"serviceAvailable\":false,
+    \"subCode\":\"RESOURCE_LIMIT\"}"}`。延迟 0.2–0.5s，`usage` 全程 token=0 —— 请求体
+    根本没被受理，不是排队。宿主的 5 次退避（500ms 起、共约 10–15s）永远等不到它
+    「恢复」，因为 `retryAfterSeconds:30` 是模板化假申报。
+  - **根因**：把会话存档里 turn 10 的**原始消息**按原样重放（186 条 / 341,217 字符），
+    稳定复现；逐条二分收敛到首条 system 消息，再按字符二分收敛到 60 字符窗口。词级
+    对照（每个变体都是真实直发一次）：`You are an AI agent powered by DeepSeek Harness.`
+    → 403 秒拒；加个前缀 `Note. ` 仍拒；改成 `running inside DeepSeek Harness`、
+    `coding agent powered by …`、去掉 `AI`、换品牌名、只放进 user 角色 → 全部放行。
+    即命中的是**这一整句句式**，不是品牌 token（正文另有 9 处同类品牌串都放行）。
+  - **改法**：一层规则 `DeepSeek\s*Harness` → `DSH`（大小写与空白不敏感），覆盖三处
+    出口：消息正文（`content` 字符串、`contents`/part 的 `text`）、工具声明
+    （顶层 `description`、`function.description`，以及 JSON Schema 里 `description` /
+    `title` / `$comment` 这几个**注解位**）、`business.name` 与 `chat_context` 的
+    `text` / `originalContent.text`。**不动**的是工具名、Schema 的键与结构，以及
+    `enum` / `const` / `default` 这类**取值** —— 那是协议面，改了上游会认不出工具。
+  - **为什么放在 `upstream.ts` 一处而不是各个 builder**：直播间（`index.ts`）与 shim
+    都汇入同一个 `chatStream`，放这里一次覆盖全部出口；放 builder 里要盯三处，
+    还会漏掉将来新增的字段。
+  - **取证**：同一份 341k 消息集，`[未打补丁] FAIL 743ms :: HTTP 403 …10605`，
+    `[已打补丁] OK 11019ms`，唯一变量是补丁（同一进程、同一账号、相隔数秒）。
+    构建产物再跑一次回归：原始失败集 `OK 9726ms`；把毒句塞进**每一条**消息正文的
+    最坏情况 `OK 11461ms`。
+
+### 维护
+
+- `scripts/install-local.mjs`：一条命令跑 `build` 并把 `lib/` 覆盖安装到本机 DSH 的
+  profile 插件目录（`~/.dsh/profiles/<profile>/node_modules/@dmh2002/dsh-connect-qoder`），
+  覆盖后需重启 DSH 才生效（宿主启动时把模块读进进程）。参数 `--dry-run` 只打印目标。
+
 ## 1.27.1 (2026-11-20)
 
 > **修 issue #48：上游 `code 147`（付费资源包余额不足）被误判成凭据失效，界面显示

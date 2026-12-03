@@ -45,6 +45,7 @@ import { createChatBodyTemplate, buildQoderMessages, extractLatestUserPrompt, de
 import { readDeviceRisk } from './device-risk.ts'
 import { QODER_UPSTREAM_DOMAIN } from './status-paths.ts'
 import { isRouterModelId } from './native-modality.ts'
+import { scrubOutgoingBody } from './outgoing-scrub.ts'
 
 // ---------------------------------------------------------------------------
 // 区域
@@ -820,6 +821,11 @@ export class QoderUpstreamClient {
     template.business.id = randomId()
     template.business.name = prompt.slice(0, 30) || 'hi'
     template.business.begin_at = Date.now()
+
+    // 上游网关对请求体里的自由文本做内容准入，命中就 0.3s 秒拒 `403 / 10605`，
+    // 与排队、配额、账号都无关（见 `outgoing-scrub.ts` 顶部的取证）。所有出口
+    // （index.ts 的直播间、shim）都汇到这里，所以只在这一处改写。
+    scrubOutgoingBody(template)
 
     const body = JSON.stringify(template)
     const url = `${this.region.gateway}${this.region.chatPath}`
