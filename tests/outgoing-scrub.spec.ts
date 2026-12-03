@@ -114,3 +114,79 @@ describe('scrubOutgoingBody', () => {
     expect(body.messages).not.toBe(incoming)
   })
 })
+
+/**
+ * 不变量：**凡是会走进请求体的字符串，出门前都不再含被拒全名**。
+ *
+ * 上面的用例逐字段钉的是已知出口（消息、工具描述、`business.name`、`chat_context`）；
+ * 这一条换了个方向——把模板里**每一个字符串叶子**都弄脏，再要求整份 JSON 一个都不剩。
+ * 后者挡的是「上游加了字段、我们忘了加覆盖」：新字段只要有字符串叶子，就会自动落进
+ * 这条断言，而不是等某天线上复现一次每轮 502。
+ *
+ * 「一个都不剩」有个例外：协议面字段（`request_id`、`chat_task`、`model_config.key`、
+ * `session_type` …）在产线里只放 ID / 枚举常量，从来不含自由文本，脱敏也不该去动它们
+ * （改了上游认不出这次请求）。所以断言写成「脏字符串只允许出现在这份协议面白名单的
+ * 路径上」——白名单之外的字段一旦残留，就是漏了覆盖。
+ */
+describe('出站不变量：整份请求体里不剩被拒全名', () => {
+  const POISON = 'DeepSeek Harness'
+
+  /** 深度遍历：把遇到的每个字符串叶子改成「脏的」（数组、对象、嵌套都覆盖）。 */
+  function poisonEveryString(value: unknown): unknown {
+    if (typeof value === 'string') return `前缀 ${value} 后缀 ${POISON} 更多`
+    if (Array.isArray(value)) return value.map(poisonEveryString)
+    if (value !== null && typeof value === 'object') {
+      const out: Record<string, unknown> = {}
+      for (const [key, inner] of Object.entries(value as Record<string, unknown>)) out[key] = poisonEveryString(inner)
+      return out
+    }
+    return value
+  }
+
+  /** 收集仍然含脏内容的字符串路径（`a.b[0].c` 形式）。 */
+  function dirtyPaths(value: unknown, path = ''): string[] {
+    if (typeof value === 'string') return value.includes(POISON) ? [path] : []
+    if (Array.isArray(value)) return value.flatMap((inner, index) => dirtyPaths(inner, `${path}[${index}]`))
+    if (value !== null && typeof value === 'object') {
+      return Object.entries(value as Record<string, unknown>).flatMap(([key, inner]) => dirtyPaths(inner, path === '' ? key : `${path}.${key}`))
+    }
+    return []
+  }
+
+  /** 协议面：产线只放 ID / 枚举常量，脱敏不动（白名单外的残留一律算漏覆盖）。 */
+  const PROTOCOL_PATHS = new Set([
+    'request_id',
+    'request_set_id',
+    'chat_record_id',
+    'chat_task',
+    'session_id',
+    'version',
+    'aliyun_user_type',
+    'session_type',
+    'agent_id',
+    'task_id',
+    'model_config.key',
+    'model_config.source',
+    'chat_context.extra.modelConfig.key',
+    'chat_context.extra.originalContent.type',
+    'chat_context.text.type',
+    'business.id',
+  ])
+
+  it('脏内容只允许残留在协议面字段上，自由文本出口一个都不剩', () => {
+    const base = createChatBodyTemplate() as unknown as Record<string, unknown>
+    const body = poisonEveryString(base) as typeof base
+    body.messages = [{ role: 'system', content: `You are an AI agent powered by ${POISON}.` }]
+    body.tools = [{ type: 'function', function: { name: 'read_file', description: `读取 ${POISON} 工作区` } }]
+
+    scrubOutgoingBody(body as never)
+
+    const leftover = dirtyPaths(body).filter(path => !PROTOCOL_PATHS.has(path))
+    expect(leftover).toEqual([])
+    // 顺带守住「不是把整份请求体清空换来的干净」：工具名这个协议面必须原样还在，
+    // 消息正文与工具描述这两个**自由文本出口**必须干净。
+    expect(JSON.stringify(body)).toContain('read_file')
+    expect(JSON.stringify(body)).toContain('You are an AI agent powered by DSH.')
+    expect(JSON.stringify(body)).toContain('读取 DSH 工作区')
+  })
+})

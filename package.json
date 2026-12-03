@@ -72,6 +72,7 @@
     "install:local": "node scripts/install-local.mjs",
     "probe:vault": "node scripts/dump-vault.mjs",
     "probe:cache": "node scripts/probe-cache-usage.mjs",
+    "probe:admission": "node scripts/probe-admission.mjs",
     "fixture:host-classifier": "node scripts/extract-host-classifier.mjs",
     "fixture:pi-ai-modern": "npm install --prefix tests/fixtures/pi-ai-modern --no-audit --no-fund",
     "preview:client": "vitest run --config scripts/vitest.preview.config.ts"
