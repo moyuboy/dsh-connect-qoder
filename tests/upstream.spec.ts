@@ -15,6 +15,7 @@ import {
   retryAfterMsOfHeader,
   isQoderUpstreamError,
   upstreamUnavailableOf,
+  contentAdmissionOf,
   QoderUpstreamError,
   QoderUpstreamClient,
   QODER_REGIONS,
@@ -1091,6 +1092,24 @@ describe('真路径按业务码分类（六个调用点逐一钉住）', () => {
     expect(error.code).toBe('110')
   })
 
+  it('chatStream：内容准入那种 403+10605 要把话说清（别让人去换账号、等 30 秒）', async () => {
+    // 1.27.2 现场信封原样。kind 仍是 transient（宿主据此重试，行为不变），
+    // 变的只是**文案**：以前用户只看到「上游报了个 4xx」，于是把能试的都试了
+    // 一遍；这里至少把「不是排队、不是配额」和定位工具指到位。
+    const ADMISSION = JSON.stringify({
+      code: '10605',
+      message: JSON.stringify({
+        isQueued: true, modelKey: 'dfmodel', queueCount: 0, queueType: 'p2',
+        retryAfterSeconds: 30, serviceAvailable: false, subCode: 'RESOURCE_LIMIT', waitTime: 30,
+      }),
+    })
+    const client = failingStub(u => u.includes('/sse/') || u.includes('chat'), 403, ADMISSION)
+    const error = await thrown(() => client.chatStream('pt-any', 'dfmodel', [{ role: 'user', content: 'hi' }], { onDelta: () => {} }))
+    expect(error.kind).toBe('transient')
+    expect(error.message).toContain('内容准入')
+    expect(error.message).toContain('probe:admission')
+  })
+
   it('真被拒的那一侧不能被改坏：401 + 字符串码 TOKEN_EXPIRE 仍判 auth', async () => {
     // 官方码表里没有 TOKEN_EXPIRE 这个码：businessCodeOf 取得到值但
     // classifyBusinessCode 认不出 → 回落 HTTP 状态 → auth。这条是「修复不能
@@ -1661,6 +1680,34 @@ describe('issue #26：排队信封（message 是对象的那种）', () => {
     })
     expect(retryAfterMsOf(detail)).toBe(5000)
     expect(queueOf(detail)?.isQueued).toBe(true)
+  })
+
+  it('contentAdmissionOf 认出发内容准入的那一种 10605（1.27.2 现场信封）', () => {
+    // 现场原样（三个模型、两次不同时间，信封逐字一致）：403 + 10605 +
+    // serviceAvailable:false + queueCount:0，0.2–0.5s 返回、usage 全 0。
+    const admission = queueOf(JSON.stringify({
+      code: '10605',
+      message: JSON.stringify({
+        isQueued: true,
+        modelKey: 'dfmodel',
+        queueCount: 0,
+        queueType: 'p2',
+        retryAfterSeconds: 30,
+        serviceAvailable: false,
+        subCode: 'RESOURCE_LIMIT',
+        waitTime: 30,
+      }),
+    }))
+    expect(contentAdmissionOf(403, '10605', admission)).toBe(true)
+
+    // 真排队（有人头、服务可用）不能被认成准入，否则提示会把用户指错方向。
+    expect(contentAdmissionOf(403, '10605', queueOf(QUEUE_ENVELOPE))).toBe(false)
+    // 配额（业务码 110）、别的状态码、读不出排队证据，都不是准入。
+    expect(contentAdmissionOf(403, '110', admission)).toBe(false)
+    expect(contentAdmissionOf(400, '10605', admission)).toBe(false)
+    expect(contentAdmissionOf(403, '10605', undefined)).toBe(false)
+    // 上游只说了 isQueued、没提 serviceAvailable ⇒ 不推断（不冤枉排队）。
+    expect(contentAdmissionOf(403, '10605', queueOf('{"isQueued":true,"queueCount":0,"retryAfterSeconds":30}'))).toBe(false)
   })
 
   it('SSE 信封路径把排队证据带在错误上（parseStreamDelta）', () => {

@@ -864,16 +864,23 @@ export class QoderUpstreamClient {
       // 用 classifyFailure 而不是 classifyHttpStatus：chat 面的「当日用量用尽」
       // 就是从这里进来的（实测 HTTP 403 + body `{"code":"110",…}`），只看状态会
       // 把它判成凭据被拒，进而把好的账号永久踢出池。
+      const businessCode = deepestBusinessCode(errText)
+      const queue = queueOf(errText)
+      // 内容准入的信封与排队长得一样（都是 403 + 10605），但它的三个字段全在撒谎。
+      // 认出来就当场说清楚，省掉「换账号 / 等 30 秒 / 重启宿主」那一圈弯路（1.27.2）。
+      const admissionHint = contentAdmissionOf(resp.status, businessCode, queue)
+        ? '（上游内容准入：请求体里的自由文本被拒，与排队、配额、账号、网络都无关；用 `pnpm probe:admission --bisect` 定位片段）'
+        : ''
       throw new QoderUpstreamError(
         classifyFailure(resp.status, errText),
-        `聊天请求失败: HTTP ${resp.status} ${truncate(errText, 300)}`,
+        `聊天请求失败: HTTP ${resp.status} ${truncate(errText, 300)}${admissionHint}`,
         resp.status,
-        deepestBusinessCode(errText),
+        businessCode,
         // 上游申报的重试间隔（issue #24）：`10605 / RESOURCE_LIMIT` 就走这条
         // 路径进来，以前读到即丢，用户只看到「上游报了个 4xx」。
         retryAfterMsOf(errText) ?? retryAfterMsOfHeader(resp.headers.get('retry-after')),
         // issue #26：排队证据（`isQueued`）与重试间隔在同一个信封里，一并带出。
-        queueOf(errText),
+        queue,
       )
     }
     if (!resp.body) {
@@ -1787,6 +1794,30 @@ export function upstreamUnavailableOf(queue: QoderQueueState | undefined): boole
   if (queue === undefined) return false
   if (queue.isQueued !== true) return false
   return queue.serviceAvailable === false
+}
+
+/**
+ * 这次失败是不是**内容准入**（而不是排队 / 配额 / 网络）？命中时给一句可操作的提示。
+ *
+ * 判据来自 1.27.2 的现场（三个模型、两次不同时间、信封逐字一致）：
+ * `HTTP 403` + 业务码 `10605` + `serviceAvailable:false` + `queueCount:0`。
+ * 排队会 `serviceAvailable:true` 且 `queueCount` 非零；配额是业务码 `110`。
+ *
+ * 为什么值得单独认一次：这个信封自身不会说「哪个词被拦」，而它的三个字段全在撒谎
+ * （`isQueued:true` 骗人、`retryAfterSeconds:30` 是模板值），读者只看到「上游报了个
+ * 4xx」就会去换账号、等 30 秒、重启宿主——1.27.2 之前我们就是这么绕了一圈。
+ * 认出来之后，提示直接指向 `pnpm probe:admission --bisect`，把下一次定位从
+ * 40 多次请求压到几次。
+ */
+export function contentAdmissionOf(
+  status: number | undefined,
+  businessCode: string | undefined,
+  queue: QoderQueueState | undefined,
+): boolean {
+  if (status !== 403) return false
+  if (businessCode !== '10605') return false
+  if (queue === undefined) return false
+  return queue.isQueued === true && queue.serviceAvailable === false && (queue.queueCount ?? 0) === 0
 }
 
 /**
