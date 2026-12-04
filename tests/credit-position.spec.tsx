@@ -842,15 +842,18 @@ describe('面板表格不会被长文案撑开（issue #34）', () => {
     // 列宽只认声明，新加的那一列如果没写宽度，它会与账号列平分剩下的像素 ——
     // 一个永远只有四位数的数字换掉半格账号名。
     const cells = rulesMentioning('dsm-qoder-composer-panel-dedicated').join(';')
-    expect(cells, '专属列没定宽').toContain('width:56px')
+    expect(cells, '专属列没定宽').toContain('width:72px')
+    // 表头是上游的话（「QBot 专属积分」7 个字），11px 下 56px 放不住 —— 2026-12-04
+    // 用户实拍截成「QBot 专…」。所以表头比正文小一档：72px + 10px 才装得下。
+    expect(cells, '表头没降字号').toContain('font-size:10px')
     // 它没有单独再写 overflow/ellipsis：那三条由面板数字格那条规则统一给
     // （两个类名总在同一格子上），重复声明只会让两处宽度打架。
     const num = rulesMentioning('dsm-qoder-composer-panel-num').join(';')
     expect(num).toContain('overflow:hidden')
     expect(num).toContain('text-overflow:ellipsis')
-    // 浮层加宽那一条必须存在，否则多一列时账号名被压扁（56px 正好是这一列的预算）。
+    // 浮层加宽那一条必须存在，否则多一列时账号名被压扁（72px 正好是这一列的预算）。
     const wide = rulesMentioning('dsm-qoder-composer-panel-wide').join(';')
-    expect(wide, '没有加宽浮层').toContain('304px')
+    expect(wide, '没有加宽浮层').toContain('320px')
   })
 
   it('状态文案可以折行 —— 它继承的 nowrap 正是根因', () => {
