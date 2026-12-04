@@ -11,6 +11,21 @@
 
 ### 修复
 
+- **改成「本地 tarball」安装：profile 的 spec 指向我们自己打的 tgz，不再指向 npm。**
+  - 用法：`pnpm run pack:local`（构建 + 打包 `dist/<name>-<version>-<时间戳>.tgz`，
+    只留最近 3 个），然后用 `plugin_manager` `install_bundle`、`target` 填脚本打印的
+    `file:D:/…​.tgz`。装完的 spec 是 `file:`，管理器按 spec 重装装的也是这份 ——
+    npm 上的 1.27.1 拉不回来了。
+  - **为什么不直接把仓库目录装进去**（DSH 文档里 `install_bundle` 传目录会装成
+    `link:`）：本插件的 peer（`@deepseek-ai/dsh-llm`、`dsh-llm-pi-ai` 等）必须由
+    profile 解析，联接后 Node 会从仓库自己的 `node_modules` 解析，拿到开发树里另一份
+    `@deepseek-ai/dsh-llm`，激活当场失败：
+    `failed to import: SyntaxError: The requested module '@deepseek-ai/dsh-llm' does not
+    provide an export named 'assertUsableApiKey'`（pnpm 装的时候已警告 linked in
+    dependency 不会解析 target 的 peer）。`file:` 走解包 + profile 解析 peer，布局与
+    npm 安装一致，实测 `application: applied`。
+  - 时间戳进 tarball 文件名是必要的：内容变了路径就得变，否则 pnpm 拿旧完整性哈希
+    对不上，会变成一次难查的安装失败。
 - **`install:local` 把装进去的 `package.json` version 对齐到 profile 声明的精确
   spec（当前 `1.27.1`），构建版本改写进包内 `.local-build.json`。**
   - 根因不是「装错了地方」，而是**两边 version 不一致**：profile 的

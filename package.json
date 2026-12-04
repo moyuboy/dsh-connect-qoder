@@ -70,6 +70,7 @@
     "check": "pnpm run typecheck && pnpm run test && pnpm run build",
     "probe:cosy": "node scripts/probe-cosy.mjs",
     "install:local": "node scripts/install-local.mjs",
+    "pack:local": "node scripts/pack-local.mjs",
     "verify:installed": "node scripts/verify-installed.mjs",
     "probe:vault": "node scripts/dump-vault.mjs",
     "probe:cache": "node scripts/probe-cache-usage.mjs",
