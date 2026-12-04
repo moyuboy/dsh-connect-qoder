@@ -2437,6 +2437,9 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         // 这个时刻是谁给的（issue #32）：上游申报 vs 签到快照推的，卡片要分开说。
         ...probe?.retrySource === undefined ? {} : { retrySource: probe.retrySource },
         ...usage === undefined ? {} : { credits: creditsOf(usage).total },
+        // 组成（2026-12-04）：同一个 `creditsOf` 的拆包结果，免费带下来。只有真读到
+        // usage 的行才有 —— 缺席表示「这个号这次没读成」，界面就不画组成行。
+        ...usage === undefined ? {} : { creditPackages: creditsOf(usage).packages },
         // 专属积分包（issue #38）：**逐号各读自己那一份**。这张表本来就为每个号
         // 付了一次 usage 读数，所以多带这一个字段不增加任何上游调用 —— 而把它
         // 挂在区域级文档上就只能显示「读那份文档的那个号」的包，别的行全是错的。

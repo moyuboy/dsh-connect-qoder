@@ -949,7 +949,7 @@ export const QODER_COMPOSER_CSS = `
 .dsm-qoder-composer-credits-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#5686fe);outline-offset:1px}
 .dsm-qoder-composer-panel{
   position:fixed;z-index:1100;box-sizing:border-box;
-  width:min(248px,calc(100vw - 24px));padding:12px;
+  width:min(280px,calc(100vw - 24px));padding:12px;
   border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.28));
   border-radius:var(--dsw-radius-lg,14px);
   background:var(--dsw-specific-menu,Canvas);
@@ -964,7 +964,7 @@ export const QODER_COMPOSER_CSS = `
    clamp 的上限照旧是视口：窄屏上它仍然是「不超出窗口」，只是少了 72px 可用宽。
    304 → 320 是 2026-12-04 随表头放宽一起调的：专属列 56→72 多花 16px，账号列
    保持原宽度不缩水，否则「moyuboy's Org2」这类名字会开始走省略号。 */
-.dsm-qoder-composer-panel-wide{width:min(320px,calc(100vw - 24px))}
+.dsm-qoder-composer-panel-wide{width:min(352px,calc(100vw - 24px))}
 .dsm-qoder-composer-panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 /* nowrap 不是洁癖：页头是一个标题加一颗 11px 的控件挤在约 250px 的浮层里，
    设置按钮一进来，标题当场折成两行（workbuddy 在真机 Desktop 上量到过
@@ -1071,11 +1071,27 @@ export const QODER_COMPOSER_CSS = `
    三四位数的数字，反而更难读。
    64px 的来历是实测：Chrome、12px、tabular-nums 下「999,999」50.9px、
    「9,999,999」62px（最宽的一档），共用的 11px 表头「积分」/「Credits」更短。
+   96px 是 2026-12-04 加上「组成」第二行之后的预算：「基础 300 · 加量 1,459」这类
+   10px 小字约 90px，64px 放不下会把两行都截断；数字本身反而只占一半。
    overflow+ellipsis 是**兜底**：真出现十位数的余额时把它截断成省略号，而不是让它
    画到浮层外面去（issue 报的正是「跑到框外」）。 */
 .dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num,
 .dsm-qoder-composer-panel-table tbody td.dsm-qoder-composer-panel-num{
-  width:64px;overflow:hidden;text-overflow:ellipsis;
+  width:96px;overflow:hidden;text-overflow:ellipsis;
+}
+/* 表头这一格必须**显式**右对齐（2026-12-04 用户实拍「积分对齐不大对」）。
+   上面那条 thead th 是「1 类 + 2 元素」，比裸类名 .dsm-qoder-composer-panel-num
+   更具体 —— 于是数字右对齐、表头被重置成左对齐，表头「积分」停在列首，看着像
+   跑偏了半格。这里用同样的「指名 th」写法把 text-align 抢回来，特异性才够。 */
+.dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num{text-align:right}
+/* 「积分」数字下面那行组成（2026-12-04）。字号降到 10px、颜色退到三级：它解释
+   上面那个数，但不该与数字抢注意力。display:block 让它在数字下面另起一行（同一
+   个 td 里的文本节点 + 这个 span），右对齐跟着 td 的 text-align 走。
+   允许折行：多个包时「基础 300 · 加量 1,459」会超过 96px，折成两行也比截断好读
+   —— 这一行本来就是解释用的，截断等于没解释。 */
+.dsm-qoder-composer-panel-composition{
+  display:block;font-size:10px;line-height:14px;font-weight:400;
+  color:var(--dsw-alias-label-tertiary,GrayText);white-space:normal;
 }
 .dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num{padding-right:0}
 /* 专属积分那一列（issue #38）：72px，比「积分」宽一档（2026-12-04 由 56px 放宽）。

@@ -35,7 +35,7 @@ import { accountStateTone, accountStateColor } from './account-state.ts'
 import { QODER_COMPOSER_CSS } from './styles.ts'
 import { installPluginStyle } from './style-injector.ts'
 import { pollMinutesOf } from '../status-paths.ts'
-import type { QoderWebAccountCredit, QoderWebDedicatedPackage, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
+import type { QoderWebAccountCredit, QoderWebCreditPackage, QoderWebDedicatedPackage, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
 import type { QoderSettingsKey, Translate } from './locales.ts'
 
 /**
@@ -518,6 +518,44 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   }
 
   /**
+   * 「积分」这个数**由什么组成**（2026-12-04 用户口径：积分组成要显示下）。
+   *
+   * 数字是 `creditsOf` 的合计，拆开就是 `base`（订阅套餐的当月额度）/ `addon`
+   * （买的加量包）/ `org`（组织资源）。这三笔的性质不同：套餐每月清零、加量包
+   * 有自己的到期、组织额度跟着团队走 —— 只看一个合计数，用户无法判断「下个月
+   * 还能不能干活」。
+   *
+   * 画法：只列**还有余额**的那几笔（0 的那笔不占版面），用 `·` 连起来；悬停给
+   * 全量表（含 `剩余 / 总量`），因为「套餐 0 / 2000」与「这个号压根没有套餐」
+   * 是两件事，前者要让人看见它被用光了。
+   */
+  const compositionOf = (packages: readonly QoderWebCreditPackage[] | undefined): {
+    text: string
+    title: string
+  } | undefined => {
+    if (packages === undefined || packages.length === 0) return undefined
+    const label = (name: string): string => t(
+      name === 'base'
+        ? 'composer.pkgBase'
+        : name === 'addon'
+          ? 'composer.pkgAddon'
+          : name === 'org' ? 'composer.pkgOrg' : 'composer.pkgOther',
+    )
+    const live = packages.filter(entry => entry.remain > 0)
+    const shownPackages = live.length === 0 ? packages : live
+    return {
+      text: shownPackages.map(entry => `${label(entry.packageName)} ${formatCredits(entry.remain)}`).join(' · '),
+      title: packages
+        .map(entry => t('composer.pkgLine', {
+          name: label(entry.packageName),
+          remain: formatCredits(entry.remain),
+          size: formatCredits(entry.size),
+        }))
+        .join('\n'),
+    }
+  }
+
+  /**
    * 这一列表头的文字：优先**上游自己的话**（`title` 的当前语言那一侧）。
    *
    * 上游在 `displayLabels` 里已经给了「SOTA 专属积分 / SOTA Exclusive Credits」，
@@ -781,6 +819,18 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                             : null}
                           <td className="dsm-qoder-composer-panel-num">
                             {row.credits === undefined ? '—' : formatCredits(row.credits)}
+                            {/* 组成行在数字**下面**、同边右对齐：它解释上面那个数，
+                                所以跟着数字走，而不是另起一列去抢账号名的宽度。 */}
+                            {(composition => composition === undefined
+                              ? null
+                              : (
+                                <span
+                                  className="dsm-qoder-composer-panel-composition"
+                                  title={composition.title}
+                                >
+                                  {composition.text}
+                                </span>
+                                ))(compositionOf(row.creditPackages))}
                           </td>
                         </tr>
                       )

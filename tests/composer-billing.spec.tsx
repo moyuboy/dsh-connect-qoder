@@ -348,6 +348,55 @@ describe('composer 面板的专属积分列（issue #38）', () => {
     await view.unmount()
   })
 
+  it('「积分」数字下面显示组成：只列有余额的那几笔，悬停给全量', async () => {
+    const view = await openPanel({
+      table: [
+        {
+          id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 1759,
+          // 现场形状（2026-12-04，qwenwork-ag6mfg6f）：套餐 2000 已用尽，只剩加量包。
+          creditPackages: [
+            { packageName: 'base', remain: 0, size: 2000 },
+            { packageName: 'addon', remain: 1759, size: 3100 },
+          ],
+        },
+        {
+          id: 'b', accountName: 'acct-b', selected: false, current: false, credits: 1440,
+          creditPackages: [
+            { packageName: 'base', remain: 0, size: 2000 },
+            { packageName: 'addon', remain: 1440, size: 2400 },
+          ],
+        },
+      ],
+      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 1759 } },
+    })
+    // 数字仍在，组成另起一行（同一个格子里）。0 的那一笔不占版面。
+    expect(view.creditCells.get('acct-a')).toBe('1,759composer.pkgAddon 1,759')
+    expect(view.creditCells.get('acct-b')).toBe('1,440composer.pkgAddon 1,440')
+    const spans = Array.from(document.querySelectorAll('.dsm-qoder-composer-panel-composition'))
+    expect(spans).toHaveLength(2)
+    // 悬停给全量：被用光的套餐也要写出来（「0 / 2,000」与「没有这个包」是两件事）。
+    const title = spans[0]?.getAttribute('title') ?? ''
+    expect(title).toContain('composer.pkgBase')
+    expect(title).toContain('composer.pkgAddon')
+    expect(title).toContain('0')
+    expect(title).toContain('2,000')
+    expect(title).toContain('1,759')
+    expect(title).toContain('3,100')
+    await view.unmount()
+  })
+
+  it('旧宿主没有 creditPackages：不画组成行，数字照旧', async () => {
+    const view = await openPanel({
+      table: [
+        { id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 300 },
+      ],
+      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 300 } },
+    })
+    expect(view.creditCells.get('acct-a')).toBe('300')
+    expect(document.querySelectorAll('.dsm-qoder-composer-panel-composition')).toHaveLength(0)
+    await view.unmount()
+  })
+
   it('没有专属包：连表头都不多一格，浮层也不加宽（国内版形态）', async () => {
     const view = await openPanel({
       table: [

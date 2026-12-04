@@ -745,6 +745,15 @@ export interface QoderWebAccountCredit {
   selected: boolean
   credits?: number
   /**
+   * 这个数的**组成**（`creditsOf` 拆出来的原样：`base` / `addon` / `org` 各剩多少）。
+   *
+   * 面板把 `credits` 当一个总数显示，用户看不出「这 1,759 是套餐给的还是买的加量包」
+   * ——2026-12-04 的口径是「积分组成要显示下」，所以逐号把包带下来。
+   * **不额外发请求**：这张表本来就为每个号读了一次 usage，`creditsOf(usage).packages`
+   * 是同一份报文里的东西（与 `dedicated` 同一条理由）。
+   */
+  creditPackages?: readonly QoderWebCreditPackage[]
+  /**
    * Why this account cannot serve right now, or absent when nothing is wrong
    * (or nothing has been measured yet). The composer panel marks the row with
    * this so the user can see, before switching, that an account is

@@ -460,6 +460,13 @@ export const en = {
   // issue #43：多个包的用途不同、不能互换，主列只显示主包余额 + +N。
   // 悬停这一行只说「共几个包」，不再带合计数字 —— 合计不对应任何能花出去的额度。
   'composer.dedicatedMultiple': '{count} exclusive packages (see each balance below)',
+  // 「积分」数字下面那行组成的词表（2026-12-04）。bucket 名（base/addon/org）来自
+  // `creditsOf`，是稳定键；界面只负责把它翻成用户看得懂的两三个字。
+  'composer.pkgBase': 'Plan',
+  'composer.pkgAddon': 'Top-up',
+  'composer.pkgOrg': 'Org',
+  'composer.pkgOther': 'Other',
+  'composer.pkgLine': '{name}: {remain} left of {size}',
   'composer.credits': 'Credits',
   'composer.switchTo': 'Switch to {account}',
   'composer.noAccounts': 'No account in this region',
@@ -905,6 +912,11 @@ export const zh: Record<QoderSettingsKey, string> = {
   'composer.dedicatedExpires': '{time} 到期',
   // issue #43：不再写「合计剩余」——不同用途的包相加是个花不掉的数。
   'composer.dedicatedMultiple': '共 {count} 个专属包，各自余额见下',
+  'composer.pkgBase': '基础',
+  'composer.pkgAddon': '加量',
+  'composer.pkgOrg': '组织',
+  'composer.pkgOther': '其它',
+  'composer.pkgLine': '{name}：剩 {remain}（共 {size}）',
   'composer.credits': '积分',
   'composer.switchTo': '切换到 {account}',
   'composer.noAccounts': '该区域暂无账号',

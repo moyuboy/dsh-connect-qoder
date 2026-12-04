@@ -829,12 +829,23 @@ describe('面板表格不会被长文案撑开（issue #34）', () => {
 
   it('「积分」列定宽，且超长时截断而不是画到浮层外', () => {
     const cells = rulesMentioning('dsm-qoder-composer-panel-num').join(';')
-    expect(cells).toContain('width:64px')
+    // 96px：数字本身 64px 就够，多出来的是「组成」那一行（2026-12-04）。
+    expect(cells).toContain('width:96px')
     // 兜底：真出现十位数余额时截断成省略号，别溢出去。
     expect(cells).toContain('overflow:hidden')
     expect(cells).toContain('text-overflow:ellipsis')
     // 数字本身仍然不折行（定宽之后折行会把「1,234」拆成两行，比省略号更糟）。
     expect(rulesMentioning('dsm-qoder-composer-panel-num').join(';')).toContain('white-space:nowrap')
+  })
+
+  it('表头「积分」与数字同一侧对齐（2026-12-04 实拍：表头左对齐、数字右对齐）', () => {
+    // 根因是特异性：`thead th`（1 类 + 2 元素）压过裸类名 `.…-num`（1 类），
+    // 于是数字继承到右对齐、表头被重置成左对齐，两者差出半格。修法必须是
+    // 「指名 th」的规则，光在裸类名上改没有用 —— 所以这里直接盯选择器。
+    const rule = Array.from(QODER_COMPOSER_CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g))
+      .find(match => /thead th\.dsm-qoder-composer-panel-num/.test(match[1] ?? '')
+        && /text-align:right/.test(match[2] ?? ''))
+    expect(rule, '表头没有独立指名 th 的右对齐规则').toBeDefined()
   })
 
   it('专属积分那一列有定宽与截断兜底（issue #38，与「积分」列同一套判据）', () => {
@@ -853,7 +864,7 @@ describe('面板表格不会被长文案撑开（issue #34）', () => {
     expect(num).toContain('text-overflow:ellipsis')
     // 浮层加宽那一条必须存在，否则多一列时账号名被压扁（72px 正好是这一列的预算）。
     const wide = rulesMentioning('dsm-qoder-composer-panel-wide').join(';')
-    expect(wide, '没有加宽浮层').toContain('320px')
+    expect(wide, '没有加宽浮层').toContain('352px')
   })
 
   it('状态文案可以折行 —— 它继承的 nowrap 正是根因', () => {
