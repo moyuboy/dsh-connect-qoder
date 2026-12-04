@@ -64,6 +64,15 @@
 - `scripts/install-local.mjs`：一条命令跑 `build` 并把 `lib/` 覆盖安装到本机 DSH 的
   profile 插件目录（`~/.dsh/profiles/<profile>/node_modules/@dmh2002/dsh-connect-qoder`），
   覆盖后需重启 DSH 才生效（宿主启动时把模块读进进程）。参数 `--dry-run` 只打印目标。
+- `scripts/verify-installed.mjs`（`pnpm verify:installed`）：**确认磁盘上装着的就是本仓库
+  的构建产物**。加上它的原因是覆盖是静默发生的：2026-12-04 13:45 DSH 的插件管理器在一次
+  常规的「装/卸别的插件」里把 profile 里的 1.27.2 换回了 npm 上的 1.27.1（`lib/` 里
+  又只剩 `host-heartbeat-BrpIt64I.js`，`scrubOutgoingBody` 消失），而症状要到下一个请求
+  才暴露 —— 16:07 的 turn 18 第一条请求又被 10605 拒掉。同一份真实 system prompt
+  （7,727 字符，含被拦全名 3 处）直发三次即定性：`[未脱敏 1.27.1 · 原文] FAIL 424ms`、
+  `[已脱敏 1.27.2 · 原文] OK 952ms`、`[未脱敏 1.27.1 · 全名换成 DSH] OK 960ms`。
+  三条判据（版本号、`lib/` 文件名集合带内容哈希、产物里有实现标记）比看版本号可靠：
+  版本号会被手改，文件名对得上等价于字节对得上。
 
 ## 1.27.1 (2026-11-20)
 
