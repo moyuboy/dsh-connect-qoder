@@ -2,6 +2,33 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布（工具链）
+
+> **本地覆盖安装会被插件管理器按 profile 的 spec 静默换回 npm 上的旧版。**
+> 12/4 13:45 与 19:22 各发生一次：装的是本地构建的 1.27.2 / 1.27.5，几分钟后
+> profile 里又变成 1.27.1，出站脱敏与 QBot 过滤一起从磁盘上消失（症状：每轮请求
+> 又被 10605 拒；QBot 列重新出现且表头被截成「QBot 专…」）。
+
+### 修复
+
+- **`install:local` 把装进去的 `package.json` version 对齐到 profile 声明的精确
+  spec（当前 `1.27.1`），构建版本改写进包内 `.local-build.json`。**
+  - 根因不是「装错了地方」，而是**两边 version 不一致**：profile 的
+    `package.json` 钉着 `"@dmh2002/dsh-connect-qoder": "1.27.1"`，管理器按这条
+    spec 跑 `pnpm install` 时看到磁盘是 1.27.5，就直接从 npm 拉回 1.27.1
+    —— 覆盖是静默的，文件还在、版本号也合法，症状要等下一个请求才暴露。
+  - 让 version 与 spec 相等，等于让「漂移」不存在：管理器没有理由重装。真实身份
+    由 `.local-build.json`（`buildVersion` + `libFiles`）回答。
+  - 试过并放弃的另一条路：把 profile 的依赖改成 `file:./vendor/*.tgz` 指向本地
+    tarball。pnpm 11 在写 `pnpm-lock.yaml` 时 `EPERM`（DSH 进程持有该文件），
+    且一旦管理器改写回调 registry spec，tarball 直接失效 —— 不能指望它。
+- **`verify:installed` 判据同步改成四条**：spec 与磁盘 version 相等（不等就是
+  下一次 install 会翻车的信号）、`.local-build.json` 的构建版本与仓库一致、
+  `lib/` 文件名集合一致、实现标记在场。
+- 新增 `scripts/local-install-plan.mjs`（`exactVersionOf` / `installedVersionOf` /
+  `versionDrift`）与 `tests/local-install-plan.spec.ts`（5 条）：两个脚本共用同一套
+  决策，范围/标签/`file:` spec 一律退回构建版本（对齐没有意义）。
+
 ## 1.27.5 (2026-12-04)
 
 > **面板两处观感问题：表头与数字不在一条线上；积分只有一个总数，看不出组成。**

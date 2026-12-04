@@ -9,11 +9,15 @@
  * 症状要等到下一个请求才暴露。所以给一条能在 0.2 秒里回答「现在磁盘上是不是
  * 我改的那份」的命令。
  *
- * 判据（三条都要满足）：
- * 1. profile 里 `package.json` 的 version 与仓库一致；
- * 2. 仓库 `lib/` 里的每个文件名都能在 profile 的 `lib/` 里找到（构建产物 chunk
+ * 判据（四条都要满足）：
+ * 1. profile 的 `package.json` 声明的 spec 与磁盘上的 version 相等 —— 两者一旦
+ *    不等，管理器下一次 install 就会按 spec 把 npm 上的旧版拉回来（2026-12-04
+ *    19:22 就是这样把 1.27.5 换回 1.27.1 的）；
+ * 2. 包内 `.local-build.json` 记的构建版本与仓库一致（version 被对齐到 spec 之后，
+ *    「装的是哪一次构建」只能靠这个文件回答）；
+ * 3. 仓库 `lib/` 里的每个文件名都能在 profile 的 `lib/` 里找到（构建产物 chunk
  *    名带内容哈希，所以「文件名对得上」等价于「字节对得上」）；
- * 3. 关键实现标记在产物里（默认查 `scrubOutgoingBody`，可用 --expect 覆盖）。
+ * 4. 关键实现标记在产物里（默认查 `scrubOutgoingBody`，可用 --expect 覆盖）。
  *
  * 用法：
  *   node scripts/verify-installed.mjs                 # 默认 profile=desktop
@@ -27,6 +31,8 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
+
+import { versionDrift } from './local-install-plan.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
@@ -86,8 +92,35 @@ try {
 }
 
 const problems = []
-if (installedManifest.version !== repoManifest.version) {
-  problems.push(`版本不一致：仓库 ${repoManifest.version} ≠ profile ${installedManifest.version ?? '(无)'}`)
+
+// 判据 1：spec 与磁盘 version 相等。这条不是形式主义 —— 不等的那一天，管理器
+// 就会按 spec 重装，本地改动静默消失。
+const profileRoot = dirname(dirname(dirname(target)))
+let declaredSpec
+try {
+  const profileManifest = await readJson(join(profileRoot, 'package.json'), 'profile 的 package.json')
+  declaredSpec = profileManifest.dependencies?.[PKG_NAME] ?? profileManifest.devDependencies?.[PKG_NAME]
+} catch {
+  // 读不到 profile 清单就不做这条判定，交给下面的构建身份检查。
+}
+const drift = versionDrift(declaredSpec, installedManifest.version)
+if (drift !== null) {
+  problems.push(
+    `磁盘 version ${drift.diskVersion ?? '(无)'} ≠ profile 声明的 spec ${drift.declaredSpec}：管理器下一次 install 会按 spec 重装，本地改动会消失`,
+  )
+}
+
+// 判据 2：构建产物的真实身份。
+let buildInfo = null
+try {
+  buildInfo = JSON.parse(await readFile(join(target, '.local-build.json'), 'utf8'))
+} catch {
+  // 没有这个文件 = 装着的是 npm 原件（或旧脚本装的副本），下面报出来。
+}
+if (buildInfo === null) {
+  problems.push('包内没有 .local-build.json：装着的是 npm 原件或旧脚本装的副本，不是本仓库这次构建')
+} else if (buildInfo.buildVersion !== repoManifest.version) {
+  problems.push(`构建版本不一致：仓库 ${repoManifest.version} ≠ 装进去的 ${buildInfo.buildVersion}`)
 }
 
 const missing = repoNames.filter((name) => !installedNames.includes(name))
@@ -115,5 +148,7 @@ if (problems.length > 0) {
   process.exit(1)
 }
 
-console.log(`✓ ${profile} 里是 ${installedManifest.name}@${installedManifest.version}，与本仓库一致；标记 ${marker} 命中 ${markerHits.length} 个产物文件。`)
+console.log(
+  `✓ ${profile} 里是 ${installedManifest.name}@${installedManifest.version}（构建版本 ${buildInfo?.buildVersion ?? '(无记录)'}），与本仓库一致；标记 ${marker} 命中 ${markerHits.length} 个产物文件。`,
+)
 console.log('提示：磁盘一致不代表进程里已是这份 —— 装完之后没重启 DSH 的话，还得重启一次。')

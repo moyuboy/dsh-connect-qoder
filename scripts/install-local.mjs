@@ -9,6 +9,14 @@
  *    还是旧模块 —— 只改文件不重启，症状会一模一样，很容易误判成「补丁没用」。
  * 2. 只覆盖 `lib/`，不碰 profile 里的数据文件（`.qoder-*.json` 在 DSH 家目录，
  *    与插件目录无关）和 `cordis.patch.yml`（那是用户的配置）。
+ * 3. **装进去的 `package.json` version 会被改写成 profile 声明的 spec 版本**
+ *    （2026-12-04 补）。原因：profile 的 `package.json` 把本插件钉在
+ *    `"@dmh2002/dsh-connect-qoder": "1.27.1"`，插件管理器在启动或装卸别的插件时会
+ *    按这条 spec 重新 `pnpm install`；一旦磁盘上的 version 与 spec 不一致（我们
+ *    之前写成 1.27.2 / 1.27.5），那次 install 就会把 npm 上的 1.27.1 拉回来，脱敏与
+ *    QBot 过滤一起消失 —— 19:22 QBot 列复活就是这么来的。让两边 version 相等，
+ *    等于让「漂移」不存在，管理器也就没有理由重装。构建产物的真实版本记在包内的
+ *    `.local-build.json` 里，供 `pnpm verify:installed` 判真伪。
  *
  * 用法：
  *   node scripts/install-local.mjs               # 默认 profile=desktop
@@ -16,10 +24,12 @@
  *   node scripts/install-local.mjs --dry-run     # 只打印目标路径
  */
 
-import { cp, readdir, readFile, rm, stat } from 'node:fs/promises'
+import { cp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
+
+import { installedVersionOf } from './local-install-plan.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
@@ -96,7 +106,43 @@ for (const name of await readdir(join(target, 'lib'))) {
   await rm(stale, { recursive: true, force: true })
   removed += 1
 }
-// `package.json` 也要更，否则心跳里上报的还是旧版本号，排障时会看错。
-await cp(join(REPO_ROOT, 'package.json'), join(target, 'package.json'), { force: true })
-console.log(`已覆盖 lib/（清掉 ${removed} 个旧 chunk），package.json 更新到 ${JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8')).version}。`)
+// `package.json` 也要更，否则心跳里上报的还是旧版本号，排障时会看错。但 version
+// 必须与 profile 声明的 spec 相等，否则管理器下一次 install 就会把 npm 上的旧版
+// 拉回来覆盖（见文件头第 3 条）。
+const repoManifest = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8'))
+const profileRoot = dirname(dirname(dirname(target)))
+let declaredSpec
+try {
+  const profileManifest = JSON.parse(await readFile(join(profileRoot, 'package.json'), 'utf8'))
+  declaredSpec = profileManifest.dependencies?.[PKG_NAME] ?? profileManifest.devDependencies?.[PKG_NAME]
+} catch {
+  // profile 清单读不到就退回仓库版本：宁可版本不一致（verify 会报出来），也不要写坏文件。
+}
+const installedVersion = installedVersionOf(declaredSpec, repoManifest.version)
+await writeFile(
+  join(target, 'package.json'),
+  `${JSON.stringify({ ...repoManifest, version: installedVersion }, null, 2)}\n`,
+)
+// 构建产物的真实身份：verify:installed 靠它 + lib 文件名集合判「磁盘上是不是我这份」。
+await writeFile(
+  join(target, '.local-build.json'),
+  `${JSON.stringify(
+    {
+      buildVersion: repoManifest.version,
+      installedVersion,
+      installedAt: new Date().toISOString(),
+      libFiles: [...fresh].sort(),
+    },
+    null,
+    2,
+  )}\n`,
+)
+console.log(`已覆盖 lib/（清掉 ${removed} 个旧 chunk）。`)
+if (installedVersion !== repoManifest.version) {
+  console.log(
+    `package.json 的 version 写成 profile 声明的 ${installedVersion}（构建版本 ${repoManifest.version} 记在 .local-build.json）：两边相等，管理器才不会按 spec 把 npm 上的旧版重装回来。`,
+  )
+} else {
+  console.log(`package.json 更新到 ${installedVersion}。`)
+}
 console.log('**重启 DSH 才会生效**（宿主启动时把模块读进进程）。')
