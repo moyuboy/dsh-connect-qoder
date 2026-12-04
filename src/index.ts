@@ -27,7 +27,7 @@ import z from '@deepseek-ai/schemastery'
 import type { AdapterRegistrationHandle, DirectoryRegistrationHandle } from '@deepseek-ai/dsh-llm'
 import { QoderUpstreamClient } from './upstream.ts'
 import { failoverNoticeText, queuedFailoverNoticeText, upstreamDownFailoverNoticeText } from './failover-notice.ts'
-import type { QoderUsage, QoderChatDelta, QoderRegion, QoderUpstreamError, UpstreamErrorKind, QoderCampaignFeed } from './upstream.ts'
+import type { QoderUsage, QoderChatDelta, QoderRegion, QoderUpstreamError, UpstreamErrorKind, QoderCampaignFeed, QoderDedicatedPackage } from './upstream.ts'
 import { isQoderUpstreamError } from './upstream.ts'
 import type { QoderModelInfo } from './catalog.ts'
 import { QoderCatalog, fallbackModelInfo, deriveCatalog, initialEnabledKeys, parseUpstreamModel, applyContextBudgets, modelDisplayName, withoutRouters, withoutAbstractModels, withoutForeignRegionModels, mapContextTier, mapContextTiers, migrateContextBudgets } from './catalog.ts'
@@ -910,6 +910,11 @@ export function dedicatedPackagesOf(usage: QoderUsage): QoderWebDedicatedPackage
   const out: QoderWebDedicatedPackage[] = []
   for (const [index, entry] of (usage.dedicatedResourcePackages ?? []).entries()) {
     if (entry.remaining !== undefined && entry.remaining <= 0) continue
+    // QBot 活动包不上面板（2026-12-04 用户口径：「QBot 部分积分没必要显示」）。
+    // 这一批（1000 点 / 账号，2026-12-02–12-17）**本客户端一分都花不出去**：官方口径
+    // 是只抵 QBot 在云端执行的任务，任务委派回 Qoder 客户端时改扣普通积分。挂在
+    // 「专属积分」那一列只会让人把它当成可花的余额，而这笔钱在这里永远花不掉。
+    if (isQbotOnlyPackage(entry)) continue
     // 上游实测恒有 id；缺席时退回位置索引，只为让 React key 在同一份报文内稳定。
     out.push({
       id: entry.id === '' ? `dedicated-${index}` : entry.id,
@@ -921,6 +926,21 @@ export function dedicatedPackagesOf(usage: QoderUsage): QoderWebDedicatedPackage
     })
   }
   return out
+}
+
+/**
+ * 这笔专属积分是不是「只抵 QBot 云端任务」的那一批 —— 是就整个不上界面。
+ *
+ * 判据只用**上游自己给的文案**（标题与说明，两种语言都看），不认包 id / name：
+ * 活动包的形状（`act-20261201-362`）是上游实现细节，换一期活动就变；而「QBot」
+ * 这个词才是契约 —— 将来 QBot 积分变成常态发放，这条规则照样成立。
+ *
+ * 为什么值得一条单独的规则而不是「所有专属积分都不显示」：SOTA / Sonus 那类包
+ * 是**在本客户端里**选到对应模型就会抵扣的真钱，不看它才是丢信息（issue #38）。
+ */
+function isQbotOnlyPackage(entry: QoderDedicatedPackage): boolean {
+  const labels = [entry.title?.zh, entry.title?.en, entry.description?.zh, entry.description?.en]
+  return labels.some(label => label !== undefined && /qbot/i.test(label))
 }
 
 /** 去掉空字符串那一侧，只留下真正有文案的语言。 */

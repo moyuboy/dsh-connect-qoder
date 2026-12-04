@@ -2,6 +2,39 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.4 (2026-12-04)
+
+> **QBot 专属积分整列不显示了。** 1.27.3 的处置是「留一列 + 悬停说明它只抵云端
+> 任务」，用户口径更直接：这批包在本客户端一分都花不出去，显示它没有意义。
+> 于是判据从「怎么显示」改成「不显示」：`dedicatedPackagesOf` 直接把 QBot 那类包
+> 过滤掉，面板回到两列（248px），国内版与有 QBot 活动包的账号看到的是同一个形态。
+
+### 变更
+
+- **`dedicatedPackagesOf` 过滤 QBot 专属积分包（`isQbotOnlyPackage`）。**
+  - **为什么能过滤得干净**：这类包的用途写在自由度最低的地方 —— 上游自己给的
+    标题/说明（「QBot 专属积分」「QBot 运行时优先抵扣该积分」）。判据只认这几个
+    文案字段里的 `qbot`（大小写不敏感），**不认包 id / name**：`act-20261201-362`
+    是活动实现细节，换期就变；「QBot」才是契约，将来它变成常态发放也照样成立。
+  - **为什么不整列关掉**：SOTA / Sonus 那类专属包是**在本客户端**选到对应模型就
+    会抵扣的真钱（issue #38），一起关掉才是丢信息。所以只丢 QBot 那一笔，其余照旧。
+  - **金额不受影响**：QBot 积分从来就没进过普通积分列（`creditsOf` 一直看不见
+    专属包），这次只是不再出现在读数里。
+- **删掉 1.27.3 的 `composer.dedicatedQbotHint`**：包都被过滤了，那句悬停永远
+  不会出现，留着就是死代码。
+- 保留 1.27.3 的列宽/字号/`title` 修复：专属列的表头仍取自上游文案、长度不可控
+  （「极致专属积分」「Cantina 专属积分」都可能出现），72px + 10px + `title` 兜底
+  仍然成立。
+
+### 验证
+
+- 新增 2 条用例：QBot 包被丢弃（单包 / 与 SOTA 混装只丢 QBot 那一笔）；判据只认
+  文案（改 id、只给 `description` 也能认出）。
+- 现场报文复核：`qwenwork-ag6mfg6f` 只剩普通积分 1,759；`moyuboy's Org2` 剩 1,440
+  —— 与用户截图里右边那一列逐格一致。
+- `tests/index.spec.ts` 135 passed、`tests/composer-billing.spec.tsx` 12 passed、
+  `tests/credit-position.spec.tsx` 38 passed。
+
 ## 1.27.3 (2026-12-04)
 
 > **积分面板被 QBot 专属积分挤坏了显示。** Qoder 在 2026-12-02 随 QBot 发布了

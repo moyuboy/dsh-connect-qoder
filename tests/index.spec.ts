@@ -1378,6 +1378,48 @@ describe('dedicatedPackagesOf：专属积分包映射（issue #38）', () => {
   it('国内版报文（没有这个键）得到空数组，不编造', () => {
     expect(Qoder.dedicatedPackagesOf({ userQuota: { total: 300, used: 0 } })).toEqual([])
   })
+
+  it('QBot 活动包整个不上面板：本客户端一分都花不出去（2026-12-04）', () => {
+    // 现场报文（两个账号各一份 /sash/api/v2/me/usage，2026-12-04）：
+    //   name=act-20261201-362，total 1000，displayLabels 里 title 是
+    //   「QBot 专属积分 / QBot Exclusive Credits」、description 是
+    //   「QBot 运行时优先抵扣该积分」。官方口径：这 1000 点只抵 QBot 在云端
+    //   执行的任务，任务委派回 Qoder 客户端时改扣普通积分 —— 也就是在本插件
+    //   这个客户端里，它永远花不出去。放进「专属积分」列只会被当成可花余额。
+    const qbot = {
+      id: 'pkg-qbot', remaining: 258, total: 1000, expiresAtMs: 1797523139000,
+      title: { zh: 'QBot 专属积分', en: 'QBot Exclusive Credits' },
+      description: { zh: 'QBot 专属积分：QBot 运行时优先抵扣该积分。', en: 'Used first when you chat with QBot.' },
+    }
+    expect(Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [qbot] })).toEqual([])
+    // 与真专属包混在一起时只丢 QBot 那一笔，别的包不受影响 —— 不能因为认出
+    // 一种包就把整列关掉（SOTA / Sonus 那类在本客户端选到模型就会抵扣）。
+    const sota = {
+      id: 'pkg-sota', remaining: 888, total: 888,
+      title: { zh: 'SOTA 专属积分', en: 'SOTA Exclusive Credits' },
+    }
+    const mixed = Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [qbot, sota] })
+    expect(mixed.map(p => p.id)).toEqual(['pkg-sota'])
+  })
+
+  it('判据只认上游文案，不认包 id / name：换一期活动仍然认得出 QBot', () => {
+    // 包名（act-20261201-362 这种）是活动实现细节，换期就变；「QBot」才是契约。
+    const renamed = Qoder.dedicatedPackagesOf({
+      dedicatedResourcePackages: [{
+        id: 'whatever-id', remaining: 5,
+        title: { en: 'QBot Exclusive Credits' },
+      }],
+    })
+    expect(renamed).toEqual([])
+    // 只有说明里提到 QBot 的也算（上游有的包只给 description）。
+    const describeOnly = Qoder.dedicatedPackagesOf({
+      dedicatedResourcePackages: [{
+        id: 'p2', remaining: 5,
+        description: { zh: 'QBot 运行时优先抵扣。' },
+      }],
+    })
+    expect(describeOnly).toEqual([])
+  })
 })
 
 // ==========================================================================

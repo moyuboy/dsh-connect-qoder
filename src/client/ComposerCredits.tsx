@@ -494,22 +494,15 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     // 只能画「—」，而后面的包明明有数）；全都没报才是真的「不知道」。
     const primary = packages.find(entry => entry.remaining !== undefined)
     const lines: string[] = []
-    /** 这一行里有没有「QBot 专属」那种活动包（只抵云端任务，不抵本机对话）。 */
-    let qbot = false
     for (const entry of packages) {
       const name = localizedLabel(entry.title, english) ?? t('composer.dedicated')
       const hint = localizedLabel(entry.description, english) ?? t('composer.dedicatedHint')
-      if (/qbot/i.test(name) || /qbot/i.test(hint)) qbot = true
       const amount = entry.remaining === undefined ? '—' : formatCredits(entry.remaining)
       const expires = entry.expiresAtMs === undefined
         ? ''
         : ` · ${t('composer.dedicatedExpires', { time: formatDay(entry.expiresAtMs) })}`
       lines.push(`${name}: ${amount}${expires} — ${hint}`)
     }
-    // 上游给的那句描述只说了「优先抵扣」，容易被当成「聊天也能扣」。这一批是
-    // 活动包（QBot 专属积分），只能抵 QBot 云端任务 —— 不写清楚，用户会拿它
-    // 当余额来规划，而委派回客户端的任务是另一列在付钱。
-    if (qbot) lines.push(t('composer.dedicatedQbotHint'))
     // 多个包时先给一行「共几个」的说明，但**不带合计数字** —— 合计是个花不掉的
     // 数，写出来就是误导（issue #43）。
     if (packages.length > 1) {

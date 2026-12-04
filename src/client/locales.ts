@@ -460,11 +460,6 @@ export const en = {
   // issue #43：多个包的用途不同、不能互换，主列只显示主包余额 + +N。
   // 悬停这一行只说「共几个包」，不再带合计数字 —— 合计不对应任何能花出去的额度。
   'composer.dedicatedMultiple': '{count} exclusive packages (see each balance below)',
-  // 「这笔专属积分花在哪」的第二句。上游只写了「QBot 运行时优先抵扣该积分」，
-  // 读起来像「聊天时也能扣」；官方口径是这 1000 点只能抵 QBot 自己执行的云端任务，
-  // 任务被委派回 Qoder 客户端时一分都不动（2026-12-02 起发放、12-17 结束的限时
-  // 活动包）。一句话的差别在于：用户会拿它当「我的余额」来规划，而它其实不是。
-  'composer.dedicatedQbotHint': 'Only pays for QBot tasks that run in the cloud; tasks handed back to the Qoder client are billed to the credits column instead.',
   'composer.credits': 'Credits',
   'composer.switchTo': 'Switch to {account}',
   'composer.noAccounts': 'No account in this region',
@@ -910,9 +905,6 @@ export const zh: Record<QoderSettingsKey, string> = {
   'composer.dedicatedExpires': '{time} 到期',
   // issue #43：不再写「合计剩余」——不同用途的包相加是个花不掉的数。
   'composer.dedicatedMultiple': '共 {count} 个专属包，各自余额见下',
-  // 见 en 侧同名注释：上游那句「QBot 运行时优先抵扣该积分」容易被读成「聊天也扣」，
-  // 而官方口径是这批积分只抵 QBot 云端任务（活动包，2026-12-02 起、12-17 结束）。
-  'composer.dedicatedQbotHint': '只抵 QBot 在云端执行的任务；任务被委派回 Qoder 客户端时改扣右边「积分」列。',
   'composer.credits': '积分',
   'composer.switchTo': '切换到 {account}',
   'composer.noAccounts': '该区域暂无账号',

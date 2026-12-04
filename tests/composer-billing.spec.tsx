@@ -348,36 +348,6 @@ describe('composer 面板的专属积分列（issue #38）', () => {
     await view.unmount()
   })
 
-  it('QBot 活动包：悬停补一句「只抵云端任务」，不让它被当成可花的余额', async () => {
-    const qbot = {
-      id: 'pkg-qbot-example',
-      title: { zh: 'QBot 专属积分', en: 'QBot Exclusive Credits' },
-      description: {
-        zh: 'QBot 专属积分：QBot 运行时优先抵扣该积分。',
-        en: 'QBot Exclusive Credits: used first when you chat with QBot.',
-      },
-      remaining: 258,
-      total: 1000,
-      expiresAtMs: 1797523139000,
-    }
-    const view = await openPanel({
-      table: [
-        { id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 1759, dedicated: [qbot] },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 1759 } },
-    })
-    expect(view.headers[1]).toBe('QBot Exclusive Credits')
-    expect(view.dedicatedCells.get('acct-a')).toBe('258')
-    // 普通积分那一列一个字都不动：QBot 积分不能抵本机对话，加进去就是个花不掉的数。
-    expect(view.creditCells.get('acct-a')).toBe('1,759')
-    const cell = document.querySelector('td.dsm-qoder-composer-panel-dedicated')
-    const title = cell?.querySelector('span')?.getAttribute('title') ?? ''
-    expect(title).toContain('QBot Exclusive Credits: 258')
-    // 上游只写「优先抵扣」，读起来像聊天也能扣；官方口径是只抵 QBot 云端任务。
-    expect(title).toContain('composer.dedicatedQbotHint')
-    await view.unmount()
-  })
-
   it('没有专属包：连表头都不多一格，浮层也不加宽（国内版形态）', async () => {
     const view = await openPanel({
       table: [
