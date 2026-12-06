@@ -2,6 +2,25 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.4 (2026-12-07)
+
+> **积分浮层回到「一行一个数字」：分类明细从常驻第二行挪到悬停 tooltip。**
+> local.3 把分桶明细直接摊在每行下面，账号一多就把表格撑成两倍高；而「哪几类积分各剩多少」
+> 是点开之后偶尔看一眼的信息，不是每次都要读的东西。
+
+### 变更
+
+- **每行只渲染总额。** `td.dsm-qoder-composer-panel-num` 里只剩 `formatCredits(row.credits)`；`local.3` 引入的 `.dsm-qoder-composer-panel-credits-total` / `.dsm-qoder-composer-panel-breakdown` 两个 span 与它们的 CSS 一并删除。
+- **明细改走原生 `title` tooltip**（`lib/client.js:7147-7151`）：单元格挂 `title = creditDetailOf(...)`，内容三行起 —— `合计 1,857` / `基础积分：剩余 1,234 / 共 2,000` / `加量积分：剩余 500 / 共 500`。用原生 tooltip 而不是自绘浮层：这一格在 portal 里、又贴着面板边缘，自绘要么被裁、要么要再写一套定位。
+- **`creditDetailOf` 取代 `creditBreakdownOf`**（`lib/client.js:6676`）：只产出 tooltip 文本，不再拼显示串；`packages` 缺席时返回 `undefined`，单元格连 `title` 都不挂 —— 空的悬停等于告诉用户「这里还有东西」，比不提示更糟。
+- **积分列收回 64px。** 删掉 `.dsm-qoder-composer-panel-credits-cell` 的 150px / `overflow:visible` / `white-space:normal`，回到 `local.2` 之前那条 `.dsm-qoder-composer-panel-num` 定宽规则（右对齐 + `tabular-nums` + 超长省略）。浮层宽度不动（`min(320px,…)`），多出来的宽留给账号名。
+
+### 其余
+
+- 构建产物 `lib/client.js` 418,587 字符，`vm.SourceTextModule` 解析通过。
+- 与上游 1.27.1 的差异收窄为：`client.js` 两列化 + 单行读数 + tooltip，`index.js` 增补 `creditPackages`，`host-heartbeat` 的脱敏补丁。
+- 生效同旧：宿主启动时把插件代码读进内存，改完要么刷新页面（宿主会按当前文件重建客户端模块），要么重启 DSH。
+
 ## 1.27.1-local.3 (2026-12-05)
 
 > **积分浮层从三列收成两列：删掉「专属积分」列，把按包分类的余额并进「积分」列，数字右对齐。
@@ -13,7 +32,7 @@
   - 删掉的那一列（上游 issue #38 引入）：表头取上游 `displayLabels.title`，正文是主包余额加 `+N` 溢出标记。随它一起移除的有 `dedicatedOf` / `dedicatedShown` / `dedicatedHeader` 三个函数与 56px 宽度规则（`.dsm-qoder-composer-panel-dedicated`）、浮层加宽修饰类 `.dsm-qoder-composer-panel-wide`。
   - 为什么删：表头是上游营销词、长度不受控（真实截图里被截成「QBot 专属…」）；`+N` 又把多个用途不同、各绑各模型的包压成一个数字，读的人无从判断能花多少。上游 issue #43 选「主包余额 + `+N`」是为了在 56px 里不撒谎 —— 本地不再受那个宽度约束，就没有继续用缩写的理由。
   - 信息没有丢：逐包余额挪到「积分」列第二行（见下条）。
-- **「积分」列改成「总额 + 分类明细」。**
+- **「积分」列改成「总额 + 分类明细」。**（local.4 已把明细改为悬停 tooltip，不再是常驻第二行。）
   - 单元格第一行 `.dsm-qoder-composer-panel-credits-total` 是 `row.credits`（总额）；第二行 `.dsm-qoder-composer-panel-breakdown` 是 `基础积分 1,234/2,000 · 加量积分 500/500`；悬停 `title` 给逐包的「剩余 X / 共 Y」。
   - 分类标签 `CREDIT_PACKAGE_LABELS`（`lib/client.js:6670`）：`base` / `addon` / `org` → 基础积分 / 加量积分 / 团队积分（英文：Base / Add-on / Org）。上游没给 `packageName` 时回落原值，不吞数据。
   - 拆分函数 `creditBreakdownOf`（`lib/client.js:6676`）：没有 `creditPackages` 时返回 `undefined`，第二行干脆不渲染；`size` 缺失时只写剩余、不补「/ 共 0」。
