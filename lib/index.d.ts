@@ -304,36 +304,35 @@ interface QoderWebCredits {
   planExpiresAtMs?: number;
 }
 /**
- * 一笔专属积分包，面板要画的那几个字段（issue #38）。
+ * 这个接口是 `/plugins/dsh-connect-qoder/account-credits` 每行的形状，客户端
+ * `ComposerCredits` 直接读它。
  *
- * 与上游 DTO（`QoderDedicatedPackage`）分开声明，理由与
- * {@link QoderWebProbeOutcome} 相同：`status-paths.ts` 是**无 node 依赖的桥**，
- * 客户端会 import 它，不该顺着类型把上游模块（`node:http`、cosy 签名那一套）
- * 拖进浏览器包里。
+ * 一行是「一个账号 + 它的读数」，不是「一个积分桶」：`selected` / `current` /
+ * `probeOutcome` 这些与积分无关，`credits` / `creditPackages` 才来自一次 usage
+ * 读取 —— 所以读数那两个字段都可选。凭据取不到、或这次上游读失败，该行照样
+ * 出现，只是没有读数（面板画「—」），而不是整行消失。
  */
-interface QoderWebDedicatedPackage {
-  /** 上游的包 id —— 同一次报文内唯一，界面拿它做 React key。 */
+interface QoderWebAccountCredit {
+  /** 账号 id（vault 里的一行，或设置里选中的那个号）。 */
   id: string;
-  /**
-   * 上游自己的双语标题（`SOTA 专属积分` / `SOTA Exclusive Credits`）。
-   *
-   * **插件不翻译它。** 上游在 `displayLabels[].valueI18n` 里已经给了两种语言，
-   * 自己再写一份译文只会在上游改词时落后一步，而这是个营销词、不是术语。
-   */
-  title?: {
-    zh?: string;
-    en?: string;
-  };
-  /** 上游自己的双语说明（「在模型选择器中选择 Sonus 时优先抵扣该积分」）。 */
-  description?: {
-    zh?: string;
-    en?: string;
-  };
-  /** 剩余额度；缺席 = 上游这一行没报（**不是 0**）。 */
-  remaining?: number;
-  total?: number;
-  /** 这一包的到期时刻（ms）。 */
-  expiresAtMs?: number;
+  /** 外显名；缺名时用 source 兜底，面板不自己编名字。 */
+  accountName: string;
+  /** 设置里选中的那个号（同一区域至多一行为 true）。 */
+  selected: boolean;
+  /** 按第一击判定的「在用」：池开着且首击被排除时才是接管者。 */
+  current?: boolean;
+  /** 池排除原因；缺席 = 这个号没被排除。 */
+  excludedBy?: string;
+  /** 最近一次探针结论；从没探过时缺席。 */
+  probeOutcome?: QoderWebProbeOutcome;
+  /** 冷却到期的时刻（ms）；缺席 = 这次排除没有可报的时刻。 */
+  retryAtMs?: number;
+  /** `retryAtMs` 的来源（`upstream-reported` / `quota-refresh` / …）。 */
+  retrySource?: string;
+  /** 普通积分总额；缺席 = 这次没读到（**不是 0**）。 */
+  credits?: number;
+  /** 普通积分的分批；缺席理由同 `credits`。 */
+  creditPackages?: readonly QoderWebCreditPackage[];
 }
 /**
  * Outcome vocabulary of one model probe, shared by the Host and the card.
@@ -607,20 +606,6 @@ declare function regionHasCredential(config: {
  */
 declare function creditsOf(usage: QoderUsage): QoderWebCredits;
 /**
- * 把专属积分包映射进面板那一列的 DTO（issue #38）。
- *
- * **不并进 `total`。** 这是这一条最容易做错的地方：专属包是「选了某个模型才
- * 优先抵扣」的一笔钱（上游原文：在模型选择器中选择 Sonus 模型时优先抵扣该
- * 积分），与「普通积分」是**两个池子**。把它们相加会让胶囊显示一个用户花不掉
- * 的数字 —— 不选那只模型，这笔钱一分都动不了。所以它单独一列，普通积分那一列
- * 一个字都不变。
- *
- * 只留 `remaining > 0` 的（issue #38 的原话：「且 remaining > 0 时才多出这一
- * 列」）：一个用光的专属包留在读数里，用户会以为那笔钱还在。`remaining` 缺席
- * 的行**保留**（那是「上游没报」，不是「用完了」），界面画成「—」。
- */
-declare function dedicatedPackagesOf(usage: QoderUsage): QoderWebDedicatedPackage[];
-/**
  * 把签到批次的到期推算并进积分视图。
  *
  * 分成两步（而不是把批次塞进 `creditsOf`）的理由：`creditsOf` 是纯的、只吃
@@ -822,4 +807,4 @@ declare function quotaRefreshOfStored(snapshot: Readonly<Record<string, {
   quotaRefreshAtMs?: number;
 };
 //#endregion
-export { Config, PoolGate, QODER_CONNECT_VERSION, QODER_GITHUB_URL, apply, asVolatile, catalogSnapshotDeclaresEfforts, clearAnnouncedFailoversFrom, credentialOutcomeOf, creditsOf, creditsWithExpiry, dedicatedPackagesOf, failoverAnnounceKey, inject, liveQuotaExhaustion, liveRequestProbe, name, poolAllowsFailover, queueWaitMsOf, quotaRefreshOf, quotaRefreshOfAccount, quotaRefreshOfStored, regionEnabled, regionHasCredential, regionStateOf, retryPolicyOf, serveSavedCatalog, settingsNamespaceOf, shouldAnnounceFailoverOnce, shouldRecordPoolFailure, unwrapVolatile, withHardTimeout };
+export { Config, PoolGate, QODER_CONNECT_VERSION, QODER_GITHUB_URL, QoderWebAccountCredit, apply, asVolatile, catalogSnapshotDeclaresEfforts, clearAnnouncedFailoversFrom, credentialOutcomeOf, creditsOf, creditsWithExpiry, failoverAnnounceKey, inject, liveQuotaExhaustion, liveRequestProbe, name, poolAllowsFailover, queueWaitMsOf, quotaRefreshOf, quotaRefreshOfAccount, quotaRefreshOfStored, regionEnabled, regionHasCredential, regionStateOf, retryPolicyOf, serveSavedCatalog, settingsNamespaceOf, shouldAnnounceFailoverOnce, shouldRecordPoolFailure, unwrapVolatile, withHardTimeout };

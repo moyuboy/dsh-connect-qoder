@@ -2,6 +2,79 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.5 (2026-12-07)
+
+> **按对 `dsh-connect-workbuddy` 的对照审查落地的一轮工程化：数据契约显式化、账号积分并行读取、
+> 客户端账号表读取改成 latest-wins、补上产物级校验链。** 浮层行为不变（单行读数 + 悬停明细），
+> 变的是它背后的契约与失败路径 —— 这一轮之后，"面板为什么慢/为什么静默"能由代码与校验回答，
+> 而不是靠再读一遍 9 千行产物。
+
+### 变更
+
+- **`account-credits` 改为信封响应 `{ accounts, readAtMs }`**（`lib/index.js:3126-3134`）。裸数组挂不了
+  "这批读数是何时取的"，也无法在不破坏协议的前提下加整体状态；参考实现
+  `dsh-workbuddy-connect` 的同一路由就是 `{ accounts }`（其 `lib/index.js:15291`）。客户端两种形状都吃
+  （`lib/client.js:6825`：`Array.isArray(data) ? data : Array.isArray(data?.accounts) ? data.accounts : undefined`），
+  升级期间新旧宿主都能用。
+- **账号积分并行读取 + 单账号失败收敛**（`lib/index.js` 的 `accountCreditsOf`，改后 6014-6058）。
+  原来是 `for` + `await fetchUsage`：N 个账号 = N 次串行上游往返，3 个号约 3-6 秒空表，且总耗时由最慢的号决定；
+  旧代码 `if (!pat) continue` 还会把"凭据读不到"的账号整行丢掉，面板上凭空少一行。现在
+  `Promise.all(accounts.map(...))`，`credentialFor` 与 `fetchUsage` 各自 `try/catch`，任一失败只让该行缺
+  `credits`/`creditPackages`、行仍保留（口径同参考实现的 `workBuddyAccountCredits`，
+  其 `lib/index.js:14787-14808`：`Promise.all` + 每账号 `.catch(() => undefined)`）。
+- **客户端账号表读取改成 latest-wins**（`lib/client.js:6781-6840`）：新增 `activeRegionRef` /
+  `accountsInFlight` / `accountsReadGeneration` 与 `accountsError`。三条症状各自对应一段旧代码：
+  `runTestAll` 每 1.5 秒无条件全量读（现 `pull()` 在 `if (await fetchAccountCredits(void 0, false))` 之后才推进游标，
+  见 6954）、旧响应覆盖新响应（generation 不匹配即丢弃）、失败被 `catch {}` 吞掉（现置 `accountsError`，
+  在页脚以 `composer.creditsUnavailable` 显示，7234-7238）。
+- **切号与区域切换的顺序**：`switchTo` 改成 `if (await fetchAccountCredits(void 0, true)) await fetchUsage();`（6905）——
+  先用返回值把两发串起来，再刷文档，消除"数字翻新、圆点仍旧"；区域真的变化时把在飞计数清零
+  （6782-6794），否则 cleanup 里 `abort()` 的旧读尚未结算，会让新区域的读以"非 force 让位"退出，
+  面板静默停在旧区域。
+- **删除专属积分的最后一条链路**：host 不再下发 `dedicated`，`withDedicated` / `dedicatedPackagesOf` /
+  `prunedLabel` 与 d.ts 的 `QoderWebDedicatedPackage` 一并删除；客户端删掉已无读者的
+  `formatDay` / `localizedLabel`，locale 删 4 条孤儿键（`composer.dedicated*`），CSS 删 1 条死规则
+  （`.dsm-qoder-composer-panel-none`）。`QoderDedicatedPackage` / `QoderUsage.dedicatedResourcePackages`
+  保留 —— 那是**上游报文**形状，不是下发 DTO。
+- **新增 DTO 类型 `QoderWebAccountCredit`**（`lib/index.d.ts`，随 `./index` 导出），逐字段声明
+  `id / accountName / selected / current? / excludedBy? / probeOutcome? / retryAtMs? / retrySource? / credits? / creditPackages?`。
+  此前这条 JSON 完全没有类型，客户端字段漂移只能运行时发现（参考实现把 web DTO 也写成显式类型，
+  见其 `lib/index.d.ts:4617-4635` 的 `WorkBuddyWebUsage`）。
+- **浮层宽度 320px → 260px**（`lib/client.js:4528`）：单列数字用不到 320px，参考实现同款浮层是 248px
+  （其 `lib/client.js:9187`）；260 是给中文账号名留的余量。数字列 64px / 右对齐 / `tabular-nums` 未动。
+- **悬停信息从数字格提升到整行 + `aria-label`**（`lib/client.js:7148-7162`、7234 一带）：`tr.title` =
+  账号 + 状态 + 换行 + 分类明细；`th[aria-label]` 是同一句话的单行版，键盘与读屏拿到同样的信息
+  （参考实现 `lib/client.js:14793-14800`：`tr.title` 与 `th aria-label` 同源）。**没有**引入"最近到期"这类
+  宿主尚未下发的字段。
+- **`creditDetailOf(t, packages, english, total)` 全量走 `t()`**（6680-6700）：此前首行按语言给
+  `Total/合计`，其余三处写死「剩余 / 共」——英文界面中英混排。新增 `composer.creditTotal` /
+  `creditRemain` / `creditCapacity` 三条（中英各一），删掉的 4 条孤儿键同批。
+- **新增产物级校验链** `scripts/verify-artifacts.mjs`（零依赖），`npm run check` 指向它：
+  ① 两个入口 `node --check`；② 必需字符串 `creditPackages` 与禁止字符串
+  `dsm-qoder-composer-panel-dedicated` / `dedicatedHeader` / `dedicatedOf`；③ 中英 locale 第一层 key 对称；
+  ④ `package.json.version` ⇄ `QODER_CONNECT_VERSION` 逐字一致；⑤ 两侧路由常量
+  `QODER_USAGE_PATH` / `QODER_ACCOUNT_CREDITS_PATH` 一致。任一项 FAIL 以非零码退出。
+- **版本单一来源**：`QODER_CONNECT_VERSION`（`lib/host-heartbeat-BrpIt64I.js:2941`）从上游的 `1.27.1`
+  改为 `1.27.1-local.5`，与 `package.json` 一致；心跳文件写盘后，宿主侧才分得清"跑的是上游还是本地分支"。
+- **新增 [`ARCHITECTURE.md`](ARCHITECTURE.md)**：产物-only 仓库的文件↔上游模块映射、三条硬约束
+  （版本单一来源、DTO 有类型、locale 对称）、跟随上游升级的重放步骤、以及"改完要刷新/重启"的原因。
+
+### 未做与原因
+
+- **悬停里的"最近到期"没做**：参考实现每个账号都带 `nextExpiry:{amount,atMs}`，但 qoder 宿主侧要按账号
+  算积分批次到期（签到批次 FIFO），`checkinSnapshots[region][id]` 只有"当日窗口刷新时刻"，不是积分到期；
+  把 `credit-expiry` 的 FIFO 账本接进 `accountCreditsOf` 是一次功能设计，不属于本轮"移植参考实现"。
+- **d.ts 没有编译器验证**：仓库无 `tsconfig.json`、无 `typescript` 依赖，且本轮不允许新增依赖；
+  只用 Node 的 TypeScript 语法剥离确认可解析、并人工逐字段与实现比对。
+
+### 升级维护成本
+
+- 与上游 1.27.1 的差异仍是四块，且都收在函数边界内：网关脱敏（host-heartbeat）、
+  两列 + 单行 + 悬停明细（client 的 `creditDetailOf` 与表格 JSX、CSS）、
+  宿主 DTO（`creditPackages` + `{ accounts }` 信封 + 并行读取）、版本常量。
+- 若上游自己把 `accountCreditsOf` 改成 `Promise.all`、或补上 `{ accounts }`，本地这两块 hunk 可以直接采纳上游、
+  差异归零；合并顺序与锚点写在 `ARCHITECTURE.md` 的"跟随上游升级"一节。
+
 ## 1.27.1-local.4 (2026-12-07)
 
 > **积分浮层回到「一行一个数字」：分类明细从常驻第二行挪到悬停 tooltip。**
