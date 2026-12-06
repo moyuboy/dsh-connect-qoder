@@ -2,7 +2,7 @@
   "name": "@local/dsh-connect-qoder",
   "displayName": "DSH Connect Qoder (local fork)",
   "description": "本地维护的 Qoder 连接器分支（基于 1.27.1），含上游网关内容准入脱敏修复；PAT 多账号池、每日签到与模型管理。积分浮层：移除专属积分列，每行只显示总额，悬停才看分类明细。",
-  "version": "1.27.1-local.5",
+  "version": "1.27.1-local.6",
   "author": "dingminhua",
   "copyright": "Copyright (c) 2026 LaoDing",
   "license": "MIT",

@@ -2,6 +2,29 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.6 (2026-12-07)
+
+> **修「积分」表头没跟数字对齐：补一条特异性够高的右对齐规则。**
+
+### 修复
+
+- **表头「积分」留在左边，正文数字却在右边**（`lib/client.js:4649-4656`）。
+  - 现象：浮层里「积分」两个字与下方 1,957 / 1,639 / 1,971 的右边缘差了大半个列宽，
+    看起来像"没对齐"。
+  - 根因：`thead th{text-align:left}` 的选择器是 `.dsm-qoder-composer-panel-table thead th`，
+    特异性 (0,2,1)；而右对齐写在裸类名 `.dsm-qoder-composer-panel-num` 上，只有 (0,1,0)。
+    所以 `thead` 那一格被 `left` 赢走，`tbody td` 没有 competing 的 `text-align` 声明，
+    数字才吃到 `right`。同一份样式，两处对齐规则不一致。
+  - 改法：在已有的 `thead th.dsm-qoder-composer-panel-num` 规则里补 `text-align:right`
+    （(0,2,2) 盖住上面的 left），并把"为什么必须写在这里"记进注释，避免下次被合并进
+    裸类名又回退。
+  - 边界：`padding-right:0` 保持不变；64px 定宽与 `tabular-nums` 不动；`overflow/ellipsis`
+    兜底仍在。没有改任何 DOM 结构或文案。
+
+### 其余
+
+- 版本号 `1.27.1-local.6`，`QODER_CONNECT_VERSION` 同步；`npm run check` 5 项全过。
+
 ## 1.27.1-local.5 (2026-12-07)
 
 > **按对 `dsh-connect-workbuddy` 的对照审查落地的一轮工程化：数据契约显式化、账号积分并行读取、
