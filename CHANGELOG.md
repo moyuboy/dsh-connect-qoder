@@ -2,6 +2,56 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.3 (2026-12-05)
+
+> **积分浮层从三列收成两列：删掉「专属积分」列，把按包分类的余额并进「积分」列，数字右对齐。
+> 并恢复输入框那颗读数槽位 —— 浮层就是从它点开的，摘掉槽位等于把入口拆了。**
+
+### 变更
+
+- **浮层表格收成「账号 / 积分」两列。**
+  - 删掉的那一列（上游 issue #38 引入）：表头取上游 `displayLabels.title`，正文是主包余额加 `+N` 溢出标记。随它一起移除的有 `dedicatedOf` / `dedicatedShown` / `dedicatedHeader` 三个函数与 56px 宽度规则（`.dsm-qoder-composer-panel-dedicated`）、浮层加宽修饰类 `.dsm-qoder-composer-panel-wide`。
+  - 为什么删：表头是上游营销词、长度不受控（真实截图里被截成「QBot 专属…」）；`+N` 又把多个用途不同、各绑各模型的包压成一个数字，读的人无从判断能花多少。上游 issue #43 选「主包余额 + `+N`」是为了在 56px 里不撒谎 —— 本地不再受那个宽度约束，就没有继续用缩写的理由。
+  - 信息没有丢：逐包余额挪到「积分」列第二行（见下条）。
+- **「积分」列改成「总额 + 分类明细」。**
+  - 单元格第一行 `.dsm-qoder-composer-panel-credits-total` 是 `row.credits`（总额）；第二行 `.dsm-qoder-composer-panel-breakdown` 是 `基础积分 1,234/2,000 · 加量积分 500/500`；悬停 `title` 给逐包的「剩余 X / 共 Y」。
+  - 分类标签 `CREDIT_PACKAGE_LABELS`（`lib/client.js:6670`）：`base` / `addon` / `org` → 基础积分 / 加量积分 / 团队积分（英文：Base / Add-on / Org）。上游没给 `packageName` 时回落原值，不吞数据。
+  - 拆分函数 `creditBreakdownOf`（`lib/client.js:6676`）：没有 `creditPackages` 时返回 `undefined`，第二行干脆不渲染；`size` 缺失时只写剩余、不补「/ 共 0」。
+- **宿主侧 DTO 增补 `creditPackages`**（`lib/index.js:6079`）：`creditsOf(usage)` 现在同时给出总额与按包数组，与原 `credits` 字段并存 —— 只读 `credits` 的旧客户端不受影响；`usage === undefined` 时两个字段都不写（沿用原有省略语义）。
+- **宽度与对齐**：浮层 `width:min(248px,…)` → `min(320px,…)`（`lib/client.js:4528`）；积分列 `width:150px` + `overflow:visible` + `white-space:normal`（明细可换行，`lib/client.js:4652`）；总额与明细都走 `tabular-nums`，跨行个位对齐。
+- **恢复 `registerComposerCredits()` / `registerStatsCredits()`。** local.2 摘掉它们之后浮层没了入口：`ComposerCredits`（`lib/client.js:6737`）本身就是那颗读数，`rootRef` 点击切 `open`，浮层由 `useAnchoredPosition` 挂在它上方。两个注册都包在 `try/catch` 里，宿主缺该席位时只打一行 `console.error`，不影响 provider。
+
+### 其余
+
+- 构建产物：`lib/client.js` 419,376 字符、`lib/index.js` 225,285 字符，`vm.SourceTextModule` 解析通过。
+- 与上游 1.27.1 npm 发行包全量比对（`git diff --no-index`）：`client.js` +55/−101、`index.js` +5/−3、`host-heartbeat-BrpIt64I.js` +51/−6（local.1 的脱敏补丁）；`bin.js`、`transfer-Bb_d81e3.js`、`*.d.ts` 逐字节相同。
+- 生效条件（本轮实测）：宿主启动时把插件代码读进内存，改完必须重载页面或重启 DSH。包目录从 `node_modules/@dmh2002/dsh-connect-qoder` 换成 `node_modules/@local/dsh-connect-qoder` 之后，`plugin_manager` 直接回 `application: "restart-required"` / `restartReason: "package-moved"`，热重载不被接受 —— 磁盘上改对了而界面没变，先查进程启动时间，别急着改代码。
+- README 双语同步：删掉「国际版有专属积分包时多一列 SOTA」那段描述，改写为两列 + 分类明细。
+
+## 1.27.1-local.2 (2026-12-05)
+
+> **摘掉输入框与常驻栏的积分读数槽位。**
+
+### 变更
+
+- `registerAllSlots` 只留 `registerSection()` 与 `registerModelLabel()`；`registerComposerCredits()` / `registerStatsCredits()` 不再调用。
+- 渲染函数本身保留（`ComposerCredits` / `ComposerCreditsGate` 未删）：设置页的「在对话框显示积分」与位置下拉仍引用它们，账号池复用同一份投影。
+- 事后看这一步是错的：浮层的唯一入口就是那颗读数，槽位不注册 → 面板打不开。local.3 已恢复。
+
+## 1.27.1-local.1 (2026-12-05)
+
+> **基于上游 1.27.1 建本地分支：改包名，并给发往 Qoder 网关的出站文本加脱敏。**
+
+### 变更
+
+- **包名 `@dmh2002/dsh-connect-qoder` → `@local/dsh-connect-qoder`**：`package.json` 的 `name` / `displayName`（加 `(local fork)`）、`lib/client.js:2` 的模块 id、`QODER_PACKAGE_NAME` 常量，以及注释里写明宿主按 `data-plugin` 回收样式的那个字符串。
+- **网关内容准入脱敏**（`lib/host-heartbeat-BrpIt64I.js:405`）：
+  - 现象：出站文本含宿主产品全名 `DeepSeek Harness` 时，网关不分角色与位置直接回 `10605` / `RESOURCE_LIMIT` 秒拒，并带 `retryAfterSeconds: 30`；等满重发仍然秒拒 —— 那是模板化的假申报，不是限流。
+  - 证据：词级对照，单独 `DeepSeek` 或单独 `Harness` 都放行，只有两词连写触发。
+  - 改法：`GATEWAY_ADMISSION_BLOCKED_TERM = /DeepSeek\s*Harness/gi` 替换为 `DSH`，语义等价。
+  - 范围：只动文本 —— 字符串 `content`、parts 数组里的 `text`、兜底 `prompt`、`tools[].description` 与 `tools[].function.description`，以及 `business.name` 截断前的来源（`lib/host-heartbeat-BrpIt64I.js:1593`）。`tool_calls` 结构、工具名、JSON Schema 一律不动（协议面不能动）。
+  - `scrubOutgoingMessages` 返回新数组、不改写入参（`lib/host-heartbeat-BrpIt64I.js:415`）：调用方可能复用历史消息对象。
+
 ## 1.27.1 (2026-11-20)
 
 > **修 issue #48：上游 `code 147`（付费资源包余额不足）被误判成凭据失效，界面显示
