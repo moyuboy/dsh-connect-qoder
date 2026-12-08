@@ -497,8 +497,13 @@ describe('静态兜底目录', () => {
   /**
    * 兜底目录**照抄上游实测**，而不是抄旧版本。
    *
-   * 事实来源：2026-11-02 用探针（`/tmp/dump-full.mjs`）拉 cn 与 global 两区的
-   * `model/list` 原始行，逐字段抄下来。下表是那两次抓取的结果。
+   * 事实来源：**2026-12-08** 用 `node scripts/probe-models.mjs` 拉 cn 区
+   * `model/list`（15 条），逐字段抄下来。国际版专属的四条（`ultimate` /
+   * `efficient` / `smodel` / `cmodel`）当天没有 global 凭证，仍是 2026-11-02
+   * 的观测 —— 它们在 cn 目录里不存在，所以不受这次刷新影响。
+   *
+   * 上一版（2026-11-02）在这里写死过「MiniMax 不思考」，而 12-08 上游给了它
+   * 完整五档；这类断言的价值恰恰是**逼着复核**：上游一变，这条用例先红。
    */
   const UPSTREAM_FACTS: Record<string, {
     name: string
@@ -511,14 +516,20 @@ describe('静态兜底目录', () => {
   }> = {
     qmodel_38max: { name: 'Qwen3.8-Max', vl: true, efforts: ['xhigh', 'low', 'medium'], defaultEffort: 'medium', canOff: true },
     qfmodel: { name: 'Qwen3.8-Flash', vl: true, efforts: ['xhigh', 'low', 'medium'], defaultEffort: 'medium', canOff: true },
+    qmodel_latest: { name: 'Qwen4-Max', vl: true, efforts: ['xhigh', 'high', 'low'], defaultEffort: 'high', canOff: true },
     dmodel: { name: 'DeepSeek-V4-Pro', vl: true, efforts: ['high', 'max'], defaultEffort: 'max', canOff: true },
-    dfmodel: { name: 'DeepSeek-Flash', vl: true, efforts: ['high', 'low', 'max'], defaultEffort: 'high', canOff: true },
+    dfmodel: { name: 'DeepSeek-Flash', vl: true, efforts: ['high', 'max', 'low'], defaultEffort: 'high', canOff: true },
     gmodel: { name: 'GLM-5.3', vl: true, efforts: ['high', 'low', 'max'], defaultEffort: 'high', canOff: false },
+    gmodel_latest: { name: 'GLM-5.4', vl: true, efforts: ['high', 'low', 'max'], defaultEffort: 'high', canOff: false },
     gfmodel: { name: 'GLM-5.3-Flash', vl: true, efforts: ['high', 'max'], defaultEffort: 'max', canOff: false },
     kmodel_latest: { name: 'Kimi-K3.1-Pro', vl: true, efforts: ['high', 'low', 'max'], defaultEffort: 'high', canOff: false },
     kmodel: { name: 'Kimi-K2.8-Preview', vl: true, efforts: ['high', 'low', 'max'], defaultEffort: 'high', canOff: false },
-    // 上游对 MiniMax 明确 `is_reasoning: false`，且**没有** `thinking_config`。
-    mmodel: { name: 'MiniMax-M3.1-Flash', vl: true, canOff: false },
+    // 12-08：MiniMax-M3.1-Flash 上游给了完整五档，默认 xhigh。
+    mmodel: { name: 'MiniMax-M3.1-Flash', vl: true, efforts: ['xhigh', 'high', 'low', 'max', 'medium'], defaultEffort: 'xhigh', canOff: false },
+    // 12-08 新增：MiniMax-M4（当前 MiniMax 旗舰，0.16×）。
+    mmodel_latest: { name: 'MiniMax-M4', vl: true, efforts: ['xhigh', 'high', 'low', 'max', 'medium'], defaultEffort: 'xhigh', canOff: false },
+    jmodel: { name: 'Step-5', vl: true, efforts: ['high', 'max', 'low', 'medium'], defaultEffort: 'high', canOff: true },
+    xmodel: { name: 'MiMo-V2.6-Pro', vl: true, efforts: ['high', 'low', 'medium'], defaultEffort: 'medium', canOff: true },
     fast: { name: 'Fast', vl: true, canOff: false },
     ultimate: { name: 'Ultimate', vl: true, efforts: ['xhigh', 'high', 'low', 'max', 'medium'], defaultEffort: 'high', canOff: false },
     efficient: { name: 'Efficient', vl: true, canOff: false },
@@ -571,17 +582,26 @@ describe('静态兜底目录', () => {
     }
   })
 
-  it('MiniMax 与上游一致：不是推理模型，也没有档位', () => {
-    // 这一条是用户问的那件事：上游对 MiniMax-M3.1-Flash 声明
-    // `is_reasoning: false` 且没有 `thinking_config`。兜底表此前写的是
-    // `isReasoning: true` —— 那是上游早已不承认的旧声明（那时它还是 M2.7）。
-    const minimax = QODER_FALLBACK_MODELS.find(m => m.key === 'mmodel')!
-    expect(minimax.isReasoning).toBe(false)
-    expect(minimax.thinkingEfforts).toBeUndefined()
-    const info = fallbackModelInfo(minimax)
-    expect(info.supportsThinking).toBe(false)
-    expect(info.thinkingEfforts).toBeUndefined()
-    expect(info.canDisableThinking).toBe(false)
+  it('MiniMax 与上游一致：M3.1-Flash 与 M4 都是带五档的推理模型', () => {
+    // 2026-12-08 复核：这两条上游都给全了 `thinking_config`（默认档 xhigh），
+    // 而 11-02 的观测是「M3.1-Flash 不思考、没有档位」。兜底表若还停在旧结论，
+    // 网关不可达的用户会看到两个**少了档位**的 MiniMax。
+    for (const key of ['mmodel', 'mmodel_latest']) {
+      const minimax = QODER_FALLBACK_MODELS.find(m => m.key === key)!
+      expect(minimax.isReasoning, `${key} 是否推理模型`).toBe(true)
+      expect(minimax.thinkingEfforts, `${key} 的档位`).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+      expect(minimax.defaultThinkingEffort, `${key} 的默认档`).toBe('xhigh')
+      const info = fallbackModelInfo(minimax)
+      expect(info.supportsThinking, `${key} 投影后是否支持思考`).toBe(true)
+      expect(info.thinkingEfforts, `${key} 投影后的档位`).toEqual(minimax.thinkingEfforts)
+      // 上游没有 `disabled` 字段：能关思考是「上游显式声明」才给的（见 offDefaultFor）。
+      expect(info.canDisableThinking, `${key} 投影后能否关掉思考`).toBe(false)
+    }
+    // M4 的基准倍率是 0.16，不是 0 —— 「限时免费」是账号级每日额度，
+    // 上游 `model/list` 的 `is_free` 仍是 false（见 catalog.ts 文件头那段）。
+    const m4 = QODER_FALLBACK_MODELS.find(m => m.key === 'mmodel_latest')!
+    expect(m4.priceFactor).toBe(0.16)
+    expect(m4.displayName).toBe('MiniMax-M4')
   })
 
   it('兜底出来的模型仍然能拿到真实的档位表（不是全 null 的 map）', () => {

@@ -62,14 +62,19 @@ export const NATIVE_MODALITY_BY_MODEL_ID: Readonly<Record<string, 'text' | 'mult
   // ── cn 与 global 共有的 ──
   // 实测 2026-10-29：全部能读图（数字 7 / 双色图交叉复核）。
   'qmodel_38max': 'multimodal', // Qwen3.8-Max
+  'qmodel_latest': 'multimodal', // Qwen4-Max（2026-12-08 新增，上游 is_vl: true）
   'qfmodel': 'multimodal', // Qwen3.8-Flash
   'dmodel': 'multimodal', // DeepSeek-V4-Pro
   'dfmodel': 'multimodal', // DeepSeek-Flash
   'gmodel': 'multimodal', // GLM-5.3
+  'gmodel_latest': 'multimodal', // GLM-5.4（2026-12-08 新增，上游 is_vl: true）
   'gfmodel': 'multimodal', // GLM-5.3-Flash
   'kmodel_latest': 'multimodal', // Kimi-K3.1-Pro
   'kmodel': 'multimodal', // Kimi-K2.8-Preview
   'mmodel': 'multimodal', // MiniMax-M3.1-Flash
+  'mmodel_latest': 'multimodal', // MiniMax-M4（2026-12-08 新增，原生多模态）
+  'jmodel': 'multimodal', // Step-5（2026-12-08 新增，上游 is_vl: true）
+  'xmodel': 'multimodal', // MiMo-V2.6-Pro（2026-12-08 新增，上游 is_vl: true）
   'fast': 'multimodal', // Fast
 
   // ── 仅国际版下发（cn 没有这几条）──
@@ -82,14 +87,19 @@ export const NATIVE_MODALITY_BY_MODEL_ID: Readonly<Record<string, 'text' | 'mult
   // 目录里的 `key` 是短 id，但旧存档、外部选择器、以及本模块的显示名兜底
   // （`modalityKeyOf`）都可能拿厂商名来查。别名与主键同结论。
   'qwen3.8-max': 'multimodal',
+  'qwen4-max': 'multimodal',
   'qwen3.8-flash': 'multimodal',
   'deepseek-v4-pro': 'multimodal',
   'deepseek-flash': 'multimodal',
   'glm-5.3': 'multimodal',
+  'glm-5.4': 'multimodal',
   'glm-5.3-flash': 'multimodal',
   'kimi-k3.1-pro': 'multimodal',
   'kimi-k2.8-preview': 'multimodal',
   'minimax-m3.1-flash': 'multimodal',
+  'minimax-m4': 'multimodal',
+  'step-5': 'multimodal',
+  'mimo-v2.6-pro': 'multimodal',
   'sonus': 'multimodal',
   'cantus': 'multimodal',
 

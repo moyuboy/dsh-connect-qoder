@@ -44,6 +44,33 @@
   `versionDrift`）与 `tests/local-install-plan.spec.ts`（5 条）：两个脚本共用同一套
   决策，范围/标签/`file:` spec 一律退回构建版本（对齐没有意义）。
 
+## 1.27.6 (2026-12-08)
+
+> **上游目录变了：MiniMax 换成 M4（0.16×，限时免费），Qwen 上了 Qwen4-Max，GLM 上了 5.4。**
+
+### 新增
+
+- **静态兜底目录按上游实测整表复核**（2026-12-08 10:08，国内版）：新增
+  `qmodel_latest`（Qwen4-Max，0.4×，1M）、`gmodel_latest`（GLM-5.4，0.8×）、
+  `mmodel_latest`（MiniMax-M4，0.16×，180K，五档思考且默认 `xhigh`、不可关）、
+  `jmodel`（Step-5，0.18×，1M）、`xmodel`（MiMo-V2.6-Pro，0.1×，1M）；
+  `dmodel` 原生窗口改 96K、`gfmodel` 改 1M、`fast` 倍率 0.6 且 `isReasoning: true`。
+- **MiniMax-M4 的「限时免费」不写进目录**：`/sash/api/v1/me/campaigns` 与
+  `/sash/api/v2/me/usage` 都没有这项，上游 `is_free` 也是 `false`——免费是
+  账号级运营（12/08 01:00–12/12 24:00 每日额度内 0×，超出按 8 折即 0.16×，
+  零点重置），静态目录只放基准倍率。
+- 原生多模态名单补五个新模型（Qwen4-Max / GLM-5.4 / MiniMax-M4 / Step-5 /
+  MiMo-V2.6-Pro）及别名。
+- `pnpm run probe:models`：只读探针，把上游 `/algo/api/v2/model/list` 归一化
+  打印（倍率、档位、窗口、活动），以后复核目录直接跑它，不用再临时拼 curl。
+- 国际版（`qoder-global`）本次**未复核**：凭据库 `ENOENT`，沿用上次快照。
+
+### 测试
+
+- `tests/catalog.spec.ts` 的 `UPSTREAM_FACTS` 换成 19 条实测快照；
+  `tests/persisted-catalog.spec.tsx` 的「无档位」例子改用 `fast`
+  （MiniMax 现在五档齐备，旧断言已过期）。
+
 ## 1.27.5 (2026-12-04)
 
 > **面板两处观感问题：表头与数字不在一条线上；积分只有一个总数，看不出组成。**

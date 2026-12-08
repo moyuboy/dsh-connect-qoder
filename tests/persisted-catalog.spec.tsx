@@ -255,7 +255,7 @@ describe('保存的目录条目：客户端输出与读取端判据必须对齐'
       expect(typeof entry['maxOutputTokens']).toBe('number')
     }
     // 兜底目录现在**照抄上游**，所以档位是逐模型声明的：有档位的条目带
-    // `thinkingEfforts`，上游没声明档位的（MiniMax / Fast / Efficient）不带
+    // `thinkingEfforts`，上游没声明档位的（Fast / Efficient）不带
     // —— 而不是带一个 `[]`。
     const entries = payload.lastCatalog as unknown as Array<Record<string, unknown>>
     const withEfforts = entries.filter(entry => entry['thinkingEfforts'] !== undefined)
@@ -265,10 +265,15 @@ describe('保存的目录条目：客户端输出与读取端判据必须对齐'
     for (const entry of withoutEfforts) {
       expect(Array.isArray(entry['thinkingEfforts'])).toBe(false)
     }
-    // MiniMax 是上游明确不提供思考的那一条：它既没有档位，也不该被标成支持。
+    // 2026-12-08 复核后 MiniMax 不再是「没有档位」的那一条：M3.1-Flash 与 M4
+    // 上游都给全了五档。没有档位的例子改用 `fast`（上游 is_reasoning: true，
+    // 但没有 thinking_config）。
     const minimax = entries.find(entry => entry['key'] === 'mmodel')!
-    expect(minimax['thinkingEfforts']).toBeUndefined()
-    expect(minimax['supportsThinking']).toBe(false)
+    expect(minimax['thinkingEfforts']).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+    expect(minimax['supportsThinking']).toBe(true)
+    const fast = entries.find(entry => entry['key'] === 'fast')!
+    expect(fast['thinkingEfforts']).toBeUndefined()
+    expect(fast['supportsThinking']).toBe(true) // 上游 is_reasoning: true，只是没有档位
   })
 
   it('活动规则随条目往返，读回的形状与写下去的一致', () => {

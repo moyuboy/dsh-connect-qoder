@@ -36,14 +36,25 @@ export interface QoderFallbackModel {
  *
  * ## 这张表的依据
  *
- * 每一行都抄自**上游 `model/list` 的实测结果**（2026-11-02，cn 与 global 两区
- * 各抓一次，`/tmp/dump-full.mjs` 探针）。不是凭模型名推的，也不是抄旧版本。
+ * 每一行都抄自**上游 `model/list` 的实测结果**，不是凭模型名推的，也不是抄旧版本。
+ * 最近一次全表复核：**2026-12-08**（`node scripts/probe-models.mjs`，cn 区 15 条；
+ * 同日 global 区没有可用凭证，国际版专属的四条仍是 2026-11-02 的观测，标了「未复核」）。
  *
- * 它此前已经**整体过期**：表里的 `qmodel_latest` / `qmodel_preview` /
- * `qmodel` / `q36fmodel` / `gm51model` 五个 key 在上游**已经不存在**了
- * （上游换成了 `qmodel_38max` / `qfmodel` / `gmodel`），模型名也停在
- * Qwen3.7-Max、GLM-5.2、MiniMax-M2.7 那一代。网关不可达时兜出来的目录因此
- * 一半是**上游没有的模型**。
+ * 上一版（2026-11-02）整体过期过一次：`qmodel_latest` / `qmodel_preview` /
+ * `qmodel` / `q36fmodel` / `gm51model` 五个 key 在上游消失，模型名停在
+ * Qwen3.7-Max、GLM-5.2、MiniMax-M2.7 那一代。这次复核同样换掉了半张表：
+ * 新增 `qmodel_latest`（Qwen4-Max）、`gmodel_latest`（GLM-5.4）、
+ * `mmodel_latest`（MiniMax-M4）、`jmodel`（Step-5）、`xmodel`（MiMo-V2.6-Pro），
+ * 并且 `mmodel`（MiniMax-M3.1-Flash）**从「不思考」变成了带五档的推理模型**、
+ * `fast` 的倍率 0.8 → 0.6、`dmodel` 的原生窗口 180K → 96K、`gfmodel` 提到 1M。
+ *
+ * ## 关于「限时免费」
+ *
+ * 2026-12-08 01:00–12-12 24:00（UTC+8）MiniMax-M4 在 Qoder 有**每日免费额度**
+ * （额度内 0× 不扣积分，超出按 0.16×）。这不是 `model/list` 里的字段：上游对该行
+ * 的 `is_free` 仍是 false、`promotion` 也是空的，免费额度是**账号级、按天重置**
+ * 的运营动作。所以这张表照抄 `price_factor: 0.16`，**不**把「免费」写成模型属性
+ * ——写进来就会在 12-12 之后变成一句假话，而兜底表是最难被用户质疑的一处数据。
  *
  * ## 为什么兜底目录也要照抄上游的思考声明
  *
@@ -52,9 +63,11 @@ export interface QoderFallbackModel {
  * 的每一项都必须能回答与上游同样的三个问题：这个模型支不支持思考、有哪些档位、
  * 能不能关掉。
  *
- * MiniMax 是这件事的现成例子：上游对 `mmodel` 声明 `is_reasoning: false` 且
- * **根本没有** `thinking_config` 字段（旧兜底表却写着 `isReasoning: true`）。
- * 兜底目录若继续这么写，一个网关不可达的用户就会看到一个「上游没有的档位」。
+ * `mmodel` 是这件事的现成例子，而且**结论反过来了**：2026-11-02 它还是
+ * `is_reasoning: false` 且没有 `thinking_config`（当时写 `isReasoning: true`
+ * 才是错的），2026-12-08 上游给了完整的五档配置。兜底表若还写着「不思考」，
+ * 网关不可达的用户就会看到一个**少了档位**的模型 —— 两个方向都会错，所以这张表
+ * 必须跟着上游复核，而不是一次抄完吃三年。
  *
  * ## 两区的差异怎么处理
  *
@@ -88,8 +101,17 @@ export const QODER_FALLBACK_MODELS: QoderFallbackModel[] = [
     canDisableThinking: true,
   },
   {
+    // 2026-12-08 新增：Qwen 的旗舰换成了 Qwen4-Max，原生窗口直接 1M。
+    key: 'qmodel_latest', displayName: 'Qwen4-Max', isVl: true, isReasoning: true,
+    priceFactor: 0.4, maxInputTokens: 1_000_000,
+    thinkingEfforts: ['low', 'high', 'xhigh'], defaultThinkingEffort: 'high',
+    canDisableThinking: true,
+  },
+  {
     key: 'dmodel', displayName: 'DeepSeek-V4-Pro', isVl: true, isReasoning: true,
-    priceFactor: 0.5, maxInputTokens: 180_000,
+    // 2026-12-08：原生窗口从 180K 降到 96K（上游 `max_input_tokens` 原话），
+    // 档位表里另有 200K / 400K / 1M 可选。
+    priceFactor: 0.5, maxInputTokens: 96_000,
     thinkingEfforts: ['high', 'max'], defaultThinkingEffort: 'max',
     canDisableThinking: true,
   },
@@ -106,8 +128,15 @@ export const QODER_FALLBACK_MODELS: QoderFallbackModel[] = [
     canDisableThinking: false,
   },
   {
+    // 2026-12-08 新增：GLM 的旗舰是 5.4，与 5.3 同价同档，两条并存下发。
+    key: 'gmodel_latest', displayName: 'GLM-5.4', isVl: true, isReasoning: true,
+    priceFactor: 0.8, maxInputTokens: 180_000,
+    thinkingEfforts: ['low', 'high', 'max'], defaultThinkingEffort: 'high',
+    canDisableThinking: false,
+  },
+  {
     key: 'gfmodel', displayName: 'GLM-5.3-Flash', isVl: true, isReasoning: true,
-    priceFactor: 0.1, maxInputTokens: 180_000,
+    priceFactor: 0.1, maxInputTokens: 1_000_000,
     thinkingEfforts: ['high', 'max'], defaultThinkingEffort: 'max',
     canDisableThinking: false,
   },
@@ -124,20 +153,47 @@ export const QODER_FALLBACK_MODELS: QoderFallbackModel[] = [
     canDisableThinking: false,
   },
   {
-    // MiniMax：上游 `is_reasoning: false` 且**没有** `thinking_config` 字段，
-    // 所以它没有档位、也没有 off 档。老兜底表写的 `isReasoning: true` 是上游
-    // 早已不承认的旧声明（那时它还是 MiniMax-M2.7）。
-    key: 'mmodel', displayName: 'MiniMax-M3.1-Flash', isVl: true, isReasoning: false,
+    // 2026-12-08：MiniMax-M3.1-Flash 现在是**带五档的推理模型**（上游给了完整
+    // `thinking_config`，默认档 `xhigh`）。上一版这里写的是「不思考、没有档位」，
+    // 那是 11-02 的事实，早已过期。
+    key: 'mmodel', displayName: 'MiniMax-M3.1-Flash', isVl: true, isReasoning: true,
     priceFactor: 0.1, maxInputTokens: 180_000,
+    thinkingEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultThinkingEffort: 'xhigh',
     canDisableThinking: false,
   },
   {
-    key: 'fast', displayName: 'Fast', isVl: true, isReasoning: false,
-    priceFactor: 0.8, maxInputTokens: 200_000,
+    // 2026-12-08 新增：MiniMax-M4，当前 MiniMax 最强的一代。
+    // 12-08 01:00–12-12 24:00 有**账号级每日免费额度**（额度内 0×），但上游
+    // `model/list` 对该行的 `is_free` 仍是 false、`promotion` 为空 —— 所以这里
+    // 只写 0.16 的基准倍率，不把「限时免费」写成模型属性（见文件头那段说明）。
+    key: 'mmodel_latest', displayName: 'MiniMax-M4', isVl: true, isReasoning: true,
+    priceFactor: 0.16, maxInputTokens: 180_000,
+    thinkingEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultThinkingEffort: 'xhigh',
+    canDisableThinking: false,
+  },
+  {
+    // 2026-12-08 新增：阶跃 Step-5，原生 1M 窗口、四档。
+    key: 'jmodel', displayName: 'Step-5', isVl: true, isReasoning: true,
+    priceFactor: 0.18, maxInputTokens: 1_000_000,
+    thinkingEfforts: ['low', 'medium', 'high', 'max'], defaultThinkingEffort: 'high',
+    canDisableThinking: true,
+  },
+  {
+    // 2026-12-08 新增：MiMo-V2.6-Pro，原生 1M 窗口、三档、可关思考。
+    key: 'xmodel', displayName: 'MiMo-V2.6-Pro', isVl: true, isReasoning: true,
+    priceFactor: 0.1, maxInputTokens: 1_000_000,
+    thinkingEfforts: ['low', 'medium', 'high'], defaultThinkingEffort: 'medium',
+    canDisableThinking: true,
+  },
+  {
+    // 2026-12-08：倍率 0.8 → 0.6；上游 `is_reasoning: true` 但**没有**
+    // `thinking_config`（既无档位也无 disabled），所以按本表规则没有档位、也不能关。
+    key: 'fast', displayName: 'Fast', isVl: true, isReasoning: true,
+    priceFactor: 0.6, maxInputTokens: 200_000,
     canDisableThinking: false,
   },
 
-  // ── 仅国际版下发（cn 没有这几条）──
+  // ── 仅国际版下发（cn 没有这几条；2026-12-08 未复核，仍是 11-02 的观测）──
   {
     key: 'ultimate', displayName: 'Ultimate', isVl: true, isReasoning: true,
     priceFactor: 2, maxInputTokens: 180_000,

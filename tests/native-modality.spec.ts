@@ -107,7 +107,9 @@ describe('modalityKeyOf', () => {
   })
 
   it('falls back to the display name when the key is an internal short id', () => {
-    expect(modalityKeyOf('qmodel_latest', 'Qwen3.7-Max')).toBe('qwen3.7-max')
+    // 2026-12-08：`qmodel_latest` 现在是表里的正式条目（Qwen4-Max），拿它当
+    // 「表里没有的短 id」已经不成立 —— 换成上游早已下线的 `qmodel_preview`。
+    expect(modalityKeyOf('qmodel_preview', 'Qwen3.7-Max')).toBe('qwen3.7-max')
   })
 
   it('returns the normalized key when neither matches (caller sees unknown)', () => {
