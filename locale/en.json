@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Connect Qoder (local build)",
+    "description": "Connect Qoder (Lingma) to DSH: PAT account pool, daily check-in, credit readouts and the model catalog, for both the China and global gateways. The card title and description come from this file; the package name stays @dmh2002/dsh-connect-qoder because it is the install identity."
+  }
+}

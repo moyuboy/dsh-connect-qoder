@@ -51,6 +51,16 @@
 ### 变更
 
 - `package.json` 版本 `1.27.7 → 1.27.8`。**无行为变更、无代码变更。**
+- `displayName` 改为 `DSH Connect Qoder · 本地构建`（元数据层标记，npm 页面会读）。
+  `name` 不动：它是安装标识，改了会让 profile 的 `file:` spec 与
+  `node_modules/@dmh2002/…` 路径一起失效。**发布回 npm 前两处都要改回**
+  `DSH Connect Qoder`（见 `RELEASING.md` §3）。
+- **新增 `locale/zh.json` / `locale/en.json`（真正的展示名来源）**：插件管理器与设置页
+  读的是**导出的 locale JSON** 里的 `meta.title` / `meta.description`，`package.json`
+  的 `displayName` 不参与渲染；缺这两个文件时按 DSH 文档回落到 `package.json` 的
+  `name`，所以卡片标题一直是 `@dmh2002/dsh-connect-qoder`（用户实拍）。
+  现在标题是 `DSH Connect Qoder（本地构建）` / `DSH Connect Qoder (local build)`。
+  `exports` 增 `./locale/*.json`，`files` 增 `locale`。
 - 为什么要动：profile 里装的是 `file:` 指向的本地 tarball，而 npm 上仍是 1.27.1。
   本地构建若长期停在同一个号（1.27.7 已打过两次包），`verify:installed` 只能证明
   「版本相等」，分不清「这次装的是不是刚打的那份 tgz」。版本继续递增后，

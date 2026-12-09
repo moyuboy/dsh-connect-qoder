@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Connect Qoder（本地构建）",
+    "description": "把 Qoder（通义灵码）接入 DSH：PAT 多账号池、每日签到、积分读数与模型目录，国内版与国际版双区域并行。插件页标题与说明来自本文件；包名仍是 @dmh2002/dsh-connect-qoder —— 它是安装标识，改了会让 profile 的 file: spec 失效。"
+  }
+}

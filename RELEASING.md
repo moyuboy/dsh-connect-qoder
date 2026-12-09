@@ -113,6 +113,10 @@ git -C ../deepseek-harness tag -l 'dsh-v0.3.*'
 
 手动改 `package.json` 的 `version` 字段。
 
+> **发布前还要检查 `displayName`**：本地构建期它是 `DSH Connect Qoder · 本地构建`，
+> 发布到 npm 前必须改回 `DSH Connect Qoder`。`name` 不动 —— 它是安装标识，
+> 改它会让 profile 的 `file:` spec 与 `node_modules` 路径一起失效。
+
 > 后续步骤以目标版本号 `X.Y.Z` 指代。
 
 ### 4. 更新 CHANGELOG.md
