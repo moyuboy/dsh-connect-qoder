@@ -44,6 +44,43 @@
   `versionDrift`）与 `tests/local-install-plan.spec.ts`（5 条）：两个脚本共用同一套
   决策，范围/标签/`file:` spec 一律退回构建版本（对齐没有意义）。
 
+## 1.27.7 (2026-12-09)
+
+> **纯工程化：把 workbuddy 的「坏产物在构建期就红」搬到本仓库。不改运行时行为。**
+
+### 新增
+
+- **`prepack` 加 PII 门禁**（`npm run build && pnpm run check:pii`）：隐私扫描以前
+  只在 CI / 手动跑 `pnpm test` 时生效，现在**打包路径**上就必须过。参照 workbuddy
+  的 `prepack: build && node scripts/check-pii.mjs`；本仓库的扫描器就是
+  `tests/privacy.spec.ts`，所以 `check:pii` 直接跑它，不另写一套规则。
+- **`scripts/verify-entry-artifacts.mjs`（`pnpm run verify:entries`），并接进
+  `build`**：断言 `lib/index.js`、`index.d.ts`、`client.js`、`bin.js` 存在且非空，
+  宿主产物含实现标记 `scrubOutgoingBody`、客户端产物含类名前缀 `dsm-qoder-`，
+  `lib/` 里没有 `.ts` / `.map` 中间产物。`tsdown` 对入口缺失不总是硬失败，这条
+  把「构建静默坏」提前到构建当场。
+- **`docs/SEMANTICS-OUTBOUND.md`**：出站脱敏与内容准入的语义契约页（唯一权威定义、
+  已知限制、`10605` 判定归属、验证路径）。参照 workbuddy 的
+  `docs/STABLE-KEY-SEMANTICS.md`，但只写本插件自己的行为。
+- **`RELEASING.md` §4.1**：测试文件名带 issue 号、CHANGELOG 写「不做的事」、
+  新断言附一条变异说明、高风险开关要有语义契约页。
+
+### 变更
+
+- **`check` 顺序改为 `typecheck → build → check:pii → test`**（原来 test 在 build 前）。
+  测试应当跑在**产物**上；顺序反了会出现「测试绿、产物坏」的组合。
+
+### 不做的事
+
+- **不加 `prepare: npm run build`**（workbuddy 有）：pnpm 在 `pnpm install` 之后会
+  跑 `prepare`，于是**每一次装依赖都会整包重建**；2026-12-09 实测那条路直接让
+  `pnpm install` 因构建自检失败而退出。本仓库的发布路径是 `pack:local`（`npm pack`
+  触发 `prepack`），`prepare` 在这里只增加失败面。
+- **不把 peer 标成 `optional`**：workbuddy 把 `react` / `@earendil-works/pi-ai` /
+  `client-ui-*` 标了 optional，但本仓库这些在 `src/adapter.ts:15`、`src/index.tsx:17-22`
+  等处是**静态 import**，标 optional 会把「装不上时的硬失败」推迟成「启动时的运行
+  错误」，反而更难查。等真的需要按宿主能力降级时再改代码 + 元数据一起动。
+
 ## 1.27.6 (2026-12-08)
 
 > **上游目录变了：MiniMax 换成 M4（0.16×，限时免费），Qwen 上了 Qwen4-Max，GLM 上了 5.4。**
