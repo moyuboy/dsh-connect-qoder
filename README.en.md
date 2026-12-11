@@ -324,15 +324,19 @@ pnpm exec dsh-connect-qoder doctor --json        # machine-readable output
 
 ## Supported host line
 
-| Host | Peer range |
+| Host | Declaration |
 | --- | --- |
-| DSH (`@deepseek-ai/*`) | `>=0.1.7-rc.1 <0.2.0-0 \|\| >=0.2.0-rc.1 <0.3.0-0 \|\| >=0.2.1-rc.1 <0.3.0-0 \|\| >=0.2.2-rc.1 <0.3.0-0` |
-| `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.0.0 <2.0.0` |
+| DSH | `engines.dsh: "^0.3.0-alpha.1"` — **this alone decides** compatibility |
+| DSH packages (`@deepseek-ai/dsh-*`) | `>=0.3.0-alpha.1 <0.4.0-0` (in `peerDependencies`, documentation only; ignored by the host whenever `engines.dsh` exists) |
+| `@earendil-works/pi-ai` | `>=1.9.0 <2.0.0` |
 | Node.js | `^22.19.0 \|\| >=24.0.0` |
 
-> Enforced by `tests/dsh-line.spec.ts`. DSH only ships prereleases, and node-semver admits a prerelease **only** when some comparator in the range names that exact `major.minor.patch` tuple *and* carries a prerelease tag — so every new line needs its own branch. Writing `>=0.1.7-rc.1 <0.3.0-0` silently excludes the whole `0.2.0-rc.*` line; likewise `>=0.2.0-rc.1` does **not** cover `0.2.1-rc.1` (which Desktop 0.2.1-rc.1 ships). The upper bound must keep `-0` (`<0.3.0` blocks nothing).
+> **The 0.3 adaptation (`1.27.1-local.7`)**:
 >
-> **Two semver readings coexist** (corrected by measurement in 1.1.2): **npm / pnpm installation** uses node-semver's **standard** reading, so a new patch line's rc (`0.2.2-rc.1` got its branch on 2026-11-05; `0.2.3-rc.1` is next) really does still need a hand-added branch — that is what `UNGATED_PRERELEASES` tracks. But the **host's plugin-compatibility gate does not use the standard reading**: `dsh-app-boot` calls `semver.satisfies(v, range, { includePrerelease: true })`, under which `>=0.2.1-rc.1 <0.3.0-0` alone covers the **whole `0.2.x` line** (`0.2.2-rc.1`, `0.2.9` all pass) while `0.3.0-rc.1` is still blocked by the ceiling. 1.1.0/1.1.1 claimed "no static range can cover any `0.2.x` prerelease" — true for npm, false for the host gate, now corrected.
+> 1. DSH `0.3.0-alpha.1` no longer installs `@deepseek-ai/dsh-client-ui-settings-plugins`, so `dsh.client.inject` no longer lists it — naming a package that is not installed makes the browser half fail during module resolution.
+> 2. `engines.dsh` is new. **When present it alone decides.** Upstream 1.27.1 capped every `peerDependencies` entry at `<0.3.0-0`, and `0.3.0-alpha.1` does not satisfy that (in prerelease ordering `0.3.0-0` sorts below `0.3.0-alpha.1`), so the whole 0.3 line was judged incompatible and the plugin was skipped.
+> 3. `engines.dsh` and `peerDependencies` therefore move together: the first is the gate, the second is for humans and pnpm. Their agreement is asserted by `scripts/verify-artifacts.mjs` (`engines.dsh` present; no `<0.3.0-0`-style ceiling that would lock 0.3 out).
+> 4. `pi-ai` gets its own row: the 0.3 host pins it at 1.9.0, and 1.x has a different context contract from 0.85 (1.x normalizes in the Models layer). Declaration and detection must agree, or you get the silent tool-drop defect fixed in 1.1.0 — see `docs/DSH-0.2.1-RC1-FOLLOWUP.md`.
 >
 > **pi-ai gets its own row** because it changed major: Desktop 0.2.1-rc.1 moved pi-ai from 0.85 to 1.x, and the two generations consume different context shapes (1.x normalizes in its Models layer). The declaration and the runtime detection must agree — otherwise you get the silent tool-loss bug fixed in 1.1.0. See [`docs/DSH-0.2.1-RC1-FOLLOWUP.md`](docs/DSH-0.2.1-RC1-FOLLOWUP.md).
 

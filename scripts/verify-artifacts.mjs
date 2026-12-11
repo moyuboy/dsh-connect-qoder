@@ -524,12 +524,78 @@ function checkRouteConstants() {
  * 运行
  * ------------------------------------------------------------------ */
 
+/**
+ * 清单兼容性：0.3 线的门禁只看 `engines.dsh`，而 `peerDependencies` 是给人看的。
+ *
+ * 为什么需要这条：`engines.dsh` 缺失时宿主回落到 peerDependencies，而上游 1.27.1 的
+ * 上界全是 `<0.3.0-0` —— `0.3.0-alpha.1` 不满足它，整条 0.3 线被判不兼容、插件被跳过，
+ * 而磁盘上的代码看起来完全正常（1.27.1-local.7 的现场）。反过来，只改 peers 不改
+ * engines 也没用：有 engines 时宿主只认 engines。
+ *
+ * 另外两条同源约束：
+ * - `dsh.client.platform` 必须是字符串（0.3 的 client-modules 校验会抛）；
+ * - `dsh.client.inject` 不得再列 0.3 已移除的 `dsh-client-ui-settings-plugins`，
+ *   列一个装不上的包会让浏览器半在模块解析阶段失败。
+ */
+function checkManifestCompat() {
+  const pkgRead = readText(FILES.pkg);
+  if (!pkgRead.ok) return { ok: false, reason: pkgRead.error };
+  let pkg;
+  try {
+    pkg = JSON.parse(pkgRead.text);
+  } catch (error) {
+    return { ok: false, reason: `package.json 不是合法 JSON：${error.message}` };
+  }
+
+  const problems = [];
+  const details = [];
+
+  const enginesDsh = pkg?.engines?.dsh;
+  if (typeof enginesDsh !== "string" || enginesDsh.trim() === "") {
+    problems.push("engines.dsh 缺失或不是非空字符串（有它时宿主只认它）");
+  } else {
+    details.push(`engines.dsh = "${enginesDsh}"`);
+  }
+
+  const platform = pkg?.dsh?.client?.platform;
+  if (typeof platform !== "string" || platform.trim() === "") {
+    problems.push("dsh.client.platform 不是非空字符串");
+  } else {
+    details.push(`dsh.client.platform = "${platform}"`);
+  }
+
+  const inject = pkg?.dsh?.client?.inject;
+  if (inject === undefined) {
+    details.push("dsh.client.inject 缺席（允许）");
+  } else if (!Array.isArray(inject) || inject.some((item) => typeof item !== "string")) {
+    problems.push("dsh.client.inject 必须是字符串数组");
+  } else {
+    details.push(`dsh.client.inject = [${inject.map((item) => JSON.stringify(item)).join(", ")}]`);
+    if (inject.includes("@deepseek-ai/dsh-client-ui-settings-plugins")) {
+      problems.push("dsh.client.inject 仍列着 0.3 已移除的 @deepseek-ai/dsh-client-ui-settings-plugins");
+    }
+  }
+
+  const peers = pkg?.peerDependencies ?? {};
+  const ceilings = Object.entries(peers)
+    .filter(([, range]) => typeof range === "string" && range.includes("<0.3.0-0"))
+    .map(([name]) => name);
+  if (ceilings.length > 0) {
+    problems.push(`peerDependencies 仍有 <0.3.0-0 上界（会把 0.3 挡在门外）：${ceilings.join(", ")}`);
+  }
+  details.push(`peerDependencies 含 <0.3.0-0 上界的条目：${ceilings.length}`);
+
+  if (problems.length > 0) return { ok: false, reason: problems.join("; "), details };
+  return { ok: true, details };
+}
+
 const CHECKS = [
   ["入口 ESM 解析（node --check）", checkEntrySyntax],
   ["必需/禁止字符串", checkRequiredAndForbiddenStrings],
   ["中英 locale key 对称", checkLocaleSymmetry],
   ["版本一致（package.json ⇄ QODER_CONNECT_VERSION）", checkVersionConsistency],
   ["路由常量一致（usage / account-credits）", checkRouteConstants],
+  ["清单兼容性（engines.dsh / client 清单 / peer 上界）", checkManifestCompat],
 ];
 
 console.log("dsh-connect-qoder 产物校验（lib/ 为唯一发布物）");

@@ -2,6 +2,57 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.7 (2026-12-11)
+
+> **适配 DSH `0.3.0-alpha.1`：补 `engines.dsh`、去掉 0.3 已移除的 client inject 包，
+> 并把这两件事写进产物校验。** 之前插件在 0.3 下被整条跳过，日志原文：
+> `Plugin @local/dsh-connect-qoder@1.27.1-local.6 is incompatible with dsh 0.3.0-alpha.1`。
+
+### 变更
+
+- **新增 `engines.dsh: "^0.3.0-alpha.1"`**（`package.json`）。
+  - 根因：上游 1.27.1 的 `peerDependencies` 上界全是 `<0.3.0-0`。预发布排序里
+    `0.3.0-0` 小于 `0.3.0-alpha.1`，所以 `0.3.0-alpha.1` **不满足** `<0.3.0-0` ——
+    整条 0.3 线被判不兼容。而 `engines.dsh` 一旦存在，宿主只看它、忽略 peers。
+  - 为什么不能只改 peers：两个字段目前是"门禁"和"文档"两件事；`engines.dsh` 决定放不放行，
+    peers 只影响 pnpm 告警与读者认知。只改一边，另一边仍是错的。
+- **`peerDependencies` 重写为 0.3 线**：`@deepseek-ai/dsh-*` 全部 `>=0.3.0-alpha.1 <0.4.0-0`，
+  `@deepseek-ai/cordis` `>=4.2.0-alpha.4 <5.0.0`，`@earendil-works/pi-ai` `>=1.9.0 <2.0.0`
+  （宿主 0.3 把 pi-ai 定在 1.9.0）；删除 `@deepseek-ai/dsh-client-ui-settings-plugins` 这一条
+  —— 0.3 已不再安装这个包。
+- **`dsh.client.inject` 去掉 `@deepseek-ai/dsh-client-ui-settings-plugins`**，保留
+  `dsh-client-ui-settings` / `dsh-client-ui-slots` / `dsh-client-locale`。列一个装不上的包，
+  浏览器半会在模块解析阶段失败；0.3 的 `client-modules` 对 `dsh.client.platform`（必填字符串）
+  与 `inject`（可选字符串数组）的校验也在这轮实测确认过，清单形状未变。
+- **`scripts/verify-artifacts.mjs` 新增第 6 项「清单兼容性」**：`engines.dsh` 非空、
+  `dsh.client.platform` 是字符串、`inject` 不含已移除的包、`peerDependencies` 里不得再有
+  `<0.3.0-0` 上界。这条断言直接对应本轮的两个现场错误，避免下次升级时"代码看起来没问题、
+  插件却被静默跳过"。
+- **中英 README 的「受支持的宿主范围」整段重写**：原表 + 关于 semver 预发布的三段长注释
+  描述的是 0.2 线的历史（还引用了本仓库并不存在的 `tests/dsh-line.spec.ts`），改成
+  `engines.dsh` 主导 + 0.3 适配的四条要点。
+
+### 验证
+
+- 重装 bundle（`remove_bundle` → `install_bundle`，版本 `1.27.1-local.7`）后，启动器日志里
+  **不再出现** qoder 的 `incompatible` 行；同一份日志里 `dsh-connect-workbuddy@5.38.12`、
+  `dsh-codex-subscription`、`dsh-session-superagent`、`@deepseek-ai/dsh-subagent-codex`
+  仍是 incompatible（不是本仓库，未动）。
+- `list_plugins`：`include:dsh-connect-qoder` / `@local/dsh-connect-qoder` / `enabled: true` /
+  `fiberPhase: "active"` —— 宿主半在 0.3 下真的跑起来了。`apply()` 能执行，说明
+  `@earendil-works/pi-ai/api/openai-completions.lazy`（1.9.0 的 `./api/*` 导出仍覆盖）、
+  `dsh-llm` 的 `ReasoningEffortId` / `resolveRetryPolicy`、`PiAiAdapter`、以及随包携带的
+  `@deepseek-ai/schemastery@3.18.4` 都还能加载。
+- `node scripts/verify-artifacts.mjs` → **6 passed, 0 failed**（新增清单检查通过）。
+
+### 边界
+
+- **浏览器半没有做真机视觉回归**：本会话没有可用的桌面截图工具，只做到"清单形状与宿主校验器一致
+  + 宿主半 active"。刷新页面或重开 DSH 后由肉眼确认。
+- `devDependencies` 仍是 0.2 线的写法（链接安装不会安装它们，仅文档滞后），留待与上游对齐时一并清。
+- 随包携带的 `schemastery` 仍是 3.18.4，而宿主是 3.20.0-alpha.4；实测 Config 能通过校验并激活，
+  暂按可接受风险处理（两者都是结构体 schema，没有跨实例共享状态）。
+
 ## 1.27.1-local.6 (2026-12-07)
 
 > **修「积分」表头没跟数字对齐：补一条特异性够高的右对齐规则。**
