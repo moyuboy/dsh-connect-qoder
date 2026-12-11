@@ -54,13 +54,29 @@
   cordis 4.2 的 `effect/on('loader/volatile-update')/get`、`atomic-write` / `home-paths` 的签名
   （`writeFileAtomic` 的 options 必填、`withFileLock` 第三参可选）。
 
-### 需真机确认（静态已对齐，但只有跑起来才算数）
+### 重启后实测（2026-12-12 00:41 重启，DSH 0.3.0-alpha.1）
 
-1. 10 条 `/plugins/dsh-connect-qoder/*` 路由：0.3 的 `webServer` 对未声明 `auth` 的 route 默认 `required`，
-   需确认同源 cookie 仍能过（若 503/401，则要显式声明 auth 策略）。
-2. 带图消息：确认不再出现 `INVALID_ATTACHMENT_REF`，且单图上限 768KiB。
-3. 改一次"自动刷新间隔"：确认 `/__save` 不再 500。
-4. 设置页跳转的 DOM 兜底（`[data-shortcut-modal="settings"]` 等）与 React 19 下的浮层定位。
+宿主进程 00:41:10 起，心跳 `C:\Users\官小生\.dsh\.qoder-host-heartbeat.json`
+（`registeredAt` 换算为 00:41:26）读到 **`pluginVersion: "1.27.1-local.8"`**，`pid 22076` 与主进程一致
+—— 新代码确实加载了，两个运行时不兼容的修复都在位（`lib/index.js:1993` `requestImageBudgetCount: 20`、
+`lib/index.js:4530` `pollMinutes: asVolatile(...)`）。
+
+| 待验项 | 结果 | 证据 |
+| --- | --- | --- |
+| 插件被 0.3 接受 | ✅ | 启动日志无 qoder 的 `incompatible` 行；`list_plugins` 显示 `fiberPhase: "active"` |
+| 浏览器半注入 | ✅ | 左侧窗口「查看 Credits」浮层显示 **Qoder Bar 专属积分**（QD CN · 约 2,000 / 944 · 1,556 · 997），读数来自插件的 `/usage` 路由 |
+| 路由鉴权（0.3 默认 `auth: required`） | ✅ 无回归 | 用无 cookie 的裸 HTTP 打 `/usage?region=cn` → **401**（被鉴权拦下，说明路由注册且受保护）；打不存在的 `/__nope` → **404**。两者区分开即证明 401 来自 `authorize()` 而非路由缺失；浏览器内同源 cookie 能正常取数 |
+| 随包 schemastery 3.20 | ✅ | `verify-artifacts` 第 7 项：`node_modules/@deepseek-ai/schemastery = "3.20.0-alpha.4"`（与宿主同版本） |
+| 带图请求 `INVALID_ATTACHMENT_REF` | ⏳ 未测 | 需在输入框上传图片发一条消息才能触发 |
+| 保存「自动刷新间隔」不再 500 | ⏳ 未测 | 需在设置页改一次该下拉 |
+| 设置页 Qoder 分区 / 侧栏面板 | ⏳ 未测 | 0.3 把 `settings.section` 的声明方迁到 `dsh-client-ui-settings-general`，该 profile 已启用它（`cordis.patch.yml` L4-5），但没点开设置页确认 |
+
+### 仍需真机确认
+
+1. 带图消息：确认不再出现 `INVALID_ATTACHMENT_REF`，且单图上限 768KiB。
+2. 改一次"自动刷新间隔"：确认 `/__save` 不再 500、下拉不回弹。
+3. 设置页里「Qoder」分区与图标（0.3 由 `dsh-client-ui-settings-general` 声明 `settings.section`），
+   以及 React 19 下积分浮层的定位。
 
 ## 1.27.1-local.7 (2026-12-11)
 
