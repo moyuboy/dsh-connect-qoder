@@ -6,7 +6,7 @@
  * lib/host-heartbeat-BrpIt64I.js、lib/bin.js、lib/index.d.ts），仓库里没有 src/、
  * tests/、tsconfig.json；package.json 里的 build / test / typecheck 指向的东西并不存在，
  * 等于没有任何校验。于是"改产物漏字段""locale 只加了一种语言""版本号忘了同步"
- * 这类问题只能等用户装上之后才发现。本脚本用零依赖的方式把 5 条断言固化成一条命令：
+ * 这类问题只能等用户装上之后才发现。本脚本用零依赖的方式把 7 条断言固化成一条命令：
  *
  *   node scripts/verify-artifacts.mjs
  *
@@ -272,7 +272,7 @@ function extractConstLiteral(src, name) {
 }
 
 /* ------------------------------------------------------------------ *
- * 5 项检查
+ * 7 项检查
  * ------------------------------------------------------------------ */
 
 /**
@@ -589,6 +589,145 @@ function checkManifestCompat() {
   return { ok: true, details };
 }
 
+/* ------------------------------------------------------------------ *
+ * 依赖与宿主线一致
+ *
+ * 为什么：0.3.0-alpha.1 宿主自带 @deepseek-ai/schemastery@3.20.0-alpha.4。插件若把
+ * dependencies 钉在 3.18.4，`import "@deepseek-ai/schemastery"` 会优先解析到随包那份，
+ * 于是宿主设置系统与插件各持一套 schemastery 实例（Schema 身份、volatile 语义都不共享）；
+ * 反过来只改 dependencies 不改 peers，宿主按 peers 得出的结论又是另一套。两条必须同时成立：
+ *
+ *   a) dependencies 的值 = 宿主随身版本（本脚本断言 3.20.0-alpha.4）；
+ *   b) peerDependencies 里 schemastery 的范围仍覆盖 3.18 这条线（下界含 `>=3.18`）。
+ *
+ * 关于 semver：刻意**不引入 semver 依赖**，只做一个"下限包含"的粗判——按 `||` 切子句，
+ * 取每个子句里的 `>=` 下界，按 major.minor.patch 三元组比较（忽略 prerelease / build）。
+ * 不做严格判定的理由：3.20.0-alpha.4 带 prerelease，按 node-semver 规则，任何缺少同号
+ * prerelease 比较器的范围（包括本仓库 peers 写的 `>=3.18.2 <4.0.0`）都会把它判为不满足，
+ * 那等于把"与宿主同版本"这件事本身判成 FAIL，与检查目的相反。上界 `<` 不参与判定。
+ * ------------------------------------------------------------------ */
+
+const SCHEMASTERY = "@deepseek-ai/schemastery";
+const SCHEMASTERY_HOST_VERSION = "3.20.0-alpha.4";
+const SCHEMASTERY_PEER_MIN_LINE = ">=3.18";
+
+/** "3.20.0-alpha.4" → [3, 20, 0]；解析不了返回 null。 */
+function versionTriplet(value) {
+  const hit = /^(\d+)\.(\d+)\.(\d+)/.exec(String(value).trim());
+  return hit ? [Number(hit[1]), Number(hit[2]), Number(hit[3])] : null;
+}
+
+function compareTriplet(a, b) {
+  for (let i = 0; i < 3; i += 1) if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  return 0;
+}
+
+/**
+ * 最小范围包含判断：存在一个 `||` 子句，其**所有** `>=` 下界都不高于 version。
+ * 返回 { ok, clauses, clauseBounds }，clauseBounds 供 details 打印实际读到的下限。
+ */
+function satisfiesLowerBounds(version, range) {
+  const target = versionTriplet(version);
+  if (!target) return { ok: false, clauses: [], clauseBounds: [] };
+  const clauses = String(range)
+    .split("||")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const clauseBounds = clauses.map((clause) =>
+    [...clause.matchAll(/>=\s*(\d+\.\d+\.\d+)/g)].map((hit) => hit[1]),
+  );
+  const satisfied = clauseBounds.filter(
+    (bounds) =>
+      bounds.length > 0 &&
+      bounds.every((bound) => {
+        const triple = versionTriplet(bound);
+        return triple !== null && compareTriplet(target, triple) >= 0;
+      }),
+  );
+  return { ok: satisfied.length > 0, clauses, clauseBounds };
+}
+
+/**
+ * 7) 依赖与宿主线一致：dependencies 的 schemastery ⇄ peerDependencies 的允许范围。
+ * dependencies 没声明 schemastery 时本项不判定（只记录 peers 实际值），
+ * 因为"不随包携带"也是一种合理形态。
+ */
+function checkDependencyBaseline() {
+  const pkgRead = readText(FILES.pkg);
+  if (!pkgRead.ok) return { ok: false, reason: pkgRead.error };
+  let pkg;
+  try {
+    pkg = JSON.parse(pkgRead.text);
+  } catch (error) {
+    return { ok: false, reason: `package.json 不是合法 JSON：${error.message}` };
+  }
+
+  const deps = pkg?.dependencies ?? {};
+  const peers = pkg?.peerDependencies ?? {};
+  const depValue = deps[SCHEMASTERY];
+  const peerValue = peers[SCHEMASTERY];
+  const details = [];
+  const problems = [];
+
+  details.push(`dependencies ${SCHEMASTERY} = ${JSON.stringify(depValue ?? null)}`);
+  details.push(`peerDependencies ${SCHEMASTERY} = ${JSON.stringify(peerValue ?? null)}`);
+
+  if (depValue === undefined) {
+    details.push("dependencies 未声明 schemastery → 跳过本项判定（不随包携带）");
+    return { ok: true, details };
+  }
+
+  if (typeof depValue !== "string" || depValue.trim() !== SCHEMASTERY_HOST_VERSION) {
+    problems.push(
+      `dependencies ${SCHEMASTERY} 应钉宿主随身版本 "${SCHEMASTERY_HOST_VERSION}"，实际 ${JSON.stringify(depValue)}`,
+    );
+  }
+
+  if (typeof peerValue !== "string" || peerValue.trim() === "") {
+    problems.push(`peerDependencies 缺少 ${SCHEMASTERY} 的范围声明`);
+  } else {
+    if (!peerValue.includes(SCHEMASTERY_PEER_MIN_LINE)) {
+      problems.push(
+        `peerDependencies ${SCHEMASTERY} 范围不含 ${SCHEMASTERY_PEER_MIN_LINE} 下界（实际 "${peerValue}"）`,
+      );
+    }
+    if (typeof depValue === "string") {
+      const containment = satisfiesLowerBounds(depValue, peerValue);
+      const printed = containment.clauseBounds
+        .map((bounds, index) => `${containment.clauses[index]} → [${bounds.map((b) => `>=${b}`).join(", ") || "无下限"}]`)
+        .join(" | ");
+      details.push(
+        `下限包含判断：dependencies "${depValue}" vs peers 子句 { ${printed} } → ${containment.ok ? "满足" : "不满足"}`,
+      );
+      if (!containment.ok) {
+        problems.push(
+          `dependencies "${depValue}" 不满足 peerDependencies "${peerValue}" 的任何一个下限子句`,
+        );
+      }
+    }
+  }
+
+  // 随包实体副本只作提示：换不换由维护者决定（本脚本不读也不改 lib/ 之外的产物）。
+  const bundled = readText(path.join(REPO_ROOT, "node_modules", "@deepseek-ai", "schemastery", "package.json"));
+  if (bundled.ok) {
+    try {
+      const bundledVersion = JSON.parse(bundled.text).version;
+      details.push(
+        bundledVersion === SCHEMASTERY_HOST_VERSION
+          ? `随包实体副本 node_modules/@deepseek-ai/schemastery = "${bundledVersion}"（与宿主同版本）`
+          : `随包实体副本 node_modules/@deepseek-ai/schemastery = "${bundledVersion}" ≠ "${SCHEMASTERY_HOST_VERSION}"（仅提示：替换策略由维护者决定，不影响本项判定）`,
+      );
+    } catch {
+      details.push("随包实体副本 package.json 解析失败（仅提示，不影响本项判定）");
+    }
+  } else {
+    details.push("随包实体副本不存在于 node_modules/@deepseek-ai/schemastery（无法提示版本，不影响本项判定）");
+  }
+
+  if (problems.length > 0) return { ok: false, reason: problems.join("; "), details };
+  return { ok: true, details };
+}
+
 const CHECKS = [
   ["入口 ESM 解析（node --check）", checkEntrySyntax],
   ["必需/禁止字符串", checkRequiredAndForbiddenStrings],
@@ -596,6 +735,7 @@ const CHECKS = [
   ["版本一致（package.json ⇄ QODER_CONNECT_VERSION）", checkVersionConsistency],
   ["路由常量一致（usage / account-credits）", checkRouteConstants],
   ["清单兼容性（engines.dsh / client 清单 / peer 上界）", checkManifestCompat],
+  ["依赖与宿主线一致（schemastery deps ⇄ peers）", checkDependencyBaseline],
 ];
 
 console.log("dsh-connect-qoder 产物校验（lib/ 为唯一发布物）");

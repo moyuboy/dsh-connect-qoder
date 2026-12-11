@@ -2,6 +2,66 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.8 (2026-12-12)
+
+> **0.3 适配的第二轮：修两个"能加载、但一用就炸"的运行时不兼容，并把依赖/校验对齐到 0.3 的基线。**
+> `1.27.1-local.7` 解决的是"插件被整条跳过"（清单门禁）；这一轮解决的是"门禁过了、功能路径还会抛错"。
+
+### 修复
+
+- **带图请求在 0.3 必然抛 `INVALID_ATTACHMENT_REF`**（`lib/index.js` 的 `ResolvedPiAiProviderProfile`，改后 1981-1993 区）。
+  - 根因：0.3 的 `dsh-llm-pi-ai` 把 `requestImageBudgetCount` 列为**必填**，默认值 `20` 只在
+    `resolveProfile()` 里补；本插件是**手工拼 profile**，那段默认化不会跑。字段缺失 →
+    `allocatedBytes = floor(maxRequestImageBytes / undefined / 4) * 3` = `NaN` →
+    `maxImageBytes: NaN` → 宿主 `validateTarget()` 的"正整数"校验抛错。
+  - 改法：补 `requestImageBudgetCount: 20`（与宿主默认、宿主自有路由同口径；20MB/20 → 每张 768KiB）。
+  - 影响面：图片请求的**计费**（`imageRequestPricing`）与**序列化**（`imageRequestTarget`）两条路都会经过这个字段，所以不只是"画不出来"。
+- **保存"自动刷新间隔"必然 500**（`lib/index.js` 的 `Config.pollMinutes`）。
+  - 根因：0.3 的 `settings.mutate` 写之前校验 `isVolatilePath(schema, path)`，非 volatile 路径直接抛
+    `Config field "pollMinutes" is not volatile`。
+  - 改法：`asVolatile(...)` 包住 `pollMinutes`，与同一份 Config 里的 `regions` / `sidebarPanel` 一致。
+  - 顺带的语义修正：`describe()` 只投影 volatile form，非 volatile 时 `row.value.pollMinutes` 永远是
+    `undefined`，这个字段只能永远走默认值。
+
+### 变更
+
+- **`@deepseek-ai/schemastery` 随包副本升到 `3.20.0-alpha.4`**：从宿主 `app.asar` 逐字节复制（6 个文件）。
+  依据是它的 `lib/index.mjs` / `lib/index.cjs` / `src/index.ts` 与原来的 `3.18.4` **字节完全相同**
+  （sha1 一致），差别只在 `package.json` 的 `version` 与 cosmokit 范围；`dependencies` 同步钉
+  `3.20.0-alpha.4`，副本与声明不再分叉。随包的 `cosmokit` 仍是 `1.8.6`（新副本只 import 它已导出的符号），
+  已在 `ARCHITECTURE.md` 记为已知边界。
+- **`devDependencies` 对齐 0.3 线**：`@deepseek-ai/dsh-*` 统一 `>=0.3.0-alpha.1 <0.4.0-0`、
+  `cordis` `>=4.2.0-alpha.4 <5.0.0`、`pi-ai` `>=1.9.0 <2.0.0`、删掉已移除的
+  `@deepseek-ai/dsh-client-ui-settings-plugins`、`schemastery` 改 `>=3.20.0-alpha.4 <4.0.0`。
+- **`peerDependencies.react` 加 `^19.0.0`**：0.3 通过 `@deepseek-ai/dsh-client-ui-react` 提供的是
+  React **19.3.1**，而插件只用了 `useState/useEffect/useRef/createElement/createPortal/jsx`，两代都在；
+  peers 不写 19 只会让 pnpm 报假警。
+- **`scripts/verify-artifacts.mjs` 第 7 项**「依赖与宿主线一致」：`dependencies.schemastery` 必须等于宿主
+  随身版本、`peerDependencies` 下界仍覆盖 3.18 线、随包副本版本与声明一致；零依赖实现"下限包含"粗判。
+- **`ARCHITECTURE.md` 新增「0.3 依赖基线」**：宿主自带版本表、随包副本表、升级宿主时要一起看的三个位置。
+
+### 核对结论（未改代码的部分）
+
+- **浏览器半 7 项表面全部与 0.3 一致，`lib/client.js` 一行未改**：`slots.inject/register/entries/spec`、
+  `locale.register/bind`、`settings.section` 与 `settings.section.icon`（`only: row.id` 仍生效）、
+  `conversation.input.right` / `conversation.composer.dock` / `conversation.input.model.label`、
+  `useProjection("modelSelection")` 的 `next/lastUsed/provider`、`configForms.whileServed/get/describe`、
+  `pluginNavigation.openBundle`、`window.__ModuleLoader__.load({id, factory})`。
+  记录一条**组合依赖变化**：0.3 把 `settings.section` 的运行时声明方从 `ui-settings` 迁到了
+  `ui-settings-general`，若某个 profile 组了前者没组后者，设置页会**静默不出现**（无报错）。
+- **宿主半 6 项表面一致**：`webServer.register`（字段未变）、`settings.describe/mutate`、
+  `llm.registerAdapter/registerConfigurableProviders/registerModelDiscovery`、`PiAiAdapter` 构造与 4 个方法、
+  cordis 4.2 的 `effect/on('loader/volatile-update')/get`、`atomic-write` / `home-paths` 的签名
+  （`writeFileAtomic` 的 options 必填、`withFileLock` 第三参可选）。
+
+### 需真机确认（静态已对齐，但只有跑起来才算数）
+
+1. 10 条 `/plugins/dsh-connect-qoder/*` 路由：0.3 的 `webServer` 对未声明 `auth` 的 route 默认 `required`，
+   需确认同源 cookie 仍能过（若 503/401，则要显式声明 auth 策略）。
+2. 带图消息：确认不再出现 `INVALID_ATTACHMENT_REF`，且单图上限 768KiB。
+3. 改一次"自动刷新间隔"：确认 `/__save` 不再 500。
+4. 设置页跳转的 DOM 兜底（`[data-shortcut-modal="settings"]` 等）与 React 19 下的浮层定位。
+
 ## 1.27.1-local.7 (2026-12-11)
 
 > **适配 DSH `0.3.0-alpha.1`：补 `engines.dsh`、去掉 0.3 已移除的 client inject 包，
