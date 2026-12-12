@@ -504,6 +504,23 @@ declare function unwrapVolatile<T>(value: T): T;
 interface Config {
   regions: Record<string, unknown>;
   /**
+   * 打上游的自动刷新间隔（分钟），**全局一档**，默认 5。
+   *
+   * 卡片与输入框积分读数共用这一个节奏：它们问的是同一个 `/usage` 路由，宿主侧
+   * 本来就把几乎同时到达的读合流成一次上游请求，所以两个表面各配一个间隔只会
+   * 制造「错开的两次读」，不会省任何请求。
+   *
+   * 五档枚举而不是自由数字：这是**对上游的请求频率**，写进一个 0 或负数会变成
+   * 每秒打点；`pollMinutesOf` 对任何不在五档里的值退回默认。
+   *
+   * **volatile**（与 `regions` / `sidebarPanel` 同一条理由）：宿主 0.3 的
+   * `settings.mutate` 在写之前会 `isVolatilePath(schema, path)`，非 volatile 路径
+   * 直接抛 `Config field "pollMinutes" is not volatile`；`describe()` 也只投影
+   * volatile form，非 volatile 时这个字段只能永远走默认值。声明层面它与其它字段
+   * 同形（解包后的普通值），volatile 是运行时包装，不体现在这里。
+   */
+  pollMinutes?: 1 | 5 | 10 | 30 | 60;
+  /**
    * 是否在 DSH 侧边栏放一个 Qoder 面板（行 + 整页）。**默认关闭**。
    *
    * 参考：dsh-connect-workbuddy 的 `Config.sidebarPanel`（PR #188，MIT，
