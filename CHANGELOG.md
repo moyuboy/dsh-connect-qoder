@@ -2,6 +2,87 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.9 (2026-12-12)
+
+> **0.3 升级指南逐条审计后的适配 + 一轮 UI 走查修复。**
+> 审计结论：指南里唯二能砸到本插件的破坏性变更（`ctx.agents` 取代 `agentLoop` 工厂、
+> Session 状态迁入 `ctx.sessionData`）**都不适用** —— 本插件从不创建/恢复 Agent、
+> 不注册也不读投影注册表。但审计挖出一处**真失效**，走查又找出几处界面问题。
+
+### 修复
+
+- **外来 provider 的模型标签不再委托**（`lib/client.js` 的 `createQoderModelLabel`）。
+  - 根因：代码用 `slots.bindLocale(ns)` 替别的连接器绑一份 `t`，而 0.3 的
+    `dsh-client-ui-slots` **已整个移除 `bindLocale`**（全仓 0 命中）。守卫
+    `slots.bindLocale === void 0` 让它优雅降级成裸名字 —— 不崩，但别的连接器的
+    徽标/促销胶囊从此全部消失。
+  - 改法：改用 `ctx.locale.bind(ns)`（`dsh-client-locale` 仍提供），恢复委托。
+- **品牌强调色在 0.3 是「墨色」不是蓝色** —— 全插件 41 处
+  `var(--dsw-alias-brand-primary,#5686fe)` 加 15 处硬编码 `rgba(86,134,254,a)`。
+  - 依据：`design-platform.css:206/361` 把 `--dsw-alias-brand-primary` 指向
+    `--dsw-static-neutral-bluish-1000`（亮 `rgb(15,17,21)`）/ `neutral-bluish-50`
+    （暗 `rgb(249,250,251)`）。后果：链接、focus ring、选中边框、「设置」药丸、
+    促销胶囊底色全部渲染成近黑/近白。宿主自己的蓝色强调用的是
+    `--dsw-alias-state-business-primary`（`design-platform.css:280/435`）。
+  - 改法：41 处 token 换成 `state-business-primary`；15 处 alpha 底/边改成
+    `color-mix(in srgb, … N%, transparent)` 跟随主题；1 处亮色下不可见的
+    `rgba(255,255,255,.04)` hover 底换成 `--dsw-alias-interactive-bg-hover`。
+- **焦点环绕过宿主规范**：13 处写死 `outline:2px solid <强调色>`，改为
+  `outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,…)`
+  （宿主 `PluginManagerPage.module.css` 的写法）。
+- **额度面板账号一多就整块顶出视口**：`.dsm-qoder-composer-panel` 没有高度上限，
+  定位钳制 `innerHeight - height - margin` 会算出负值。补
+  `max-height:calc(100dvh - 12px - max(12px,var(--dsh-frame-overlay-top,12px)))` +
+  `overflow-y:auto`（与宿主 `stat-dialog` 同一句）。
+- **两个 `QoderCard` 同时挂载时 DOM id 重复**：设置页分区与侧栏整页渲染同一份
+  `cardBody`，写死的 `dsm-qoder-tab-accounts` / `dsm-qoder-panel-accounts` 会让
+  `aria-controls` / `aria-labelledby` 指到先挂载的那份。改用 `useId()` 前缀。
+- **「打开设置」退路会点错按钮**：`button[aria-haspopup="dialog"][aria-expanded]`
+  在 0.3 有 26 处同形（上下文用量、统计胶囊、审批警告、插件市场…）。先用
+  `[aria-keyshortcuts]` 收窄到真正的设置触发器（`SettingsRoot.tsx:246`），取不到再退回裸形状。
+- **删除账号的二次确认丢键盘焦点**：确认条替换掉原按钮后焦点落到 body，也没有 Esc。
+  进入确认时焦点移到「取消」，Esc / 取消后焦点还给**这一行**的删除按钮
+  （按 accountId 记 ref 的 Map —— 单个共享 ref 会被列表最后一行覆盖）。
+- **七位数余额会把宿主控制行挤到塌掉模型名**：读数 trigger 加 `max-width:132px`，
+  文本包一层 span 承担省略号（`text-overflow` 对 flex 容器的匿名文本项不生效）。
+- **模型保存行与账号池保存条不同形**：补 `position:sticky;bottom:0` + 底色
+  （插件自己的注释就写着「同族保存行必须同形」）；保存错误补 `role="alert"`。
+
+### 变更
+
+- `peerDependencies.react` → `^19.3.1`；`devDependencies` 的 `react` / `react-dom` →
+  `^19.3.1`、`@types/react*` → `~19.3.0`（0.3 通过 `dsh-client-ui-react` 提供的是
+  React 19.3.1）。代码只用 `useState/useEffect/useRef/createElement/createPortal/jsx`，
+  两代都在。
+
+### 升级指南审计结论（`v0.2.3-alpha.2/3/4` 全部条目）
+
+- **不适用**：`agent-creation-registry`、`declarative-agent-config`（插件从不调用
+  `ctx.agentLoop.*`、无 `agents:` 配置行）、`session-state-map` 的宿主侧 API
+  （不注册投影、不读注册表）、`theme-standard-prop`、`responsive-standard-props`、
+  `factory-content-roots`、`hoc-slot-children-outlet`、`general-settings-group-slots`、
+  `slot-class-name-props`、`session-panel-*`、`cordis-emit-error-isolation`、
+  `cordis-listener-removal-snapshot`、`pi-ai-model-catalog` / `pi-ai-1-9-model-catalog`
+  （模型来自自建网关）、`tool-registry-roots`、`session-store/data/construction-*`、
+  `projection-*`、`sqlite-event-rows`、`models-remote` 等。
+- **客户端 `useProjection("modelSelection")` 仍在且字段未变**：
+  `dsh-client-ui-session/src/client/index.ts:154,165,261`、
+  `dsh-agent/src/types.ts:89-94`（`lastUsed` / `next`）、`model-selection.ts:87-90`。
+- **CSS 逐条核过**：`list-item-roots` / `factory-content-roots` / `hoc-slot-children-outlet`
+  对本插件零影响 —— 所有 `>` / `+` / `:first-child` 选择器都落在插件自建 DOM 内，
+  没有一条跨槽位 outlet；插件 JS 里零处 `data-slot` / `firstElementChild` / `closest()`。
+- **`dsh.client.inject` 的三个包根写法不用改**：inject 是包名边，
+  `dsh-client-modules/src/client/system.ts:433` 按包名查 boot graph row；只有日后在浏览器侧
+  `require` 这三个包时才必须写 `<包名>/client`。
+
+### 需真机确认
+
+1. 亮/暗两套主题下换 token 后的观感（设置页、账号池、额度面板）。
+2. 额度面板 15+ 账号、720px 高窗口下的滚动；与模型选择器菜单（同样 `z-index:1100`）的叠放。
+3. 侧栏面板 + 设置弹窗同时打开时的重复 id；「设置」退路在座位缺席时的落点。
+4. 纯键盘走一遍删除账号；七位数余额下读数的省略与模型名是否还塌。
+5. 外来 provider 的模型标签恢复委托后，别家的徽标是否正确显示。
+
 ## 1.27.1-local.8 (2026-12-12)
 
 > **0.3 适配的第二轮：修两个"能加载、但一用就炸"的运行时不兼容，并把依赖/校验对齐到 0.3 的基线。**
