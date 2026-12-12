@@ -3,10 +3,10 @@
  * dsh-connect-qoder 产物级校验。
  *
  * 为什么需要这个脚本：本仓库**只发布构建产物**（lib/client.js、lib/index.js、
- * lib/host-heartbeat-BrpIt64I.js、lib/bin.js、lib/index.d.ts），仓库里没有 src/、
+ * lib/host-heartbeat-<hash>.js、lib/transfer-<hash>.js、lib/bin.js、lib/index.d.ts），仓库里没有 src/、
  * tests/、tsconfig.json；package.json 里的 build / test / typecheck 指向的东西并不存在，
  * 等于没有任何校验。于是"改产物漏字段""locale 只加了一种语言""版本号忘了同步"
- * 这类问题只能等用户装上之后才发现。本脚本用零依赖的方式把 7 条断言固化成一条命令：
+ * 这类问题只能等用户装上之后才发现。本脚本用零依赖的方式把 10 条断言固化成一条命令：
  *
  *   node scripts/verify-artifacts.mjs
  *
@@ -59,6 +59,38 @@ function resolveHeartbeatArtifact() {
 }
 
 const HEARTBEAT = resolveHeartbeatArtifact();
+
+/**
+ * 同类「带构建哈希的产物」的通用解析（当前用于 lib/transfer-<hash>.js）。
+ *
+ * 与 {@link resolveHeartbeatArtifact} 同一条纪律：**恰好一份**才算解析成功，
+ * 0 份（缺失 / 改名）与 >1 份（旧哈希残留）都报错而不是猜一份来校验。
+ *
+ * 为什么不直接复用它：host-heartbeat 那一份在模块加载期就落进了 FILES，
+ * 它的 error 文案还被第 4、5 项断言当作失败原因原样打印；把那个函数改成通用的，
+ * 等于顺手改掉既有断言的输出。这里另起一个，只服务新增的语法覆盖。
+ */
+function resolveHashedArtifact(pattern, sample) {
+  let candidates = [];
+  try {
+    candidates = readdirSync(LIB_DIR).filter((name) => pattern.test(name));
+  } catch {
+    candidates = [];
+  }
+  if (candidates.length === 1) return { path: path.join(LIB_DIR, candidates[0]) };
+  if (candidates.length === 0) {
+    return {
+      path: path.join(LIB_DIR, sample),
+      error: `lib/ 下找不到 ${pattern} 匹配的产物（产物缺失或已被改名）`,
+    };
+  }
+  return {
+    path: path.join(LIB_DIR, sample),
+    error: `lib/ 下有多份 ${pattern} 匹配的产物（${candidates.join(", ")}），无法确定校验目标（可能是旧构建残留）`,
+  };
+}
+
+const TRANSFER = resolveHashedArtifact(/^transfer-.*\.js$/, "transfer-Bb_d81e3.js");
 
 /** 被校验的产物与清单文件（全部相对仓库根定位）。 */
 const FILES = {
@@ -272,22 +304,34 @@ function extractConstLiteral(src, name) {
 }
 
 /* ------------------------------------------------------------------ *
- * 7 项检查
+ * 检查项 1–7（既有断言，判定逻辑未改）
  * ------------------------------------------------------------------ */
 
 /**
- * 1) 入口 ESM 解析
+ * 1) 入口 / 运行时产物 ESM 解析
  * 为什么：lib/*.js 就是用户实际加载的文件，语法错一个字符就是插件整个装不上；
  * 仓库没有 tsc/eslint，node --check 是唯一不执行代码就能发现语法错误的门槛。
  * 本机 Node 24 + package.json type:module，--check 按 ESM 解析。
+ *
+ * 覆盖范围（本轮补齐）：除 client.js / index.js 两个入口外，运行时还会加载
+ * bin.js（CLI；首行是 `#!/usr/bin/env node`，node --check 会剥掉 shebang，实测 exit 0）
+ * 以及两份带构建哈希的分块 host-heartbeat-<hash>.js / transfer-<hash>.js。
+ * 它们此前完全落在任何语法门槛之外，改坏一个字符同样只在用户装上后才暴露。
  */
 function checkEntrySyntax() {
   const targets = [
     ["lib/client.js", FILES.client],
     ["lib/index.js", FILES.index],
+    ["lib/bin.js", path.join(LIB_DIR, "bin.js")],
   ];
   const details = [];
   const failures = [];
+
+  // 带哈希的两份按 glob 解析；解析失败记成本项 FAIL，而不是静默少校验一个文件。
+  if (HEARTBEAT.error) failures.push(HEARTBEAT.error);
+  else targets.push([rel(HEARTBEAT.path), HEARTBEAT.path]);
+  if (TRANSFER.error) failures.push(TRANSFER.error);
+  else targets.push([rel(TRANSFER.path), TRANSFER.path]);
 
   for (const [label, absPath] of targets) {
     const result = spawnSync(process.execPath, ["--check", absPath], { encoding: "utf8" });
@@ -728,6 +772,498 @@ function checkDependencyBaseline() {
   return { ok: true, details };
 }
 
+/* ------------------------------------------------------------------ *
+ * 产物结构断言：CSS 常量 与 客户端模块工厂
+ *
+ * 背景（1.27.1-local.9 的真实事故）：`const QODER_CARD_CSS = `...`;` 里的一段注释
+ * 写了未转义的反引号，模板提前结束，整个常量被解析成减法表达式（`.dsm` - `qoder`
+ * - `pool` - `save` - `bar` …），而 `node --check` 依然通过 —— 语法合法、语义全错，
+ * 客户端模块工厂执行时直接崩溃。下面这两项就是给这类「语法合法但语义错位」补的
+ * 确定性断言：它们不看语义，只看**词法形状**，所以不依赖任何运行时。
+ * ------------------------------------------------------------------ */
+
+/** 1 基行号；只用于报错定位，调用次数是个位数，逐字节数换行即可。 */
+function lineOf(src, index) {
+  let line = 1;
+  const limit = Math.min(index, src.length);
+  for (let i = 0; i < limit; i += 1) if (src.charCodeAt(i) === 10) line += 1;
+  return line;
+}
+
+/** 跳过空白与注释，返回下一个有效字符的下标。 */
+function skipSpaceAndComments(src, start) {
+  let i = start;
+  for (;;) {
+    while (i < src.length && /\s/.test(src[i])) i += 1;
+    if (src[i] === "/" && src[i + 1] === "/") {
+      const lineEnd = src.indexOf("\n", i);
+      i = lineEnd < 0 ? src.length : lineEnd;
+      continue;
+    }
+    if (src[i] === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2);
+      i = close < 0 ? src.length : close + 2;
+      continue;
+    }
+    return i;
+  }
+}
+
+/**
+ * `/` 是否可能是一个正则字面量的开头。
+ *
+ * 与 scanObject 注释里那条「已知边界」同一个态度：正则与除法在词法上只能靠前一个
+ * token 区分，这里做的是**够用**的启发式。判错的代价有限 —— 把正则当除法，最坏是
+ * 扫描器走进正则体内部，但 {@link skipRegexLiteral} 还要求「同一行内闭合」，闭不上
+ * 就退回按除法处理（i += 1），不会把整份文件吞掉。
+ */
+function regexCanStartAfter(prev) {
+  if (prev === "") return true;
+  if (/[\w$]/.test(prev)) {
+    return [
+      "return", "typeof", "instanceof", "in", "of", "new", "delete", "void",
+      "throw", "case", "do", "else", "yield", "await",
+    ].includes(prev);
+  }
+  if (prev === ")" || prev === "]" || prev === "}") return false;
+  return true;
+}
+
+/** 跳过一个正则字面量（含 flags）；闭不上返回 -1，表示这里其实是除号。 */
+function skipRegexLiteral(src, start) {
+  let i = start + 1;
+  let inClass = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\n") return -1;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) {
+      i += 1;
+      while (i < src.length && /[a-z]/i.test(src[i])) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * 从一个反引号开始，找到**同一层**的收尾反引号。
+ *
+ * 与既有 `skipTemplate` 的区别：那个只回答「后面从哪继续」，这个还要回答「有没有
+ * 闭合」与「${} 插值几处」，因为断言需要把"模板根本没闭合"和"模板提前闭合、后面
+ * 接了运算符"区分成两句可读的失败原因。
+ *
+ * 转义规则按 JS 词法：`\` 吞掉下一个字符，所以 `\`` 不会收尾；`${` 交给
+ * `skipTemplateExpression` 跳过（它已认识嵌套字符串 / 嵌套模板 / 注释）。
+ */
+function scanTemplateLiteral(src, start) {
+  let i = start + 1;
+  let interpolations = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return { end: i + 1, interpolations, unterminated: false };
+    if (ch === "$" && src[i + 1] === "{") {
+      interpolations += 1;
+      i = skipTemplateExpression(src, i + 2);
+      continue;
+    }
+    i += 1;
+  }
+  return { end: -1, interpolations, unterminated: true };
+}
+
+/**
+ * 收集所有「`const <名字><后缀> = …`」声明的位置。
+ *
+ * 用一次前向词法扫描而不是正则：正则会在注释、字符串、模板体里误命中 ——
+ * 本脚本自己的注释里就写着 `const X_CSS = ...` 这种字样。
+ */
+function findConstDeclarations(src, suffix) {
+  const found = [];
+  let i = 0;
+  let prev = "";
+  while (i < src.length) {
+    const ch = src[i];
+
+    if (ch === "/" && src[i + 1] === "/") {
+      const lineEnd = src.indexOf("\n", i);
+      i = lineEnd < 0 ? src.length : lineEnd;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2);
+      i = close < 0 ? src.length : close + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipQuoted(src, i, ch);
+      prev = ch;
+      continue;
+    }
+    if (ch === "`") {
+      i = skipTemplate(src, i);
+      prev = "`";
+      continue;
+    }
+    if (ch === "/" && regexCanStartAfter(prev)) {
+      const end = skipRegexLiteral(src, i);
+      if (end > 0) {
+        i = end;
+        prev = "regex";
+        continue;
+      }
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < src.length && /[\w$]/.test(src[j])) j += 1;
+      const word = src.slice(i, j);
+      if (word === "const" || word === "let" || word === "var") {
+        const nameAt = skipSpaceAndComments(src, j);
+        if (/[A-Za-z_$]/.test(src[nameAt] ?? "")) {
+          let k = nameAt + 1;
+          while (k < src.length && /[\w$]/.test(src[k])) k += 1;
+          const name = src.slice(nameAt, k);
+          if (name.endsWith(suffix)) {
+            found.push({ keyword: word, name, afterName: k, line: lineOf(src, i) });
+          }
+        }
+      }
+      prev = word;
+      i = j;
+      continue;
+    }
+
+    if (!/\s/.test(ch)) prev = ch;
+    i += 1;
+  }
+  return found;
+}
+
+/**
+ * 判定一个 `*_CSS` 常量的初始化表达式**是不是单个模板字面量、且紧跟 `;`**。
+ *
+ * 这是「模板体内不得出现未转义反引号」的可判定形式：按 JS 词法，体内任何未转义的
+ * 反引号**就是**收尾反引号（词法上无法区分"有意"与"笔误"），所以真正的判据只能
+ * 落在收尾之后 —— 收尾后面必须是 `;`。一旦有人像 local.9 那样在注释里写了裸反引号，
+ * 模板就在那里收尾，后面接的是 CSS 文本或 `+` 运算符，于是这里必然报错。
+ *
+ * 同时排除另外两种同源形态：初始化不是模板（被改成字符串 / 拼接 / 变量），以及
+ * 模板根本没闭合（报"未闭合"而不是含糊的"配平失败"）。
+ */
+function verifyCssConstantInitializer(src, declaration) {
+  const equalsAt = skipSpaceAndComments(src, declaration.afterName);
+  if (src[equalsAt] !== "=") {
+    return {
+      ok: false,
+      reason: `${declaration.name} 后面不是 "="（实际 ${JSON.stringify(src[equalsAt] ?? "EOF")}）`,
+    };
+  }
+
+  const valueAt = skipSpaceAndComments(src, equalsAt + 1);
+  if (src[valueAt] !== "`") {
+    return {
+      ok: false,
+      reason: `${declaration.name} 的初始化表达式不是模板字面量（首字符 ${JSON.stringify(src[valueAt] ?? "EOF")}）—— 模板很可能已被提前结束，后面接的是运算符`,
+    };
+  }
+
+  const template = scanTemplateLiteral(src, valueAt);
+  if (template.unterminated) {
+    return { ok: false, reason: `${declaration.name} 的模板字面量没有收尾反引号（未闭合）` };
+  }
+
+  const afterAt = skipSpaceAndComments(src, template.end);
+  if (src[afterAt] !== ";") {
+    return {
+      ok: false,
+      reason: `${declaration.name} 的模板在第 ${lineOf(src, template.end - 1)} 行收尾，但后面紧跟 ${JSON.stringify(src.slice(afterAt, afterAt + 24))} 而不是 ";" —— 体内出现了未转义的反引号，模板被提前结束`,
+    };
+  }
+
+  return {
+    ok: true,
+    bodyStart: valueAt + 1,
+    bodyEnd: template.end - 1,
+    interpolations: template.interpolations,
+    line: declaration.line,
+  };
+}
+
+/** 对一段源码做 CSS 常量判定；真实检查与自检共用这一份，避免自检与实测分叉。 */
+function evaluateCssConstants(src, requiredNames) {
+  const declarations = findConstDeclarations(src, "_CSS");
+  const seen = new Map();
+  for (const declaration of declarations) {
+    if (!seen.has(declaration.name)) seen.set(declaration.name, declaration);
+  }
+
+  const details = [];
+  const failures = [];
+  details.push(
+    `找到 ${seen.size} 个以 _CSS 结尾的常量：${seen.size === 0 ? "（无）" : [...seen.keys()].join(", ")}`,
+  );
+
+  for (const name of requiredNames) {
+    if (!seen.has(name)) {
+      failures.push(`找不到 const ${name} = <模板字面量>;（CSS 常量被改名或删除，请同步更新本脚本）`);
+    }
+  }
+
+  for (const [name, declaration] of seen) {
+    const verdict = verifyCssConstantInitializer(src, declaration);
+    if (verdict.ok) {
+      details.push(
+        `${name}（第 ${declaration.line} 行）✓ 单个模板字面量，正文 ${verdict.bodyEnd - verdict.bodyStart} 字符，插值 ${verdict.interpolations} 处，紧跟 ";"`,
+      );
+    } else {
+      failures.push(`第 ${declaration.line} 行 ${verdict.reason}`);
+      details.push(`${name}（第 ${declaration.line} 行）× 结构异常`);
+    }
+  }
+
+  return failures.length
+    ? { ok: false, reason: failures.join("; "), details }
+    : { ok: true, details };
+}
+
+/**
+ * 从 start（必须是左括号）开始配平，返回第一个让栈变空的位置。
+ * 跳过字符串 / 模板 / 注释 / 正则，所以模板体里的括号不会被当成代码。
+ */
+function balanceBrackets(src, start) {
+  const stack = [];
+  const closingOf = { "(": ")", "[": "]", "{": "}" };
+  let i = start;
+  let prev = "";
+
+  while (i < src.length) {
+    const ch = src[i];
+
+    if (ch === "/" && src[i + 1] === "/") {
+      const lineEnd = src.indexOf("\n", i);
+      i = lineEnd < 0 ? src.length : lineEnd;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      const close = src.indexOf("*/", i + 2);
+      i = close < 0 ? src.length : close + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipQuoted(src, i, ch);
+      prev = ch;
+      continue;
+    }
+    if (ch === "`") {
+      const template = scanTemplateLiteral(src, i);
+      if (template.unterminated) {
+        return { ok: false, reason: `第 ${lineOf(src, i)} 行起的模板字面量没有收尾反引号` };
+      }
+      i = template.end;
+      prev = "`";
+      continue;
+    }
+    if (ch === "/" && regexCanStartAfter(prev)) {
+      const end = skipRegexLiteral(src, i);
+      if (end > 0) {
+        i = end;
+        prev = "regex";
+        continue;
+      }
+    }
+
+    if (ch === "(" || ch === "[" || ch === "{") {
+      stack.push({ ch, at: i });
+      prev = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const top = stack.pop();
+      if (top === undefined) {
+        return { ok: false, reason: `第 ${lineOf(src, i)} 行出现多余的 "${ch}"` };
+      }
+      if (closingOf[top.ch] !== ch) {
+        return {
+          ok: false,
+          reason: `第 ${lineOf(src, i)} 行的 "${ch}" 与第 ${lineOf(src, top.at)} 行的 "${top.ch}" 不配对`,
+        };
+      }
+      prev = ch;
+      i += 1;
+      if (stack.length === 0) return { ok: true, end: i };
+      continue;
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < src.length && /[\w$]/.test(src[j])) j += 1;
+      prev = src.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    if (!/\s/.test(ch)) prev = ch;
+    i += 1;
+  }
+
+  return {
+    ok: false,
+    reason: stack.length
+      ? `到文件末尾仍有 ${stack.length} 个未闭合括号（最外层是第 ${lineOf(src, stack[0].at)} 行的 "${stack[0].ch}"）`
+      : "扫描到文件末尾仍未找到配平点",
+  };
+}
+
+const FACTORY_PREFIX = "window.__ModuleLoader__.load(";
+
+/**
+ * 对一段源码做「工厂前缀 + 配平 + 收尾」判定；真实检查与自检共用这一份。
+ *
+ * 为什么这条能挡住"模板被提前结束、后面的代码被吞进字符串"：模板一旦提前收尾，
+ * 后面的 `});` 就变成真正的代码（多出收尾）或变成字符串内容（少一层收尾），两种
+ * 情形都会让「最后一个有效 token 恰好是配平的 `);`」不成立。
+ */
+function evaluateModuleFactory(src) {
+  const firstAt = src.search(/\S/);
+  if (firstAt < 0) return { ok: false, reason: "源码为空" };
+
+  if (src.startsWith(FACTORY_PREFIX, firstAt) !== true) {
+    return {
+      ok: false,
+      reason: `第 ${lineOf(src, firstAt)} 行不是以 ${JSON.stringify(FACTORY_PREFIX)} 开头（实际开头 ${JSON.stringify(src.slice(firstAt, firstAt + 48))}）`,
+    };
+  }
+
+  const openAt = firstAt + FACTORY_PREFIX.length - 1;
+  const balance = balanceBrackets(src, openAt);
+  const details = [`工厂前缀在第 ${lineOf(src, firstAt)} 行，"(" 在偏移 ${openAt}`];
+
+  if (!balance.ok) {
+    details.push(`配平失败：${balance.reason}`);
+    return { ok: false, reason: `模块工厂括号不配平：${balance.reason}`, details };
+  }
+  details.push(`配对收尾 ")" 在第 ${lineOf(src, balance.end - 1)} 行（偏移 ${balance.end - 1}）`);
+
+  let tailAt = skipSpaceAndComments(src, balance.end);
+  if (src[tailAt] !== ";") {
+    return {
+      ok: false,
+      reason: `工厂调用收尾 ")" 之后第 ${lineOf(src, tailAt)} 行是 ${JSON.stringify(src.slice(tailAt, tailAt + 32))} 而不是 ";"（模板可能吞掉了后面的代码）`,
+      details,
+    };
+  }
+  tailAt = skipSpaceAndComments(src, tailAt + 1);
+  if (tailAt !== src.length) {
+    return {
+      ok: false,
+      reason: `工厂调用 ");" 之后第 ${lineOf(src, tailAt)} 行还有 ${src.length - tailAt} 个字符的有效代码 ${JSON.stringify(src.slice(tailAt, tailAt + 48))} —— 最后一个有效 token 不是配平的 "});"`,
+      details,
+    };
+  }
+
+  details.push('配对 ");" 之后只剩空白与注释，最后一个有效 token 就是配平的 ");"');
+  return { ok: true, details };
+}
+
+/** 必须存在的 CSS 常量（本轮事故涉及的两个）。 */
+const CSS_CONSTANTS_REQUIRED = ["QODER_CARD_CSS", "QODER_COMPOSER_CSS"];
+
+/**
+ * 8) CSS 常量结构
+ * 为什么：见本节开头那段事故说明。`node --check` 对"模板提前结束"完全无感 ——
+ * 减法表达式也是合法语法 —— 只有检查**词法形状**才拦得住。
+ */
+function checkCssConstantStructure() {
+  const read = readText(FILES.client);
+  if (!read.ok) return { ok: false, reason: read.error };
+  return evaluateCssConstants(read.text, CSS_CONSTANTS_REQUIRED);
+}
+
+/**
+ * 9) 客户端模块工厂配平
+ * 为什么：client.js 是 `window.__ModuleLoader__.load({ … })` 的单个调用。模板被
+ * 提前结束时，最先失配的就是这个外层括号 —— 它比"某个常量解析错了"更接近真实后果
+ * （整个浏览器半加载不出来）。
+ */
+function checkModuleFactoryBalance() {
+  const read = readText(FILES.client);
+  if (!read.ok) return { ok: false, reason: read.error };
+  return evaluateModuleFactory(read.text);
+}
+
+/**
+ * 10) 校验器自检
+ * 为什么：本脚本没有测试。如果上面两个判定函数被"顺手简化"成永远返回 ok，后续
+ * 所有版本都会得到假 PASS，而且没人会察觉。这里把已知好样本与已知坏样本作为
+ * **字符串常量**喂给同一份判定函数，断言判定仍然分得清 —— 不读也不改 lib/。
+ */
+function checkVerifierSelfTest() {
+  const cssCases = [
+    ["普通模板", true, "const X_CSS = `\n.a{color:red}\n`;"],
+    ["含 ${} 插值", true, "const X_CSS = `a${x}b`;"],
+    ["插值内嵌套模板", true, "const X_CSS = `a${`b${c}`}d`;"],
+    ["体内含转义反引号", true, "const X_CSS = `a\\`b`;"],
+    ["模板后接 + 运算（被提前结束）", false, "const X_CSS = `a` + `b`;"],
+    ["注释里的裸反引号（local.9 事故形态）", false, "const X_CSS = `\n/* `.x` */\n`;"],
+    ["未闭合模板", false, "const X_CSS = `abc"],
+    ["初始化不是模板字面量", false, "const X_CSS = 'abc';"],
+  ];
+
+  const factoryCases = [
+    ["完整工厂", true, 'window.__ModuleLoader__.load({\n  id: "x",\n  factory: (require) => {\n    return 1;\n  }\n});\n'],
+    ["多一层收尾（后面的代码没被吞）", false, 'window.__ModuleLoader__.load({\n  id: `x`\n});\n});\n'],
+    ["少一层收尾（后面的代码被吞了）", false, 'window.__ModuleLoader__.load({\n  id: "x",\n  factory: () => { return 1; }\n'],
+    ["前缀不对", false, 'window.OtherLoader.load({ id: "x" });\n'],
+  ];
+
+  const details = [];
+  const failures = [];
+
+  for (const [label, expected, sample] of cssCases) {
+    const verdict = evaluateCssConstants(sample, ["X_CSS"]);
+    if (verdict.ok === expected) {
+      details.push(`CSS 样本「${label}」→ ${expected ? "通过" : "拒绝"}（符合预期）`);
+      continue;
+    }
+    failures.push(
+      `CSS 样本「${label}」判定失效：预期${expected ? "通过" : "拒绝"}、实际${verdict.ok ? "通过" : "拒绝"}${
+        verdict.ok ? "" : `（判定给出的原因：${verdict.reason}）`
+      }`,
+    );
+    details.push(`CSS 样本「${label}」× 判定与预期不符`);
+  }
+
+  for (const [label, expected, sample] of factoryCases) {
+    const verdict = evaluateModuleFactory(sample);
+    if (verdict.ok === expected) {
+      details.push(`工厂样本「${label}」→ ${expected ? "通过" : "拒绝"}（符合预期）`);
+      continue;
+    }
+    failures.push(
+      `工厂样本「${label}」判定失效：预期${expected ? "通过" : "拒绝"}、实际${verdict.ok ? "通过" : "拒绝"}${
+        verdict.ok ? "" : `（判定给出的原因：${verdict.reason}）`
+      }`,
+    );
+    details.push(`工厂样本「${label}」× 判定与预期不符`);
+  }
+
+  return failures.length
+    ? { ok: false, reason: failures.join("; "), details }
+    : { ok: true, details };
+}
+
 const CHECKS = [
   ["入口 ESM 解析（node --check）", checkEntrySyntax],
   ["必需/禁止字符串", checkRequiredAndForbiddenStrings],
@@ -736,6 +1272,9 @@ const CHECKS = [
   ["路由常量一致（usage / account-credits）", checkRouteConstants],
   ["清单兼容性（engines.dsh / client 清单 / peer 上界）", checkManifestCompat],
   ["依赖与宿主线一致（schemastery deps ⇄ peers）", checkDependencyBaseline],
+  ["CSS 常量结构（单个模板字面量 + 紧跟分号）", checkCssConstantStructure],
+  ["客户端模块工厂配平（__ModuleLoader__.load）", checkModuleFactoryBalance],
+  ["校验器自检（已知好/坏样本）", checkVerifierSelfTest],
 ];
 
 console.log("dsh-connect-qoder 产物校验（lib/ 为唯一发布物）");
