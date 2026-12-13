@@ -298,9 +298,10 @@ interface QoderWebCreditPackage {
 /**
  * 一笔**专属积分**在 Web 端的形状（上游 `dedicatedResourcePackages[]` 的投影）。
  *
- * 与 {@link QoderWebCreditPackage} 的关键区别：专属积分**不是**合计的一部分
- * （合计口径 = 基础 + 加量），而且**一个包一行**——实测同一区域同时存在
- * 「Qoder Bot 专属积分」与「Qwen 专属积分」，各有各的额度与到期，合并就说不清了。
+ * 与 {@link QoderWebCreditPackage} 的关键区别：专属积分里**只有 Qwen 那类计入合计**
+ * （`counted: true`，它抵扣的是本插件在 DSH 里提供的模型），其余（Qoder Bot 界面
+ * 专用）只展示；而且**一个包一行**——实测同一区域同时存在「Qoder Bot 专属积分」与
+ * 「Qwen 专属积分」，各有各的额度与到期，合并就说不清了。
  *
  * `title` 是上游给的双语原文（`displayLabels.valueI18n`），界面按当前语言挑一条；
  * 插件不翻译这类营销词。两个数字都可选：上游这一行没报就是缺席，界面画「—」，
@@ -325,6 +326,18 @@ interface QoderWebDedicatedPackage {
   size?: number;
   /** 这一包的到期时刻（ms）；缺席 = 上游没给，界面显示「有效期未知」。 */
   expiresAtMs?: number;
+  /**
+   * 这一笔是否**已计入 {@link QoderWebCredits.total}**。
+   *
+   * - `true`：Qwen 系列专属积分。它抵扣的正是本插件在 DSH 里提供的模型，这笔额度
+   *   会被真正花掉，所以并进合计。
+   * - `false`：只在 **Qoder Bot** 界面抵扣的那类（上游说明：「Qoder Bot 运行时优先
+   *   抵扣该积分」）——DSH 的请求花不到它，进合计就是虚报，界面标「不计入合计」。
+   *
+   * 判据只看标题（中英任一命中 `qwen`）：`id` / `name` 是活动流水号，不承载语义；
+   * 标题缺席按 `false` 处理（宁可少算，也不多报一笔花不出去的钱）。
+   */
+  counted: boolean;
 }
 /** Aggregated credit answer rendered by the plugin card. */
 interface QoderWebCredits {
@@ -376,10 +389,11 @@ interface QoderWebCredits {
    * **专属积分**（上游 `dedicatedResourcePackages`），一个包一行。
    *
    * 实测（2026-12-13）：同一个账号上可能同时有「Qoder Bot 专属积分」与
-   * 「Qwen 专属积分」，各自带 `total` / `remaining` / `expiresAt`。它们
-   * **不进 `total`**（合计口径 = 基础 + 加量），界面每条都标「不计入合计」。
+   * 「Qwen 专属积分」，各自带 `total` / `remaining` / `expiresAt`。
    *
-   * 缺席 = 这个账号没有专属积分（或上游这次没给），两种都不画这一行。
+   * 其中 **Qwen 那类已计入 `total`**（见 {@link QoderWebDedicatedPackage.counted}），
+   * 其余只展示并在界面标「不计入合计」。缺席 = 这个账号没有专属积分（或上游这次没给），
+   * 两种都不画这一行。
    */
   dedicatedPackages?: readonly QoderWebDedicatedPackage[];
 }
