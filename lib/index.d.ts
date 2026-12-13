@@ -295,6 +295,37 @@ interface QoderWebCreditPackage {
    */
   counted?: boolean;
 }
+/**
+ * 一笔**专属积分**在 Web 端的形状（上游 `dedicatedResourcePackages[]` 的投影）。
+ *
+ * 与 {@link QoderWebCreditPackage} 的关键区别：专属积分**不是**合计的一部分
+ * （合计口径 = 基础 + 加量），而且**一个包一行**——实测同一区域同时存在
+ * 「Qoder Bot 专属积分」与「Qwen 专属积分」，各有各的额度与到期，合并就说不清了。
+ *
+ * `title` 是上游给的双语原文（`displayLabels.valueI18n`），界面按当前语言挑一条；
+ * 插件不翻译这类营销词。两个数字都可选：上游这一行没报就是缺席，界面画「—」，
+ * 与「用完了」是两件事。
+ */
+interface QoderWebDedicatedPackage {
+  /** 上游的包 id（同一份报文内唯一，界面用它做 key）。 */
+  id: string;
+  /** 上游给的双语标题；两边都没有时缺席，界面落到通用词。 */
+  title?: {
+    zh?: string | undefined;
+    en?: string | undefined;
+  };
+  /** 上游给的双语说明（「Qoder Bot 运行时优先抵扣该积分」）。 */
+  description?: {
+    zh?: string | undefined;
+    en?: string | undefined;
+  };
+  /** 剩余额度；缺席 = 上游这一行没报（**不是 0**）。 */
+  remain?: number;
+  /** 总额；缺席理由同上。 */
+  size?: number;
+  /** 这一包的到期时刻（ms）；缺席 = 上游没给，界面显示「有效期未知」。 */
+  expiresAtMs?: number;
+}
 /** Aggregated credit answer rendered by the plugin card. */
 interface QoderWebCredits {
   total: number;
@@ -340,6 +371,17 @@ interface QoderWebCredits {
    * 积分到期，这个是套餐周期，两件事。
    */
   baseExpiresAtMs?: number;
+
+  /**
+   * **专属积分**（上游 `dedicatedResourcePackages`），一个包一行。
+   *
+   * 实测（2026-12-13）：同一个账号上可能同时有「Qoder Bot 专属积分」与
+   * 「Qwen 专属积分」，各自带 `total` / `remaining` / `expiresAt`。它们
+   * **不进 `total`**（合计口径 = 基础 + 加量），界面每条都标「不计入合计」。
+   *
+   * 缺席 = 这个账号没有专属积分（或上游这次没给），两种都不画这一行。
+   */
+  dedicatedPackages?: readonly QoderWebDedicatedPackage[];
 }
 /**
  * 这个接口是 `/plugins/dsh-connect-qoder/account-credits` 每行的形状，客户端
@@ -382,6 +424,11 @@ interface QoderWebAccountCredit {
    * 没有意义。
    */
   baseExpiresAtMs?: number;
+  /**
+   * 这一行账号的**专属积分**；语义同 {@link QoderWebCredits.dedicatedPackages}。
+   * 缺席 = 没有专属积分（或这次没读到），此时不画这一块。
+   */
+  dedicatedPackages?: readonly QoderWebDedicatedPackage[];
 }
 /**
  * Outcome vocabulary of one model probe, shared by the Host and the card.
