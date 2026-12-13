@@ -62,6 +62,17 @@ interface QoderDedicatedPackage {
 interface QoderUsage {
   userType?: string | undefined;
   expiresAt?: number | undefined;
+  /**
+   * 「这一周期什么时候刷新」，与 {@link QoderUsage.expiresAt} 同级。
+   *
+   * 实测（2026-12-13，CN，`personal_standard`）：两者**相等**，都是
+   * `253402214400000`（9999-12-31 的哨兵值 = 没有到期）。
+   *
+   * ⚠️ **`userQuota` 自身没有任何有效期字段**（只有 `total` / `used` /
+   * `remaining` / `percentage` / `unit`）。基础积分随套餐周期走，周期边界就是这两个
+   * 字段之一，所以 `baseCreditExpiresAtMs` 取 `expiresAt` → `refreshAt`。
+   */
+  refreshAt?: number | undefined;
   upgradeUrl?: string | undefined;
   userQuota?: {
     total?: number | undefined;
@@ -310,6 +321,25 @@ interface QoderWebCredits {
    * `expiringSoon`，也不进 `nearestExpiryMs`，更不参与池排序。
    */
   planExpiresAtMs?: number;
+
+  /**
+   * **基础积分**（`userQuota`）的到期时刻（ms）。
+   *
+   * 来源与含义：`userQuota` 自身**没有任何有效期字段**，基础积分随套餐周期走，
+   * 周期边界是上游同级的 `qoderUsage.expiresAt`（结束）→ `refreshAt`（重置）。
+   * 所以这里存的其实是**套餐周期边界**，文案必须写明「随套餐周期刷新」，不能冒充
+   * 上游对这一桶积分的单独承诺。
+   *
+   * 取值规则（`baseCreditExpiresAtMs`）：
+   * - 两个字段都没有、或都落在哨兵区间（>= 9000 年，实测 `253402214400000`）→ **缺席**；
+   * - 缺席时界面显示「未知」，**绝不**用加量 / 团队 / 专属积分的时刻顶替；
+   * - 只有该区域**真的存在基础积分**（`userQuota.total > 0`，即 `packages` 里有
+   *   `base`）时才会带上 —— 没有这一桶余额时谈它的到期是给不存在的东西编故事。
+   *
+   * 与 `expiringSoon` / `nearestExpiryMs` / 池排序**完全无关**：那三个是签到批次的
+   * 积分到期，这个是套餐周期，两件事。
+   */
+  baseExpiresAtMs?: number;
 }
 /**
  * 这个接口是 `/plugins/dsh-connect-qoder/account-credits` 每行的形状，客户端
@@ -341,6 +371,17 @@ interface QoderWebAccountCredit {
   credits?: number;
   /** 普通积分的分批；缺席理由同 `credits`。 */
   creditPackages?: readonly QoderWebCreditPackage[];
+  /**
+   * 这一行账号的基础积分到期时刻（ms）。
+   *
+   * 语义与取值规则逐条同 {@link QoderWebCredits.baseExpiresAtMs}：来源是上游
+   * `qoderUsage.expiresAt` → `refreshAt`（基础积分自身没有有效期字段），哨兵值视同
+   * 缺席，缺席时界面显示「未知」而不是留白，且**不得**用加量 / 团队积分的时刻顶替。
+   *
+   * 这一行没有基础积分（`creditPackages` 里没有 `base`）时不会出现，此时谈它的到期
+   * 没有意义。
+   */
+  baseExpiresAtMs?: number;
 }
 /**
  * Outcome vocabulary of one model probe, shared by the Host and the card.
