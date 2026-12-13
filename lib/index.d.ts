@@ -275,6 +275,14 @@ interface QoderWebCreditPackage {
   packageName: string;
   remain: number;
   size: number;
+  /**
+   * `false` = 这一类**只展示、不计入 {@link QoderWebCredits.total}**。
+   *
+   * 目前只有 `org`（团队资源包）会是 `false`：合计的口径是「这个账号自己还能花
+   * 多少」，也就是 `userQuota` + `addOnQuota`；团队包是组织共享池，加进同一个数字
+   * 会让读数虚高。缺席等同于 `true`，所以老的缓存与老宿主的载荷读起来行为不变。
+   */
+  counted?: boolean;
 }
 /** Aggregated credit answer rendered by the plugin card. */
 interface QoderWebCredits {
