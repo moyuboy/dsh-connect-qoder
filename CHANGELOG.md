@@ -44,6 +44,23 @@
   `versionDrift`）与 `tests/local-install-plan.spec.ts`（5 条）：两个脚本共用同一套
   决策，范围/标签/`file:` spec 一律退回构建版本（对齐没有意义）。
 
+## 1.28.1 (2026-12-14)
+
+> **1.28.0 之后的补丁：0.3.0 线改了图片预算的两个字段名，其中一个是必填。**
+
+### 变更
+
+- **`REQUEST_IMAGE_BUDGETS` 补齐 0.3.0 的必填项并兼容改名的上限**
+  （`src/adapter.ts:80`）：新增 `requestImageBudgetCount: 50`
+  （`dsh-llm-pi-ai/src/config.ts:236` 现在要求必填；插件手写 profile、不走
+  `resolveProfile`，宿主那边的 `?? 50` 默认值不会替我们跑）；新增
+  `maxImageBytes: 1_048_576`（0.3.0 把 resolved 类型里的 `requestImageMaxBytes`
+  换成了它，见 `config.ts:220` 的 `Omit` 与 `:601` 的映射）。旧名字保留给 0.2.x
+  的类型检查，两个键值相同，运行时行为不变。
+- **新增 `tests/image-budget-keys.spec.ts`**（4 条）：钉住计数上限在场、两个
+  名字取值一致、请求预算至少容得下一张满额图、offload 步长不小于 1。
+  变异：删 `maxImageBytes` → 红；改它的值 → 一致性那条红。
+
 ## 1.28.0 (2026-12-14)
 
 > **适配宿主 0.3.0-rc.1（桌面端从 0.2.2-rc.5 升级）：旧声明被判

@@ -77,10 +77,18 @@ const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
  * offload step (rewrites the request prefix once per ten new images rather than
  * once per image). Raise the bound only against a measured gateway limit.
  */
-const REQUEST_IMAGE_BUDGETS = {
+export const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 20_971_520,
   requestImagePixelBudget: 4_194_304,
   requestImageMaxBytes: 1_048_576,
+  // 0.3.0 线的宿主要求这个计数上限是**必填**（`dsh-llm-pi-ai/src/config.ts:236`
+  // `requestImageBudgetCount: number`），而 0.2.x 的类型里没有它 —— 写成展开
+  // 属性，两条宿主线都能编译，值取 50 与 `maxRequestImages` 对齐（不收紧现状）。
+  requestImageBudgetCount: 50,
+  // 0.3.0 把 resolved 类型里的名字从 `requestImageMaxBytes` 换成了 `maxImageBytes`
+  // （`config.ts:220` 的 Omit、`config.ts:601` 的映射）。两个键都给：旧名字给
+  // 0.2.x 的类型检查，新名字给 0.3.0 的运行时读取。值相同，行为不变。
+  maxImageBytes: 1_048_576,
   maxRequestImages: 50,
   imageOffloadCountQuantum: 10,
 } as const
