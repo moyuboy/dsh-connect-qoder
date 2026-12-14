@@ -13,18 +13,24 @@
   <a href="#configuration">Configuration</a> ·
   <a href="#account-pool">Account pool</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="https://github.com/dingminhua/dsh-connect-qoder/issues">Issues</a>
+  <a href="https://github.com/moyuboy/dsh-connect-qoder/issues">Issues</a>
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/%40dmh2002%2Fdsh-connect-qoder"><img src="https://img.shields.io/npm/v/%40dmh2002%2Fdsh-connect-qoder?style=flat-square&label=npm&color=cb3837" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/%40dmh2002%2Fdsh-connect-qoder"><img src="https://img.shields.io/npm/d18m/%40dmh2002%2Fdsh-connect-qoder?style=flat-square&label=downloads&color=cb3837" alt="npm downloads"></a>
-  <a href="https://github.com/dingminhua/dsh-connect-qoder/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dingminhua/dsh-connect-qoder/ci.yml?branch=main&style=flat-square&label=tests" alt="test status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/dingminhua/dsh-connect-qoder?style=flat-square" alt="MIT license"></a>
-  <a href="https://github.com/dingminhua/dsh-connect-qoder/stargazers"><img src="https://img.shields.io/github/stars/dingminhua/dsh-connect-qoder?style=flat-square" alt="GitHub stars"></a>
+  <a href="https://github.com/moyuboy/dsh-connect-qoder/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/moyuboy/dsh-connect-qoder/ci.yml?branch=main&style=flat-square&label=tests" alt="test status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/moyuboy/dsh-connect-qoder?style=flat-square" alt="MIT license"></a>
 </p>
 
 A standalone [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) bundle plugin. It connects your Qoder account's models to the DSH model picker, with an account pool, daily check-in, credit readouts and model management. **The CN and international editions are two parallel providers (`qoder` / `qoder-global`) that can be used at the same time**; the plugin's settings page separates them with tabs.
+
+> **Upstream and what this fork changes**
+>
+> Upstream: [dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder) (MIT, `Copyright (c) 2026 LaoDing`), no longer maintained. This repository has been a **private fork** maintained by [moyuboy](https://github.com/moyuboy) since 2026-12. Its changes are limited to two things:
+>
+> 1. **DeepSeek Harness 0.3.0-rc.1 compatibility**: a `>=0.3.0-rc.1 <0.4.0-0` line in `engines.dsh` and the dsh-* peers, removal of `@deepseek-ai/dsh-client-ui-settings-plugins` (gone in 0.3.0), the image budget fields (`requestImageBudgetCount` is now required, `requestImageMaxBytes` became `maxImageBytes`), and react peers widened to 18/19.
+> 2. **Local install chain**: `pack:local` builds a tarball, `install_bundle file:` installs it, `verify:installed` checks what the profile actually holds — so the profile cannot silently fall back to the old npm release.
+>
+> The package name stays `@dmh2002/dsh-connect-qoder` (this fork is not published to npm; the name only affects installation and config identifiers, and leaving it alone keeps existing settings and data working). The license and upstream copyright notice are unchanged — see the modification notice at the end of [LICENSE](LICENSE). Upstream sync is described at the end of this file.
 
 > Qoder does not expose an OpenAI-compatible endpoint (its official SDK is only an agent launcher), so this plugin talks to Qoder's cosy gateway directly, implementing a minimal client for the protocol. No Qoder desktop sign-in is needed — just a PAT (Personal Access Token).
 
@@ -104,7 +110,7 @@ Then **restart that profile's DSH process** (the host half of a bundle loads at 
 ### From source (development)
 
 ```bash
-git clone https://github.com/dingminhua/dsh-connect-qoder.git
+git clone https://github.com/moyuboy/dsh-connect-qoder.git
 cd dsh-connect-qoder
 pnpm install
 pnpm run check        # typecheck + test + build must all pass first
@@ -464,3 +470,17 @@ This project builds on other people's public work — see [THIRD_PARTY_NOTICES.m
 ## License
 
 MIT © LaoDing — see [LICENSE](LICENSE).
+
+## Upstream sync
+
+This repository is a fork; the `upstream` remote points at the original, and changes live on its own `main`:
+
+```bash
+git remote -v                 # origin = moyuboy/dsh-connect-qoder, upstream = dingminhua/dsh-connect-qoder
+git fetch upstream            # the upstream is dormant; this usually brings nothing
+git log --oneline main..upstream/main   # check whether upstream has commits this fork lacks
+git cherry-pick <sha>         # take what you need; do not merge the whole branch
+pnpm run check                # must be green afterwards
+```
+
+The fork point is 1.27.1 (this `main` is the 0.3.0-compatibility line since 1.28.0). **Do not rebase or merge upstream wholesale**: the two sides now disagree on the package scope, the `engines.dsh` range and the `src/client` dependency set, so a wholesale merge only produces meaningless conflicts.

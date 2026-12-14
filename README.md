@@ -15,18 +15,24 @@
   <a href="#配置">配置</a> ·
   <a href="#账号池">账号池</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
-  <a href="https://github.com/dingminhua/dsh-connect-qoder/issues">问题反馈</a>
+  <a href="https://github.com/moyuboy/dsh-connect-qoder/issues">问题反馈</a>
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/%40dmh2002%2Fdsh-connect-qoder"><img src="https://img.shields.io/npm/v/%40dmh2002%2Fdsh-connect-qoder?style=flat-square&label=npm&color=cb3837" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/%40dmh2002%2Fdsh-connect-qoder"><img src="https://img.shields.io/npm/d18m/%40dmh2002%2Fdsh-connect-qoder?style=flat-square&label=downloads&color=cb3837" alt="npm downloads"></a>
-  <a href="https://github.com/dingminhua/dsh-connect-qoder/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dingminhua/dsh-connect-qoder/ci.yml?branch=main&style=flat-square&label=tests" alt="test status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/dingminhua/dsh-connect-qoder?style=flat-square" alt="MIT license"></a>
-  <a href="https://github.com/dingminhua/dsh-connect-qoder/stargazers"><img src="https://img.shields.io/github/stars/dingminhua/dsh-connect-qoder?style=flat-square" alt="GitHub stars"></a>
+  <a href="https://github.com/moyuboy/dsh-connect-qoder/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/moyuboy/dsh-connect-qoder/ci.yml?branch=main&style=flat-square&label=tests" alt="test status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/moyuboy/dsh-connect-qoder?style=flat-square" alt="MIT license"></a>
 </p>
 
 一个独立的 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) bundle 插件。它把 Qoder 账号的模型接到 DSH 的模型选择器，同时提供模型管理与只读的用量概览。**国内版与国际版是两个并行的供应商（`qoder` / `qoder-global`），可同时使用**；插件的设置页以 tab 区分两者，方便统一管理。
+
+> **来源与改动（本仓库是衍生版）**
+>
+> 上游：[dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder)（MIT，`Copyright (c) 2026 LaoDing`），作者已停止更新。本仓库自 2026-12 起由 [moyuboy](https://github.com/moyuboy) 作为**私有衍生版**维护，改动集中在两件事：
+>
+> 1. **适配 DeepSeek Harness 0.3.0-rc.1**：`engines.dsh` 与 dsh-* peer 加 `>=0.3.0-rc.1 <0.4.0-0` 一线、移除 0.3.0 已不存在的 `@deepseek-ai/dsh-client-ui-settings-plugins`、补齐图片预算字段（`requestImageBudgetCount` 必填、`requestImageMaxBytes` → `maxImageBytes`）、react peer 放宽到 18/19。
+> 2. **本地安装链路**：`pack:local` 打 tarball + `install_bundle file:` 安装 + `verify:installed` 校验，避免被按 npm spec 静默回退到上游旧版。
+>
+> 包名仍是上游的 `@dmh2002/dsh-connect-qoder`（本仓库不发布到 npm，包名只影响安装与配置标识，不改动它可让已有配置与数据继续生效）。许可证与上游版权声明保持不变，见 [LICENSE](LICENSE) 末尾的修改声明。上游同步方式见文末「上游同步」。
 
 > Qoder 官方不提供 OpenAI 兼容端点（其官方 SDK 只是 agent 启动器），因此本插件直连 Qoder 的 cosy 网关，实现了协议的最小客户端，无需在 Qoder 桌面端登录——只需一个 PAT（Personal Access Token）。
 
@@ -107,7 +113,7 @@ dsh plugin --profile web add @dmh2002/dsh-connect-qoder       # Web
 ### 从源码构建（开发）
 
 ```bash
-git clone https://github.com/dingminhua/dsh-connect-qoder.git
+git clone https://github.com/moyuboy/dsh-connect-qoder.git
 cd dsh-connect-qoder
 pnpm install
 pnpm run check        # typecheck + test + build 全绿后再安装
@@ -474,3 +480,17 @@ schemastery（`3.19.0`）还是没换，rc.3 的内容几乎全部来自一个 c
 ## License
 
 MIT © LaoDing —— 详见 [LICENSE](LICENSE)。
+
+## 上游同步
+
+本仓库是衍生版，`upstream` remote 指向上游，改动只落在自己的 `main` 上：
+
+```bash
+git remote -v                 # origin = moyuboy/dsh-connect-qoder，upstream = dingminhua/dsh-connect-qoder
+git fetch upstream            # 上游已停更，这一步通常没有新提交
+git log --oneline main..upstream/main   # 看上游有没有比本仓库新的提交
+git cherry-pick <sha>         # 有选择地摘取，不要整支 merge
+pnpm run check                # 摘完必须全绿
+```
+
+上游与本仓库的分叉点是 1.27.1（本仓库的 `main` 从 1.28.0 起是适配 0.3.0 的本地线）。**不要对上游整支 rebase 或 merge**：两边对 `package.json` 的 scope、`engines.dsh` 区间与 `src/client` 的依赖集合都已不同，整支合并只会产生无意义的冲突。

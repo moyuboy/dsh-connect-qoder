@@ -2,6 +2,23 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布（仓库归属：私有衍生版）
+
+> 上游 [dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder)（MIT，`Copyright (c) 2026 LaoDing`）已停止更新。本仓库改为由 [moyuboy](https://github.com/moyuboy) 维护的**私有衍生版**，功能与包名都不变。
+
+### 变更
+
+- **仓库元数据**：`repository` / `homepage` / `bugs` 指向 `moyuboy/dsh-connect-qoder`；`author` 改为 moyuboy，`dingminhua` 记为 `contributors`；`license` 与 `copyright` 保持上游原文。
+- **README.md / README.en.md**：顶部加「来源与改动」段（上游链接、改动两条、包名为何不变）；徽章只留 CI 与 license，并改指向本仓库；clone 地址改成本仓库。
+- **LICENSE**：MIT 正文原样保留，末尾追加 `MODIFICATIONS NOTICE`（修改版权与「保留原声明」的要求）。
+- **删除 `workbuddy-manual-order-prompt.md`**：那是给另一个插件（`dsh-connect-workbuddy`）的提示词草稿，与本项目无关。
+- **git 历史**：本地 clone 补全为完整历史（此前是 shallow，push 会被 `shallow update not allowed` 拒），并把本仓库自己的提交作者从本机地址改写为 GitHub 的 noreply 地址；上游提交的作者保持不变。
+
+### 不做的事
+
+- **不发布到 npm**：包名 `@dmh2002/…` 属于上游 scope，本仓库永久不发包；安装走 `pack:local` 的 tarball。
+- **不改包名**：改动包名会连带改配置命名空间与已装实例的识别串，收益为零、风险为整。
+
 ## 未发布（工具链）
 
 > **本地覆盖安装会被插件管理器按 profile 的 spec 静默换回 npm 上的旧版。**

@@ -61,7 +61,11 @@ export const QODER_ACCOUNT_CREDITS_PATH = '/plugins/dsh-connect-qoder/account-cr
  * second thing to forget when it moves. Node-free and side-effect free, so it
  * costs nothing on the Host side either.
  */
-export const QODER_GITHUB_URL = 'https://github.com/dingminhua/dsh-connect-qoder'
+/**
+ * 本仓库（moyuboy 的私有衍生版）的地址：界面上「问题反馈」与 PAT 指南都指这里，
+ * 指回上游会让私有仓库的使用者跳到一个不再维护、也不接受本仓库改动的 issue 区。
+ */
+export const QODER_GITHUB_URL = 'https://github.com/moyuboy/dsh-connect-qoder'
 
 /**
  * 创建 PAT 的逐步指南。挂在「添加 PAT」弹窗里而不是页脚：用户打开那个弹窗的

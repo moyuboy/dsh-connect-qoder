@@ -1,5 +1,12 @@
 # 发布流程（Release Flow）
 
+> **本仓库是 moyuboy 的私有衍生版，不发布到 npm。** 它的「发布」只有一条路：
+> `pnpm run pack:local` 产出 `dist/*.tgz` → `plugin_manager` 的 `install_bundle`（`file:`）
+> → `pnpm run verify:installed`。需要给别人时，把 tarball 附到 GitHub Release 即可。
+>
+> 下面关于 `npm publish` 的步骤是**上游流程的存档**，仅在本仓库将来改了自己的 scope
+> 并决定公开发布时才适用；在那之前，凡是提到 `dmh2002` scope 的命令都**不要执行**。
+
 > 本文档是 `dsh-connect-qoder` 的**唯一权威发布流程**。发布前请通读一遍。
 >
 > 🤖 **由 AI 助手代跑发布时，请先读 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md)**：
@@ -13,7 +20,7 @@
 - npm 已登录：`npm whoami` 应显示 `dmh2002`（若报 `need auth`，先 `npm login`）。**发布前务必重新敲一次**：token 会在后台被作废，1.3.0 发布前它就已是 401，而 1.2.1 七小时前还用同一枚发成功（见 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md) §9.1）。
 - 账号若开启 2FA（两步验证）：`npm publish` 时需**在浏览器确认一步**（见第 7 步）。**这一步请在
   自己的交互式终端里做**，理由见 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md) §1。
-- GitHub 仓库：`https://github.com/dingminhua/dsh-connect-qoder`（默认分支 `main`）。
+- GitHub 仓库：`https://github.com/moyuboy/dsh-connect-qoder`（私有，默认分支 `main`）。
 - `gh` 已登录且带 `repo` 权限：`gh auth status` 应显示 `Logged in to github.com account dingminhua`、scope 含 `repo`（第 9 步要用）。
 
 ## 每次发布的完整步骤
