@@ -689,8 +689,10 @@ export function createQoderAdapter(options: QoderAdapterOptions): QoderAdapter {
         // `resolveApiKey: async () => shim.secret`）。所以这里报「没有 key」是
         // 诚实的、也是正确的 —— 只要它是一个对象。
         //
-        // 形状对齐 dsh-llm-pi-ai 自己的 `harnessApiKeyAuth()`：即使 credential
-        // 缺席也返回 `{ auth: {}, source }`，把是否真的需要 key 交给协议层判断。
+        // 形状对齐宿主自己的 api-key auth 工厂（0.2.x 里叫 `harnessApiKeyAuth()`，
+        // 0.3.0-rc.1 已改名/内联——本插件只依赖**形状**，不依赖那个标识符）：
+        // 即使 credential 缺席也返回 `{ auth: {}, source }`，把是否真的需要 key
+        // 交给协议层判断。
         async resolve({ credential }) {
           const apiKey = credential?.key
           return {
