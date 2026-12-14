@@ -80,6 +80,10 @@ export function declaredSlotKind(slots: unknown, key: string): ModelLabelSeatKin
     return undefined
   }
   const kind = spec?.kind
+  // 0.3.0-rc.1 的 `SlotKind` 多了 `'hoc'`（wrapper 层，见宿主
+  // `dsh-client-ui-slots/src/client/index.ts`）——`'sidebar.session.action'` 已是
+  // hoc。本插件不画 hoc 槽：模型标签槽在 0.3.0 上仍是 `'single'`，未知 kind 一律
+  // 返回 `undefined`，由调用方退回单条形状（`modelLabelSeats` 的既有降级路径）。
   if (kind === 'single' || kind === 'list' || kind === 'keyed' || kind === 'chain') return kind
   return undefined
 }

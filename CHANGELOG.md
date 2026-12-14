@@ -44,6 +44,53 @@
   `versionDrift`）与 `tests/local-install-plan.spec.ts`（5 条）：两个脚本共用同一套
   决策，范围/标签/`file:` spec 一律退回构建版本（对齐没有意义）。
 
+## 1.28.0 (2026-12-14)
+
+> **适配宿主 0.3.0-rc.1（桌面端从 0.2.2-rc.5 升级）：旧声明被判
+> `incompatible-version`，整包被跳过；另有一个 client 包在 0.3.0 线被删除。**
+
+### 新增
+
+- **声明 0.3.0 宿主线**：`peerDependencies` 的 dsh-* 追加一支
+  `>=0.3.0-rc.1 <0.4.0-0`，上界从 `<0.3.0-0` 抬到 `<0.4.0-0`。
+  **只抬上界不够**：`0.3.0-rc.1` 的元组是 `0.3.0`，原有各比较符的元组是
+  0.1.7 / 0.2.0 / 0.2.1 / 0.2.2，标准语义下没有一条能为它开口。实测
+  （node-semver，仓库内同一份）：
+
+  ```
+  >=0.1.7-rc.1 <0.4.0-0            → 0.3.0-rc.1 false   ← 只改上界就会踩
+  … || >=0.3.0-rc.1 <0.4.0-0       → 0.3.0-rc.1 true
+  ```
+
+- **新增 `engines.dsh`**，与 peer 区间同一字符串。依据 `dsh-doc/references/dsh-version.md`：
+  声明了 `engines.dsh` 时**由它单独裁决**，peer 区间不再参与；两处漂移会让
+  「谁说了算」不可预测，所以 `tests/dsh-line.spec.ts` 新增一条用例钉住两者相等。
+- **react peer 放宽到 `^18.2.0 || ^19.0.0`**：0.3.0 线的客户端插件从宿主拿到
+  React 19（升级指南 §v0.2.3-alpha.2 · react-19-client-runtime）。
+
+### 变更
+
+- **移除 `@deepseek-ai/dsh-client-ui-settings-plugins`**：0.3.0-rc.1 里这个包
+  不存在了（插件配置页并入 `dsh-client-ui-plugin-manager`）。本插件自 1.18.0
+  起不再注册 `plugins.*` 槽，所以 `dsh.client.inject`、peerDependencies、
+  devDependencies、`src/client/index.tsx` 的 type-only import 一并删掉。
+- **`tests/dsh-line.spec.ts`**：`0.3.0-rc.1` 从「被挡」移到「放行」，
+  天花板改成 `0.4.0-0`，新增宿主门禁放行用例；`ui-slots` 模块增强仍写包根。
+- **`RELEASING.md` §2.5**：断言换成新字符串，并写明「新开宿主线只抬上界不够，
+  必须为新元组补一支带预发布标签的比较符」。
+
+### 不做的事
+
+- **不改包名**：`@dmh2002/dsh-connect-qoder` 是安装标识，改了会让 profile 的
+  `file:` spec 与 `node_modules` 路径一起失效。
+- **不申请版本豁免（version exemption）**：文档说豁免是风险接受、不是修复，
+  而且「不继承到下一次升级」；这里的问题是真声明过期，改声明才是修复。
+- **不把 devDependencies 抬到 0.3.0-rc.1**：本地仍钉 0.2.2-rc.5。代价是
+  `ui-slots/client` 子路径在 0.2.x 不存在，模块增强只能写包根——0.3.0 的
+  `.` 与 `./client` 指向同一份声明，两边都能编译。
+- **不处理 `SlotKind` 新增的 `'hoc'`**：模型标签槽在 0.3.0 上仍是 `single`；
+  未知 kind 仍走既有降级（退回单条形状），`model-label-seat.ts` 里写明了原因。
+
 ## 1.27.8 (2026-12-09)
 
 > **仅版本号推进：本机在用的是本地构建，编号必须继续往前走。**
