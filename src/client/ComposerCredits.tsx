@@ -529,8 +529,16 @@ export function ComposerCredits(props: ComposerCreditsProps) {
    * 全量表（含 `剩余 / 总量`），因为「套餐 0 / 2000」与「这个号压根没有套餐」
    * 是两件事，前者要让人看见它被用光了。
    */
+  /**
+   * 积分数字下面的组成行，**一项一行**。
+   *
+   * 2026-12-14：原先用 ` · ` 把几笔连成一句话，靠 `white-space:normal` 自动折行，
+   * 结果是「基础 2,000 · 加量」/「917」这种把数字与它的名字拆到两行的折法 ——
+   * 读的人得把上下两行拼起来才知道 917 是什么。改成每笔单独一行、每行不折，
+   * 折行只发生在**笔与笔之间**：名字与金额永远在一起，多一笔就多一行。
+   */
   const compositionOf = (packages: readonly QoderWebCreditPackage[] | undefined): {
-    text: string
+    lines: string[]
     title: string
   } | undefined => {
     if (packages === undefined || packages.length === 0) return undefined
@@ -544,7 +552,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     const live = packages.filter(entry => entry.remain > 0)
     const shownPackages = live.length === 0 ? packages : live
     return {
-      text: shownPackages.map(entry => `${label(entry.packageName)} ${formatCredits(entry.remain)}`).join(' · '),
+      lines: shownPackages.map(entry => `${label(entry.packageName)} ${formatCredits(entry.remain)}`),
       title: packages
         .map(entry => t('composer.pkgLine', {
           name: label(entry.packageName),
@@ -828,7 +836,12 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                                   className="dsm-qoder-composer-panel-composition"
                                   title={composition.title}
                                 >
-                                  {composition.text}
+                                  {composition.lines.map(line => (
+                                    <span
+                                      key={line}
+                                      className="dsm-qoder-composer-panel-composition-line"
+                                    >{line}</span>
+                                  ))}
                                 </span>
                                 ))(compositionOf(row.creditPackages))}
                           </td>

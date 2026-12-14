@@ -1093,6 +1093,10 @@ export const QODER_COMPOSER_CSS = `
   display:block;font-size:10px;line-height:14px;font-weight:400;
   color:var(--dsw-alias-label-tertiary,GrayText);white-space:normal;
 }
+/* 组成行的**每笔一行**（2026-12-14）：「加量 917」这种「名字 + 金额」不得被折开。
+   一笔一行、每行 nowrap，折行只发生在笔与笔之间 —— 一列里写两行比写
+   「基础 2,000 · 加量」/「917」更好读，也不会让读者把 917 这半截数字认错归属。 */
+.dsm-qoder-composer-panel-composition-line{display:block;white-space:nowrap}
 .dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num{padding-right:0}
 /* 专属积分那一列（issue #38）：72px，比「积分」宽一档（2026-12-04 由 56px 放宽）。
     56px 只按「SOTA / 四位数」估过，而这一列的表头是**上游自己的话**、长度不可控：

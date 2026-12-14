@@ -385,6 +385,26 @@ describe('composer 面板的专属积分列（issue #38）', () => {
     await view.unmount()
   })
 
+  it('组成行一项一行：名字与金额不会被折到两行（2026-12-14 实拍「加量」/「917」分家）', async () => {
+    const view = await openPanel({
+      table: [
+        {
+          id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 2917,
+          // 现场形状（2026-12-14，moyuboy's Org2）：基础 2,000 + 加量 917。
+          creditPackages: [
+            { packageName: 'base', remain: 2000, size: 2000 },
+            { packageName: 'addon', remain: 917, size: 917 },
+          ],
+        },
+      ],
+      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 2917 } },
+    })
+    const lines = Array.from(document.querySelectorAll('.dsm-qoder-composer-panel-composition-line'))
+    // 两笔 → 两行；每行是完整的一句「名字 + 金额」，不是被浏览器折开的碎片。
+    expect(lines.map(line => line.textContent)).toEqual(['composer.pkgBase 2,000', 'composer.pkgAddon 917'])
+    await view.unmount()
+  })
+
   it('旧宿主没有 creditPackages：不画组成行，数字照旧', async () => {
     const view = await openPanel({
       table: [

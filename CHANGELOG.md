@@ -2,6 +2,20 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.28.3 — 2026-12-14
+
+### 修复
+
+- **积分组成行改成「一笔一行」，不再把名字和金额拆到两行。**
+  - 现场（14:28 实拍）：账号 `moyuboy's Org2` 的组成行显示成「基础 2,000 · 加量」/「917」——`917` 单独落到第二行，读的人得把两行拼起来才知道它是「加量 917」。
+  - 原因：几笔用 ` · ` 连成一句、靠 `white-space:normal` 自动折行，浏览器在任意空格处断行。
+  - 修法：`compositionOf` 返回每笔一行；渲染成 `.dsm-qoder-composer-panel-composition-line`（`display:block` + `white-space:nowrap`）。折行只发生在笔与笔之间，名字与金额永远同一行。
+  - 用例：`tests/composer-billing.spec.tsx` 新增「一笔一行」，断言两笔产出两行且各行为完整一句。
+
+### 版本
+
+- 1.28.3；只改「积分」列下方组成行的排版，数字、浮层宽度与专属积分列都不变。
+
 ## 1.28.2 — 2026-12-14
 
 ### 修复
