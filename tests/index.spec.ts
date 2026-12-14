@@ -1402,6 +1402,34 @@ describe('dedicatedPackagesOf：专属积分包映射（issue #38）', () => {
     expect(mixed.map(p => p.id)).toEqual(['pkg-sota'])
   })
 
+  it('上游把「QBot」改写成「Qoder Bot」后判据仍要命中（2026-12-14 现场报文）', () => {
+    // 2026-12-14 14:08 实测（scripts/probe-credits.mjs，国内版两个账号）：
+    //   title.zh = 「Qoder Bot 专属积分」、title.en = 「Qoder Bot Exclusive Credits」、
+    //   description.zh = 「Qoder Bot 专属积分：Qoder Bot 运行时优先抵扣该积分。」
+    // 连写的 /qbot/i 对这段文本不成立（Qoder 与 Bot 之间有空格），面板因此又长出
+    // 一列「Qoder Bot 专…」。判据必须先压掉空白与标点。
+    const renamed = {
+      id: 'pkg-qbot-20261214', remaining: 126, total: 1000, expiresAtMs: 1797523139000,
+      title: { zh: 'Qoder Bot 专属积分', en: 'Qoder Bot Exclusive Credits' },
+      description: {
+        zh: 'Qoder Bot 专属积分：Qoder Bot 运行时优先抵扣该积分。',
+        en: 'Qoder Bot Exclusive Credits: used first when you chat with Qoder Bot.',
+      },
+    }
+    expect(Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [renamed] })).toEqual([])
+    // 同一份报文里的「Qwen 专属积分」是能花出去的真钱，必须留下。
+    const qwen = {
+      id: 'pkg-qwen', remaining: 1000, total: 1000,
+      title: { zh: 'Qwen 专属积分', en: 'Qwen Exclusive Credits' },
+      description: {
+        zh: 'Qwen 专属积分：在模型选择器中选择 Qwen 系列模型时优先抵扣该积分。',
+        en: 'Qwen Exclusive Credits: used first when you select the Qwen model in the model selector.',
+      },
+    }
+    expect(Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [renamed, qwen] }).map(p => p.id))
+      .toEqual(['pkg-qwen'])
+  })
+
   it('判据只认上游文案，不认包 id / name：换一期活动仍然认得出 QBot', () => {
     // 包名（act-20261201-362 这种）是活动实现细节，换期就变；「QBot」才是契约。
     const renamed = Qoder.dedicatedPackagesOf({

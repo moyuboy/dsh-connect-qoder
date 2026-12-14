@@ -937,11 +937,24 @@ export function dedicatedPackagesOf(usage: QoderUsage): QoderWebDedicatedPackage
  *
  * 为什么值得一条单独的规则而不是「所有专属积分都不显示」：SOTA / Sonus 那类包
  * 是**在本客户端里**选到对应模型就会抵扣的真钱，不看它才是丢信息（issue #38）。
+ *
+ * 2026-12-14：上游把文案从「QBot 专属积分」改成「Qoder Bot 专属积分」。只比对
+ * 连写的 `/qbot/i` 会漏掉后者（`Qoder Bot` 中间有空格），那一列于是又冒出来。
+ * 所以先把标签压成「小写 + 只留字母数字」再比对：`Qoder Bot` / `QoderBot` /
+ * `Qoder-Bot` 压完都是 `qoderbot`，空格的写法上游怎么换都不影响。
  */
 function isQbotOnlyPackage(entry: QoderDedicatedPackage): boolean {
   const labels = [entry.title?.zh, entry.title?.en, entry.description?.zh, entry.description?.en]
-  return labels.some(label => label !== undefined && /qbot/i.test(label))
+  return labels.some(label => label !== undefined && QBOT_LABEL.test(normalizedLabel(label)))
 }
+
+/** 标签压成「小写、只留 ASCII 字母数字」：连写匹配的前提，见 `isQbotOnlyPackage`。 */
+function normalizedLabel(label: string): string {
+  return label.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+/** 上游对这批包用过的两种写法。只认这两个词，其他专属包（SOTA / Qwen / Sonus）不受影响。 */
+const QBOT_LABEL = /qoderbot|qbot/
 
 /** 去掉空字符串那一侧，只留下真正有文案的语言。 */
 function prunedLabel(label: { zh?: string | undefined, en?: string | undefined }): { zh?: string, en?: string } {

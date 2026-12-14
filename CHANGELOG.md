@@ -2,6 +2,21 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.28.2 — 2026-12-14
+
+### 修复
+
+- **「Qoder Bot 专属积分」那一列又出现了：判据只认连写的 `QBot`，上游改文案后就漏了。**
+  - 现场：14:03 的面板多出「Qoder Bot 专…」一列（126 / 997+1）。装的是本仓库 1.28.1（`verify:installed` 已确认），所以不是版本回退。
+  - 报文（`scripts/probe-credits.mjs`，国内版两个账号实拉）：`title.zh = 「Qoder Bot 专属积分」`、`title.en = 「Qoder Bot Exclusive Credits」`，`description` 里「Qoder Bot 运行时优先抵扣该积分」。`/qbot/i` 对这段**不成立**（`Qoder` 与 `Bot` 之间有空格），实测 `old /qbot/i => false`。
+  - 修法：标签先压成「小写 + 只留 ASCII 字母数字」再比对 `qoderbot|qbot`。压完 `Qoder Bot` / `QoderBot` / `Qoder-Bot` 都是 `qoderbot`，上游换写法不再影响判据。
+  - 同一份报文里的「Qwen 专属积分」是真钱（选模型就抵扣），新增用例钉住它**必须留下**——判据只丢 Qoder Bot 那一笔，不关整列。
+- **新增 `pnpm run probe:credits`**：只读拉一次 `/me/usage`，把 `dedicatedResourcePackages` 的原始 title/description 打出来；PAT 只报来源与掩码。上游再改一次文案时，用它一条命令就能确认判据是否还成立。
+
+### 版本
+
+- 1.28.2；行为变化只影响「专属积分」列的取舍，普通积分读数与模型目录不变。
+
 ## 未发布（仓库归属：私有衍生版）
 
 > 上游 [dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder)（MIT，`Copyright (c) 2026 LaoDing`）已停止更新。本仓库改为由 [moyuboy](https://github.com/moyuboy) 维护的**私有衍生版**，功能与包名都不变。
