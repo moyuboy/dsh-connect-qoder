@@ -944,12 +944,23 @@ export const QODER_COMPOSER_CSS = `
   color:var(--dsw-alias-label-tertiary,#999);
   white-space:nowrap;cursor:pointer;
   font-variant-numeric:tabular-nums;
+  /* 七位数余额会把宿主控制行挤到把模型名塌成图标（control-row-layout.ts 按子项宽度
+     求和决定塌不塌）。读数本身不换行，但也不能无限撑：给一个上限，省略号交给内层
+     的文本 span —— text-overflow 对 flex 容器里的匿名文本项不生效。 */
+  max-width:132px;
 }
+.dsm-qoder-composer-credits-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dsm-qoder-composer-credits-trigger:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.14))}
-.dsm-qoder-composer-credits-trigger:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#5686fe);outline-offset:1px}
+.dsm-qoder-composer-credits-trigger:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
 .dsm-qoder-composer-panel{
   position:fixed;z-index:1100;box-sizing:border-box;
-  width:min(280px,calc(100vw - 24px));padding:12px;
+  width:min(260px,calc(100vw - 24px));padding:12px;
+  /* 账号一多就要能滚：宿主自己的浮层（dsh-client-ui-chat 的 stat-dialog）用的是
+     同一句 calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)))。
+     没有上限时定位钳制（innerHeight - height - margin）会算出负值，整块面板被推到
+     视口上方之外（真机 15+ 账号、720px 高的窗口里复现过）。 */
+  max-height:calc(100dvh - 12px - max(12px,var(--dsh-frame-overlay-top,12px)));
+  overflow-y:auto;
   border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.28));
   border-radius:var(--dsw-radius-lg,14px);
   background:var(--dsw-specific-menu,Canvas);
@@ -957,14 +968,11 @@ export const QODER_COMPOSER_CSS = `
   backdrop-filter:var(--dsw-menu-backdrop-filter,none);
   font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#444);
 }
-/* 多一列专属积分时的加宽（issue #38）。248px 是按「账号名 + 64px 数字」调的：
-   再塞一列进来，账号名会直接从两行文字被压成一截省略号。72px 是那一列自己的
-   宽度预算（与 .dsm-qoder-composer-panel-dedicated 的 width 对齐），加宽的是
-   **浮层**；表格仍是 width:100% + table-layout:fixed（issue #34 的修复不动）。
-   clamp 的上限照旧是视口：窄屏上它仍然是「不超出窗口」，只是少了 72px 可用宽。
-   304 → 320 是 2026-12-04 随表头放宽一起调的：专属列 56→72 多花 16px，账号列
-   保持原宽度不缩水，否则「moyuboy's Org2」这类名字会开始走省略号。 */
-.dsm-qoder-composer-panel-wide{width:min(352px,calc(100vw - 24px))}
+/* 本地 fork：移除专属积分列后，浮层按「账号 + 积分明细」两列给宽度。
+   260px 是给中文账号名留的余量：这一列每行只有一个数字，用不到 320px；参考实现
+   dsh-connect-workbuddy 的同一浮层是 min(248px,calc(100vw - 24px))（其
+   WORKBUDDY_COMPOSER_CSS）。320px 时账号名与数字之间会空出一大截，读数反而
+   离账号更远。 */
 .dsm-qoder-composer-panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
 /* nowrap 不是洁癖：页头是一个标题加一颗 11px 的控件挤在约 250px 的浮层里，
    设置按钮一进来，标题当场折成两行（workbuddy 在真机 Desktop 上量到过
@@ -985,19 +993,19 @@ export const QODER_COMPOSER_CSS = `
   display:inline-flex;align-items:center;gap:4px;
   padding:3px 8px 3px 6px;
   border:1px solid transparent;border-radius:999px;
-  background:rgba(86,134,254,.10);
-  color:var(--dsw-alias-brand-primary,#5686fe);
+  background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 10%,transparent);
+  color:var(--dsw-alias-state-business-primary,#5686fe);
   font:inherit;font-size:11px;line-height:16px;font-weight:500;
   cursor:pointer;
   transition:background-color .12s ease,border-color .12s ease,color .12s ease;
 }
 .dsm-qoder-composer-panel-settings:hover{
-  background:rgba(86,134,254,.18);
-  border-color:rgba(86,134,254,.34);
-  color:var(--dsw-alias-brand-primary,#5686fe);
+  background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 18%,transparent);
+  border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 34%,transparent);
+  color:var(--dsw-alias-state-business-primary,#5686fe);
 }
-.dsm-qoder-composer-panel-settings:active{background:rgba(86,134,254,.26)}
-.dsm-qoder-composer-panel-settings:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#5686fe);outline-offset:1px}
+.dsm-qoder-composer-panel-settings:active{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 26%,transparent)}
+.dsm-qoder-composer-panel-settings:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
 /* 齿轮不许被压扁：flex 子项默认会 shrink，标签换成更长的词（「Settings」对
    「设置」）时，窄浮层里的图标会被挤成椭圆。 */
 .dsm-qoder-composer-panel-settings-icon{flex:none;display:block}
@@ -1029,7 +1037,7 @@ export const QODER_COMPOSER_CSS = `
   color:var(--dsw-alias-label-primary,CanvasText);
 }
 .dsm-qoder-composer-panel-refresh:active:not(:disabled){background:rgba(127,127,127,.16)}
-.dsm-qoder-composer-panel-refresh:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#5686fe);outline-offset:1px}
+.dsm-qoder-composer-panel-refresh:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
 /* 批次在飞时按钮是禁用的，而一颗**仍然在 hover 时亮起来**的禁用控件会招来第二次
    按压——那次按压会被忽略，用户只会更困惑。 */
 .dsm-qoder-composer-panel-refresh:disabled{cursor:default;opacity:.6}
@@ -1071,52 +1079,21 @@ export const QODER_COMPOSER_CSS = `
    三四位数的数字，反而更难读。
    64px 的来历是实测：Chrome、12px、tabular-nums 下「999,999」50.9px、
    「9,999,999」62px（最宽的一档），共用的 11px 表头「积分」/「Credits」更短。
-   96px 是 2026-12-04 加上「组成」第二行之后的预算：「基础 300 · 加量 1,459」这类
-   10px 小字约 90px，64px 放不下会把两行都截断；数字本身反而只占一半。
    overflow+ellipsis 是**兜底**：真出现十位数的余额时把它截断成省略号，而不是让它
    画到浮层外面去（issue 报的正是「跑到框外」）。 */
 .dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num,
 .dsm-qoder-composer-panel-table tbody td.dsm-qoder-composer-panel-num{
-  width:96px;overflow:hidden;text-overflow:ellipsis;
+  width:64px;overflow:hidden;text-overflow:ellipsis;
 }
-/* 表头这一格必须**显式**右对齐（2026-12-04 用户实拍「积分对齐不大对」）。
-   上面那条 thead th 是「1 类 + 2 元素」，比裸类名 .dsm-qoder-composer-panel-num
-   更具体 —— 于是数字右对齐、表头被重置成左对齐，表头「积分」停在列首，看着像
-   跑偏了半格。这里用同样的「指名 th」写法把 text-align 抢回来，特异性才够。 */
-.dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num{text-align:right}
-/* 「积分」数字下面那行组成（2026-12-04）。字号降到 10px、颜色退到三级：它解释
-   上面那个数，但不该与数字抢注意力。display:block 让它在数字下面另起一行（同一
-   个 td 里的文本节点 + 这个 span），右对齐跟着 td 的 text-align 走。
-   允许折行：多个包时「基础 300 · 加量 1,459」会超过 96px，折成两行也比截断好读
-   —— 这一行本来就是解释用的，截断等于没解释。 */
-.dsm-qoder-composer-panel-composition{
-  display:block;font-size:10px;line-height:14px;font-weight:400;
-  color:var(--dsw-alias-label-tertiary,GrayText);white-space:normal;
+/* 表头也要右对齐，而且必须写在这里：上面那条 thead th 的 text-align:left 特异性是
+   (0,2,1)，裸类名 dsm-qoder-composer-panel-num 只有 (0,1,0) —— 只靠那个类名的话表头
+   「积分」被留在左边，而正文数字右对齐，两者差着大半个列宽，看起来就是「积分和
+   数字没对齐」。这条选择器 (0,2,2) 才盖得住。 */
+.dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num{
+  padding-right:0;text-align:right;
 }
-/* 组成行的**每笔一行**（2026-12-14）：「加量 917」这种「名字 + 金额」不得被折开。
-   一笔一行、每行 nowrap，折行只发生在笔与笔之间 —— 一列里写两行比写
-   「基础 2,000 · 加量」/「917」更好读，也不会让读者把 917 这半截数字认错归属。 */
-.dsm-qoder-composer-panel-composition-line{display:block;white-space:nowrap}
-.dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-num{padding-right:0}
-/* 专属积分那一列（issue #38）：72px，比「积分」宽一档（2026-12-04 由 56px 放宽）。
-    56px 只按「SOTA / 四位数」估过，而这一列的表头是**上游自己的话**、长度不可控：
-    Qoder 在 2026-12-02 发的「QBot 专属积分」活动包有 7 个字，56px 下当场截成
-    「QBot 专…」。宽度与字号的取舍见下面那条 font-size:10px。
-   宽度的来历与 64px 那条相同 —— Chrome、12px、tabular-nums 下四位数（含千分位
-   「2,000」）约 36px，所以 72px 对数字是宽裕的，多出来的空间全部让给表头。
-   它**没有**单独再写 overflow/ellipsis：那三条已经由上面「面板数字格」那条规则
-   给了（两个类名总在同一格子上），重复一遍只会让两处宽度声明打架。
-   选择器**指名 th / td 而不用裸类名**：上面那条定宽规则带着 thead th / tbody td，
-   特异性相同时全靠书写顺序 —— 裸类名一旦被挪到前面就失效，而 table-layout:fixed
-   拿表头那行当列宽基准，实际列宽会跟着错。 */
-.dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-dedicated,
-.dsm-qoder-composer-panel-table tbody td.dsm-qoder-composer-panel-dedicated{width:72px}
-/* 表头字号降一档（2026-12-04）。这一列的表头取自**上游自己的话**，长度不可控：
-   2026-12-02 Qoder 开始发「QBot 专属积分」活动包，7 个字在 56px 下当场截成
-   「QBot 专…」（用户实拍）。定宽放宽到 72px 的同时把表头降到 10px —— 10px 下
-   「QBot 专属积分」约 67px，正好落进 72px；再长的标题由 panel-num 那条的
-   ellipsis 兜底，th 上还挂了 title，悬停能读全文。正文数字仍是 12px。 */
-.dsm-qoder-composer-panel-table thead th.dsm-qoder-composer-panel-dedicated{font-size:10px}
+/* 本地 fork：每行只放一个数字，分类明细走原生 tooltip（见 creditDetailOf）；
+   因此积分列沿用上面那条 64px 定宽，不再单独开一列宽。 */
 .dsm-qoder-composer-panel-table tbody th{
   padding:0;font-weight:400;text-align:left;vertical-align:middle;
 }
@@ -1159,14 +1136,9 @@ export const QODER_COMPOSER_CSS = `
   background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.14));
 }
 .dsm-qoder-composer-panel-switch:focus-visible{
-  outline:2px solid var(--dsw-alias-brand-primary,#5686fe);outline-offset:-1px;
+  outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:-1px;
 }
 .dsm-qoder-composer-panel-switch:disabled{cursor:default}
-/* 这一行没有专属包时的「—」：比数字淡一档，别让读者把它读成一个读数。
-   只给专属那一列用；「余额读不出来」的格子仍是原来的裸字面量 —— 那条路
-   已有自己的回归用例（composer-billing 的「计费号哪都没有余额读数」），
-   顺手改它的样式属于本次之外的改动。 */
-.dsm-qoder-composer-panel-none{color:var(--dsw-alias-label-tertiary,GrayText)}
 /* 点的颜色由数据驱动（行内 style，见 account-state.ts），这里只留尺寸。
    此前的两条规则把颜色钉死在 CSS 里 -- 面板于是不看数据就报「当前使用」，
    额度用尽的号顶着绿点、能用的号是灰的（用户实拍 2026-10-18）。 */

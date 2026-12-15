@@ -115,7 +115,12 @@ export interface QoderShimOptions {
    * 实现方应当有界且能自愈：上游恢复后清掉记录，否则「今天说过」会变成「永远
    * 不再说」。
    */
-  hasAnnouncedFailover?: (from: QoderServingAccount, to: QoderServingAccount, kind: UpstreamErrorKind) => boolean
+  /**
+   * 正向语义：`true` = 这条换号事实应当播报（并在这次调用时登记），之后重复
+   * 返回 `false`。此前名为 `hasAnnouncedFailover` 且调用点判 `!== true`，把
+   * 「应当播报」读成「已经播过」——首次提示被吞、重复反而提示。
+   */
+  shouldAnnounceFailoverOnce?: (from: QoderServingAccount, to: QoderServingAccount, kind: UpstreamErrorKind) => boolean
   /**
    * 这个（接管）账号目前是否还处于「当日用量用尽」的排除状态。
    *
@@ -845,21 +850,24 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
             // 差一点接管这次回答的账号，而「A 网络中断」是不完整且更没用的一半。
             // 首帧只会写出一条提示，所以多次换号最终只留最后一次——这正好是
             // 用户最需要知道的那一次：为什么最后不是由你选的账号回答。
-            if (
-              shouldAnnounceFailover({
-                switched: true,
-                fromAccountId: from.accountId,
-                toAccountId: to.accountId,
-                kind: error.kind,
-              })
-              // 同一个事实只说一次：一轮回合里每轮调用的失败原因与接管账号
-              // 都一样时，用户不需要读十几遍。（换成了另一个账号回答，仍然会
-              // 说——判据包含接管账号。）
-              && options.hasAnnouncedFailover?.(from, to, error.kind) !== true
-            ) {
-              notice = options.failoverNotice?.(from, to, error.kind, {
+            /**
+             * 「该不该说」与「这条事实说过没有」都取**真值**。登记就发生在
+             * `shouldAnnounceFailoverOnce` 调用这一行，但只有真的要播报（有文案）
+             * 时才调用它——`failoverNotice` 缺席/返回 undefined 时不留下一条空登记。
+             * 选项缺席时默认可播报（老宿主行为）。
+             */
+            if (shouldAnnounceFailover({
+              switched: true,
+              fromAccountId: from.accountId,
+              toAccountId: to.accountId,
+              kind: error.kind,
+            })) {
+              const text = options.failoverNotice?.(from, to, error.kind, {
                 ...error.queue === undefined ? {} : { queue: error.queue },
               })
+              if (text !== undefined && (options.shouldAnnounceFailoverOnce?.(from, to, error.kind) ?? true)) {
+                notice = text
+              }
             }
             serving = next
             // 零间隔连环重试会让每个候选都撞上同一个按体积计费的限流墙；

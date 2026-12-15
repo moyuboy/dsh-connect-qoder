@@ -952,6 +952,118 @@ describe('签到之后：积分重读 + 下一窗刷新时刻进入行与快照'
       globalThis.fetch = realFetch
     }
   })
+
+  it('批次所有权按 id 校验：旧批次结束不会清掉新批次的进度槽', async () => {
+    const realFetch = globalThis.fetch
+    let claimCalls = 0
+    const startedPromises: Promise<void>[] = []
+    const startedResolvers: Array<() => void> = []
+    const releases: Array<() => void> = []
+    const gates: Promise<void>[] = []
+    globalThis.fetch = (async (input: string | URL | Request): Promise<Response> => {
+      const url = String(input)
+      if (url.includes('/algo/api/v2/model/list')) {
+        return new Response(JSON.stringify({
+          chat: [{
+            key: 'qfmodel', display_name: 'Qwen3.8-Flash', price_factor: 0,
+            is_vl: true, is_reasoning: true, is_free: true,
+            thinking_config: { enabled: { efforts: { low: {}, medium: {} } } },
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/jobToken')) {
+        return new Response(JSON.stringify({
+          id: 'u1', name: 'Tester', expireTime: Date.now() + 86_400_000,
+          securityOauthToken: 'jt-test', refreshToken: 'rt-test',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/sash/api/v2/me/usage')) {
+        return new Response(JSON.stringify({ qoderUsage: { userQuota: { total: 888, used: 0, remaining: 888 } } }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/sash/api/v1/me/campaigns') && !url.includes('/claim')) {
+        return new Response(JSON.stringify({
+          campaigns: [{
+            campaignId: 'fake-campaign', campaignKey: 'act-fake', actionType: 'CLAIM_BENEFIT',
+            claimStatus: 'CLAIMABLE', startAt: 1791770400, endAt: 1791856740,
+            benefit: { kind: 'CREDITS', amount: 100, validity: { mode: 'RELATIVE_DAYS', days: 30 } },
+          }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/claim')) {
+        claimCalls += 1
+        const index = claimCalls - 1
+        startedResolvers[index]?.()
+        await gates[index]
+        return new Response(JSON.stringify({ status: 'CLAIMED' }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    for (let i = 0; i < 2; i += 1) {
+      startedPromises.push(new Promise<void>(resolve => { startedResolvers[i] = resolve }))
+      gates.push(new Promise<void>(resolve => { releases[i] = resolve }))
+    }
+    const PAT = 'pt-batch-owner'
+    const ACCOUNT_ID = qoderAccountId(PAT)
+    const routes: CapturedRoute[] = []
+    try {
+      const ctx = new Context()
+      context = ctx
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(MemorySettings)
+      ctx.provide('webServer', {
+        register: (entry: CapturedRoute) => { routes.push(entry); return () => {} },
+      } as never)
+      await mountQoder(ctx, {
+        regions: {
+          cn: {
+            pat: PAT,
+            pool: { enabled: true, targetModelId: '', memberAccountIds: [ACCOUNT_ID] },
+          },
+        },
+      })
+      await waitFor(() => routes.some(r => r.path.includes('/pool')))
+      const pool = routes.find(r => r.path.includes('/pool'))!
+      const origin = { origin: 'http://127.0.0.1:19387' }
+
+      const firstRes = fakeResponse()
+      const firstRun = pool.handler(
+        { method: 'POST', url: `${pool.path}?region=cn&action=checkin`, headers: origin },
+        firstRes.node,
+      )
+      await startedPromises[0]
+
+      // 第二个批次覆盖进度槽；旧实现里第一批结束时无条件 delete 会把第二槽清掉。
+      const secondRes = fakeResponse()
+      const secondRun = pool.handler(
+        { method: 'POST', url: `${pool.path}?region=cn&action=checkin`, headers: origin },
+        secondRes.node,
+      )
+      await startedPromises[1]
+
+      releases[0]?.()
+      await firstRun
+      expect(firstRes.status()).toBe(200)
+
+      const progress = fakeResponse()
+      await pool.handler(
+        { method: 'GET', url: `${pool.path}?region=cn&action=progress`, headers: {} },
+        progress.node,
+      )
+      const progressDoc = JSON.parse(String(progress.body())) as { batch?: { id?: string, action?: string } }
+      expect(progressDoc.batch?.action).toBe('checkin')
+      expect(typeof progressDoc.batch?.id).toBe('string')
+
+      releases[1]?.()
+      await secondRun
+      expect(secondRes.status()).toBe(200)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
 })
 
 /** A minimal ServerResponse stand-in: records status + body. */
@@ -1349,8 +1461,18 @@ describe('creditsOf：套餐到期与积分到期分开（issue #31 建议 1）'
   })
 })
 
-describe('dedicatedPackagesOf：专属积分包映射（issue #38）', () => {
-  it('透传名称 / 读数 / 到期，并且只留还有余额的那些', () => {
+describe('dedicatedPackagesOf：专属积分包映射（新口径）', () => {
+  const qbot = {
+    id: 'pkg-qbot', remaining: 258, total: 1000, expiresAtMs: 1797523139000,
+    title: { zh: 'Qoder Bot 专属积分', en: 'Qoder Bot Exclusive Credits' },
+    description: { zh: 'Qoder Bot 运行时优先抵扣该积分。', en: 'Used first when you chat with Qoder Bot.' },
+  }
+  const qwen = {
+    id: 'pkg-qwen', remaining: 600, total: 600, expiresAtMs: 1797523139000,
+    title: { zh: 'Qwen 专属积分', en: 'Qwen Exclusive Credits' },
+  }
+
+  it('逐条投影为 remain / size / counted，不再丢弃用光或未知的包', () => {
     const out = Qoder.dedicatedPackagesOf({
       dedicatedResourcePackages: [
         {
@@ -1358,95 +1480,44 @@ describe('dedicatedPackagesOf：专属积分包映射（issue #38）', () => {
           title: { zh: 'SOTA 专属积分', en: 'SOTA Exclusive Credits' },
           description: { zh: '说明', en: 'hint' },
         },
-        // 用光的：不进读数（留着会让用户以为那笔钱还在）。
         { id: 'pkg-spent', remaining: 0, total: 888 },
-        // 上游没报 remaining：**留着**（画「—」），因为「没报」不是「用完了」。
         { id: 'pkg-unknown' },
       ],
     })
-    expect(out.map(p => p.id)).toEqual(['pkg-live', 'pkg-unknown'])
+    expect(out.map(p => p.id)).toEqual(['pkg-live', 'pkg-spent', 'pkg-unknown'])
     expect(out[0]).toMatchObject({
-      remaining: 888, total: 888, expiresAtMs: 1798732800000,
+      remain: 888, size: 888, expiresAtMs: 1798732800000, counted: false,
       title: { zh: 'SOTA 专属积分', en: 'SOTA Exclusive Credits' },
     })
-    expect(out[1]?.remaining).toBeUndefined()
-    // 没有 id 时退回位置索引：React key 至少要稳定，绝不编一个含账号数据的串。
+    expect(out[1]).toMatchObject({ remain: 0, size: 888, counted: false })
+    expect(out[2]?.remain).toBeUndefined()
+    expect(out[2]?.size).toBeUndefined()
+  })
+
+  it('没有专属积分时得到空数组；缺 id 时退回空串', () => {
+    expect(Qoder.dedicatedPackagesOf({ userQuota: { total: 888, used: 0 } })).toEqual([])
     const fallback = Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [{ id: '', remaining: 5 }] })
-    expect(fallback[0]?.id).toBe('dedicated-0')
+    expect(fallback[0]?.id).toBe('')
   })
 
-  it('国内版报文（没有这个键）得到空数组，不编造', () => {
-    expect(Qoder.dedicatedPackagesOf({ userQuota: { total: 300, used: 0 } })).toEqual([])
+  it('Qoder Bot 专属积分保留展示但 counted=false，不计入合计', () => {
+    const view = Qoder.creditsOf({ userQuota: { total: 888, used: 0 }, dedicatedResourcePackages: [qbot, qwen] })
+    expect(view.dedicatedPackages?.map(p => ({ id: p.id, counted: p.counted }))).toEqual([
+      { id: 'pkg-qbot', counted: false },
+      { id: 'pkg-qwen', counted: true },
+    ])
+    // 合计 = 基础 888 + Qwen 600；Qoder Bot 258 不计入。
+    expect(view.total).toBe(1488)
   })
 
-  it('QBot 活动包整个不上面板：本客户端一分都花不出去（2026-12-04）', () => {
-    // 现场报文（两个账号各一份 /sash/api/v2/me/usage，2026-12-04）：
-    //   name=act-20261201-362，total 1000，displayLabels 里 title 是
-    //   「QBot 专属积分 / QBot Exclusive Credits」、description 是
-    //   「QBot 运行时优先抵扣该积分」。官方口径：这 1000 点只抵 QBot 在云端
-    //   执行的任务，任务委派回 Qoder 客户端时改扣普通积分 —— 也就是在本插件
-    //   这个客户端里，它永远花不出去。放进「专属积分」列只会被当成可花余额。
-    const qbot = {
-      id: 'pkg-qbot', remaining: 258, total: 1000, expiresAtMs: 1797523139000,
-      title: { zh: 'QBot 专属积分', en: 'QBot Exclusive Credits' },
-      description: { zh: 'QBot 专属积分：QBot 运行时优先抵扣该积分。', en: 'Used first when you chat with QBot.' },
-    }
-    expect(Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [qbot] })).toEqual([])
-    // 与真专属包混在一起时只丢 QBot 那一笔，别的包不受影响 —— 不能因为认出
-    // 一种包就把整列关掉（SOTA / Sonus 那类在本客户端选到模型就会抵扣）。
-    const sota = {
-      id: 'pkg-sota', remaining: 888, total: 888,
-      title: { zh: 'SOTA 专属积分', en: 'SOTA Exclusive Credits' },
-    }
-    const mixed = Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [qbot, sota] })
-    expect(mixed.map(p => p.id)).toEqual(['pkg-sota'])
-  })
-
-  it('上游把「QBot」改写成「Qoder Bot」后判据仍要命中（2026-12-14 现场报文）', () => {
-    // 2026-12-14 14:08 实测（scripts/probe-credits.mjs，国内版两个账号）：
-    //   title.zh = 「Qoder Bot 专属积分」、title.en = 「Qoder Bot Exclusive Credits」、
-    //   description.zh = 「Qoder Bot 专属积分：Qoder Bot 运行时优先抵扣该积分。」
-    // 连写的 /qbot/i 对这段文本不成立（Qoder 与 Bot 之间有空格），面板因此又长出
-    // 一列「Qoder Bot 专…」。判据必须先压掉空白与标点。
-    const renamed = {
-      id: 'pkg-qbot-20261214', remaining: 126, total: 1000, expiresAtMs: 1797523139000,
-      title: { zh: 'Qoder Bot 专属积分', en: 'Qoder Bot Exclusive Credits' },
-      description: {
-        zh: 'Qoder Bot 专属积分：Qoder Bot 运行时优先抵扣该积分。',
-        en: 'Qoder Bot Exclusive Credits: used first when you chat with Qoder Bot.',
-      },
-    }
-    expect(Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [renamed] })).toEqual([])
-    // 同一份报文里的「Qwen 专属积分」是能花出去的真钱，必须留下。
-    const qwen = {
-      id: 'pkg-qwen', remaining: 1000, total: 1000,
-      title: { zh: 'Qwen 专属积分', en: 'Qwen Exclusive Credits' },
-      description: {
-        zh: 'Qwen 专属积分：在模型选择器中选择 Qwen 系列模型时优先抵扣该积分。',
-        en: 'Qwen Exclusive Credits: used first when you select the Qwen model in the model selector.',
-      },
-    }
-    expect(Qoder.dedicatedPackagesOf({ dedicatedResourcePackages: [renamed, qwen] }).map(p => p.id))
-      .toEqual(['pkg-qwen'])
-  })
-
-  it('判据只认上游文案，不认包 id / name：换一期活动仍然认得出 QBot', () => {
-    // 包名（act-20261201-362 这种）是活动实现细节，换期就变；「QBot」才是契约。
-    const renamed = Qoder.dedicatedPackagesOf({
-      dedicatedResourcePackages: [{
-        id: 'whatever-id', remaining: 5,
-        title: { en: 'QBot Exclusive Credits' },
-      }],
+  it('标题判据只看中英 title：仅有 description 或 id 含 qwen 都不计入', () => {
+    const out = Qoder.dedicatedPackagesOf({
+      dedicatedResourcePackages: [
+        { id: 'qwen-id', remaining: 5, description: { zh: 'Qwen 运行时优先抵扣。' } },
+        { id: 'qwen-2', remaining: 5, title: { en: 'QWEN Exclusive Credits' } },
+      ],
     })
-    expect(renamed).toEqual([])
-    // 只有说明里提到 QBot 的也算（上游有的包只给 description）。
-    const describeOnly = Qoder.dedicatedPackagesOf({
-      dedicatedResourcePackages: [{
-        id: 'p2', remaining: 5,
-        description: { zh: 'QBot 运行时优先抵扣。' },
-      }],
-    })
-    expect(describeOnly).toEqual([])
+    expect(out.map(p => p.counted)).toEqual([false, true])
   })
 })
 
@@ -2326,6 +2397,7 @@ describe('侧边栏面板的 Host 接线（真实路由，不只是 deps）', ()
   async function mountRoutes(config: Record<string, unknown>): Promise<{
     usage: (region: 'cn' | 'global') => Promise<Record<string, unknown>>
     save: (body: Record<string, unknown>) => Promise<{ status: number, body: unknown }>
+    live: Record<string, unknown>
   }> {
     const routes: CapturedRoute[] = []
     // **同一份对象**既是 `apply` 的配置闭包、又是 settings 服务那一行的值：
@@ -2344,6 +2416,7 @@ describe('侧边栏面板的 Host 接线（真实路由，不只是 deps）', ()
     const usageRoute = routes.find(r => r.path.includes('/usage'))!
     const saveRoute = routes.find(r => r.path.includes('__save'))!
     return {
+      live,
       usage: async (region) => {
         const res = fakeResponse()
         await usageRoute.handler({ method: 'GET', url: `${usageRoute.path}?region=${region}&detail=fast`, headers: {} }, res.node)
@@ -2396,6 +2469,65 @@ describe('侧边栏面板的 Host 接线（真实路由，不只是 deps）', ()
       context = undefined
     }
   })
+
+  it('__save 写 regions 只做一层槽位合并：兄弟区域保留，不出现 regions.regions', async () => {
+    const { save, live } = await mountRoutes({
+      regions: {
+        cn: { pat: 'pt-cn-example', enabled: true, enabledModelKeys: ['qfmodel'] },
+        global: { pat: 'pt-global-example', enabled: true, enabledModelKeys: ['gmodel'] },
+      },
+    })
+    try {
+      const answer = await save({ field: 'regions', value: { cn: { enabledModelKeys: ['auto'] } } })
+      expect(answer.status).toBe(200)
+      const regions = live['regions'] as Record<string, Record<string, unknown>>
+      expect(regions.cn).toMatchObject({ enabledModelKeys: ['auto'], pat: 'pt-cn-example', enabled: true })
+      expect(regions.global).toEqual({ pat: 'pt-global-example', enabled: true, enabledModelKeys: ['gmodel'] })
+      expect(regions).not.toHaveProperty('regions')
+      expect(regions.cn).not.toHaveProperty('sidebarPanel')
+      expect(live['sidebarPanel']).toBeUndefined()
+    } finally {
+      await context?.fiber.dispose()
+      context = undefined
+    }
+  })
+  it('积分缓存按账号身份归属：切号后旧缓存不再冒充新账号读数', async () => {
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request): Promise<Response> => {
+      const url = String(input)
+      if (url.includes('/algo/api/v2/model/list')) {
+        return new Response(JSON.stringify({ chat: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/jobToken')) {
+        return new Response(JSON.stringify({
+          id: 'u1', name: 'Tester', expireTime: Date.now() + 86_400_000,
+          securityOauthToken: 'jt-test', refreshToken: 'rt-test',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/sash/api/v2/me/usage')) {
+        return new Response(JSON.stringify({ qoderUsage: { userQuota: { total: 888, used: 0, remaining: 888 } } }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+    try {
+      const { usage, live } = await mountRoutes({ regions: { cn: { pat: 'pt-cache-a' } } })
+      await expect.poll(async () => (await usage('cn'))['credits']).toBeDefined()
+      const before = await usage('cn')
+      expect((before['credits'] as { total: number }).total).toBe(888)
+      // 模拟配置把账号切到另一个来源（不触发 refreshUsage）：旧缓存属于 A，
+      // 不应再冒充 B 的读数返回；旧实现按区域缓存会在这里原样返回 888。
+      live['regions'] = { cn: { pat: 'pt-cache-b' } }
+      const after = await usage('cn')
+      expect(after['credits']).toBeUndefined()
+    } finally {
+      globalThis.fetch = realFetch
+      await context?.fiber.dispose()
+      context = undefined
+    }
+  })
+
 describe('Config.pollMinutes —— 打上游的自动刷新间隔', () => {
   it('缺省解析出来是 5（composer 读数在这个设置存在之前就是 300s）', () => {
     const resolved = Qoder.Config({ regions: {} } as never) as unknown as { pollMinutes: unknown }

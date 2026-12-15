@@ -175,7 +175,8 @@ describe('QoderCard 的设置页形态（surface: section）', () => {
     const { container, unmount } = await mountSection('section')
     try {
       // 落在第一个分栏（账号），而不是一片空白。
-      const accounts = container.querySelector<HTMLElement>('#dsm-qoder-panel-accounts')
+      const accounts = Array.from(container.querySelectorAll<HTMLElement>('.dsm-qoder-panel'))
+        .find(element => element.id.startsWith('dsm-qoder-panel-') && element.id.endsWith('-accounts'))
       expect(accounts).not.toBeNull()
       expect(accounts!.hidden).toBe(false)
     } finally {

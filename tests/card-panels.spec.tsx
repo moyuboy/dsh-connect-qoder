@@ -134,14 +134,14 @@ type Mounted = Awaited<ReturnType<typeof mountCard>>
  */
 const panel = (m: Mounted, id: string): HTMLElement => {
   const found = Array.from(m.container.querySelectorAll<HTMLElement>('.dsm-qoder-panel'))
-    .find(element => element.id === `dsm-qoder-panel-${id}`)
+    .find(element => element.id.startsWith('dsm-qoder-panel-') && element.id.endsWith(`-${id}`))
   if (found === undefined) throw new Error(`no panel dsm-qoder-panel-${id}`)
   return found
 }
 
 const tab = (m: Mounted, id: string): HTMLButtonElement => {
   const found = Array.from(m.container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-panels [role="tab"]'))
-    .find(element => element.id === `dsm-qoder-tab-${id}`)
+    .find(element => element.id.startsWith('dsm-qoder-tab-') && element.id.endsWith(`-${id}`))
   if (found === undefined) throw new Error(`no tab dsm-qoder-tab-${id}`)
   return found
 }
@@ -277,6 +277,35 @@ describe('卡片分栏（账号 / 模型 / 诊断）', () => {
     }
   })
 
+  it('模型草稿三态按区域隔离：切到另一区域不亮脏标，切回后草稿仍在', async () => {
+    const m = await mountCard()
+    try {
+      await act(async () => { tab(m, 'models').click() })
+      const freeRow = (): HTMLElement | undefined =>
+        Array.from(panel(m, 'models').querySelectorAll<HTMLElement>('.dsm-qoder-model'))
+          .find(row => (row.textContent ?? '').includes('Qwen3 Free'))
+      await act(async () => {
+        freeRow()!.querySelector<HTMLInputElement>('.dsm-qoder-model-enabled input')!.click()
+      })
+      expect(panel(m, 'models').textContent).toContain('row.modelsDirty')
+
+      const regionTabs = Array.from(m.container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-tabs button.dsm-qoder-tab'))
+      expect(regionTabs).toHaveLength(2)
+      await act(async () => { regionTabs[1]!.click() })
+      // Global 没有草稿：不该继承 CN 的 dirty，保存按钮应禁用。
+      expect(panel(m, 'models').textContent).not.toContain('row.modelsDirty')
+      const saveGlobal = panel(m, 'models').querySelector<HTMLButtonElement>('.dsm-qoder-model-actions .dsm-btn-primary')
+      expect(saveGlobal?.disabled).toBe(true)
+
+      // 切回 CN：草稿与 dirty 都还在。
+      await act(async () => { regionTabs[0]!.click() })
+      expect(freeRow()!.querySelector<HTMLInputElement>('.dsm-qoder-model-enabled input')!.checked).toBe(true)
+      expect(panel(m, 'models').textContent).toContain('row.modelsDirty')
+    } finally {
+      await m.unmount()
+    }
+  })
+
   it('失败原文照引，不翻译也不概括', async () => {
     stubUsage(usageOf({ refreshError: 'HTTP 503 upstream is kaput' }))
     const m = await mountCard()
@@ -301,15 +330,17 @@ describe('卡片分栏（账号 / 模型 / 诊断）', () => {
       const selected = (): HTMLButtonElement[] =>
         Array.from(m.container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-panels [role="tab"][aria-selected="true"]'))
 
-      expect(selected().map(button => button.id)).toEqual(['dsm-qoder-tab-accounts'])
-      expect(tab(m, 'accounts').getAttribute('aria-controls')).toBe('dsm-qoder-panel-accounts')
+      expect(selected()).toHaveLength(1)
+      expect(selected()[0]!.id).toMatch(/^dsm-qoder-tab-.+-accounts$/)
+      expect(tab(m, 'accounts').getAttribute('aria-controls')).toBe(panel(m, 'accounts').id)
 
       await act(async () => { tab(m, 'diag').click() })
-      expect(selected().map(button => button.id)).toEqual(['dsm-qoder-tab-diag'])
-      expect(tab(m, 'diag').getAttribute('aria-controls')).toBe('dsm-qoder-panel-diag')
+      expect(selected()).toHaveLength(1)
+      expect(selected()[0]!.id).toMatch(/^dsm-qoder-tab-.+-diag$/)
+      expect(tab(m, 'diag').getAttribute('aria-controls')).toBe(panel(m, 'diag').id)
 
       for (const id of ['accounts', 'models', 'diag']) {
-        expect(panel(m, id).getAttribute('aria-labelledby')).toBe(`dsm-qoder-tab-${id}`)
+        expect(panel(m, id).getAttribute('aria-labelledby')).toBe(tab(m, id).id)
         expect(panel(m, id).getAttribute('role')).toBe('tabpanel')
       }
     } finally {

@@ -83,12 +83,58 @@ export function qoderAccountsPath(region: QoderRegion): string {
 }
 
 /**
+ * One I/O failure's label, short and content-free.
+ *
+ * `code` is what an `fs` error carries (`ENOENT` / `EACCES` / `EISDIR` …); a
+ * non-fs throw has none, so its message's first line is used instead — that
+ * names the syscall, never the file's content.
+ */
+function vaultIoLabel(error: unknown): string {
+  const code = error !== null && typeof error === 'object'
+    ? (error as Record<string, unknown>)['code']
+    : undefined
+  if (typeof code === 'string' && code !== '') return code
+  const message = error instanceof Error ? error.message : String(error)
+  return message.split('\n')[0]!.slice(0, 120) || 'unknown error'
+}
+
+/** A JSON value's kind, for error text — never its content. */
+function vaultValueLabel(value: unknown): string {
+  if (value === undefined) return 'absent'
+  if (value === null) return 'null'
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (typeof value === 'string') return JSON.stringify(value.slice(0, 40))
+  return Array.isArray(value) ? 'an array' : 'an object'
+}
+
+/**
+ * The error that aborts a vault write. Names the failure class and the path so
+ * the user can act on it; carries no PAT and no file body — the whole point of
+ * this path is that a read that cannot be trusted must not become a write.
+ */
+function vaultWriteRefused(reason: string, path: string): Error {
+  return new Error(
+    `refusing to rewrite the Qoder account vault: ${path} ${reason}; the existing file was left untouched`,
+  )
+}
+
+/**
  * One region's account store.
  *
  * Reads never throw: a missing, unreadable, malformed, or version-mismatched
  * vault all mean "no stored accounts", which is a valid state — the pool and
  * the card simply show an empty account list. Writes go through the file lock
  * and an atomic replace, same as the credential copies in the sibling plugin.
+ *
+ * That leniency is a READ-path property only, and it must stay one. `mutate()`
+ * replaces the WHOLE document with whatever it read, so the same four failures
+ * on the write path are not "no accounts" but "I do not know what is in there":
+ * reading them as `[]` and writing back means `add()` wipes every other stored
+ * PAT. Hence {@link QoderAccountStore#vaultAccounts} stays lenient for readers
+ * (card, CLI `status`, resolution) while {@link QoderAccountStore#readVaultForWrite}
+ * refuses the write instead. The same rule covers an entry `isStoredAccount`
+ * rejects: filtering it out and writing the survivors back deletes it silently,
+ * one row at a time, which is the same loss in smaller pieces.
  */
 export class QoderAccountStore {
   readonly region: QoderRegion
@@ -116,6 +162,55 @@ export class QoderAccountStore {
     if (document.version !== VAULT_FORMAT_VERSION) return []
     if (!Array.isArray(document.accounts)) return []
     return document.accounts.filter(isStoredAccount)
+  }
+
+  /**
+   * 写路径的严格读取：只有文件确实不存在（ENOENT）才算空库。
+   *
+   * 其它失败（I/O 错误、JSON 损坏、版本不符、结构异常、条目不合法）一律
+   * 抛错并保留原文件，绝不让一次"读不出来"变成一次"用空库覆盖"。错误文本只
+   * 含路径与失败类别，不含 PAT、不含文件正文（`vaultIoLabel` 只取 fs 错误码
+   * 或首行 syscall，`vaultValueLabel` 只描述类型）。
+   */
+  async readVaultForWrite(): Promise<QoderStoredAccount[]> {
+    const path = qoderAccountsPath(this.region)
+    let raw: string
+    try {
+      raw = await readFile(path, 'utf8')
+    } catch (error) {
+      if (vaultIoLabel(error) === 'ENOENT') return []
+      throw vaultWriteRefused(`cannot be read (${vaultIoLabel(error)})`, path)
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw vaultWriteRefused('is not valid JSON', path)
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw vaultWriteRefused(`is ${vaultValueLabel(parsed)}, not a JSON object`, path)
+    }
+    const document = parsed as Partial<VaultDocument>
+    if (document.version !== VAULT_FORMAT_VERSION) {
+      throw vaultWriteRefused(
+        `has unusable format version ${vaultValueLabel(document.version)} (expected ${VAULT_FORMAT_VERSION})`,
+        path,
+      )
+    }
+    if (!Array.isArray(document.accounts)) {
+      throw vaultWriteRefused(
+        `has ${vaultValueLabel(document.accounts)} where an accounts array belongs`,
+        path,
+      )
+    }
+    const accounts: QoderStoredAccount[] = []
+    for (const [index, entry] of document.accounts.entries()) {
+      if (!isStoredAccount(entry)) {
+        throw vaultWriteRefused(`has an unusable account entry at position ${index + 1}`, path)
+      }
+      accounts.push(entry)
+    }
+    return accounts
   }
 
   /**
@@ -258,7 +353,10 @@ export class QoderAccountStore {
   private async mutate(edit: (accounts: QoderStoredAccount[]) => QoderStoredAccount[]): Promise<void> {
     const path = qoderAccountsPath(this.region)
     await withFileLock(path, async () => {
-      const accounts = edit(await this.vaultAccounts())
+      // Strict read, lenient read, two different questions: `mutate` must know
+      // what it is about to replace, so a degraded answer must not reach the
+      // atomic write below. Throwing here leaves the file exactly as it was.
+      const accounts = edit(await this.readVaultForWrite())
       const document: VaultDocument = { version: VAULT_FORMAT_VERSION, accounts }
       await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, {
         mode: 0o600,

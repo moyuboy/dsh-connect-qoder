@@ -16,14 +16,16 @@
  */
 
 import { QoderUpstreamClient, isQoderUpstreamError, QODER_REGIONS } from './upstream.ts'
-import type { QoderRegion, QoderUsage } from './upstream.ts'
+import type { QoderDedicatedPackage, QoderRegion } from './upstream.ts'
 import { deriveFingerprint } from './cosy.ts'
 import { QODER_PAT_ENV_VARS, patFromEnv } from './credentials.ts'
 import { qoderAccountsPath, QoderAccountStore } from './accounts.ts'
 import { qoderPoolStorePath } from './account-pool-store.ts'
 import { piAiRuntimeInfo } from './pi-ai-runtime.ts'
 import { readHostHeartbeat, isHeartbeatProcessAlive, qoderHostHeartbeatPath } from './host-heartbeat.ts'
-import { rm } from 'node:fs/promises'
+import { rm, stat } from 'node:fs/promises'
+import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { baseCreditExpiresAtMs, creditsTotal, dedicatedCountedInTotal, usableCreditExpiryMs } from './credit-rules.ts'
 
 const JSON_SCHEMA_VERSION = 2
 const REGION_KEYS: readonly QoderRegion[] = ['cn', 'global']
@@ -35,25 +37,7 @@ function safeMessage(error: unknown): string {
     .replace(/(\b(?:code|token|refresh_token|access_token)=)[^&\s]+/giu, '$1[redacted]')
 }
 
-/** One region's total remaining credits from a usage read (secret-free). */
-function creditsTotal(usage: QoderUsage | undefined): number | undefined {
-  if (usage === undefined) return undefined
-  let total = 0
-  let seen = false
-  const userQuota = usage.userQuota
-  if (userQuota !== undefined && typeof userQuota.total === 'number') {
-    total += Math.max(userQuota.total - (userQuota.used ?? 0), 0); seen = true
-  }
-  const addOnQuota = usage.addOnQuota
-  if (addOnQuota !== undefined && typeof addOnQuota.total === 'number') {
-    total += Math.max(addOnQuota.total - (addOnQuota.used ?? 0), 0); seen = true
-  }
-  const org = usage.orgResourcePackage
-  if (org !== undefined && typeof org.cap === 'number') {
-    total += Math.max(org.cap - (org.used ?? 0), 0); seen = true
-  }
-  return seen ? total : undefined
-}
+// 财务数值与到期判定统一来自共享的纯积分规则模块（宿主/CLI 同口径）。
 
 function printHelp(): void {
   process.stdout.write([
@@ -76,13 +60,34 @@ function printJson(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value, null, 2)}\n`)
 }
 
-function regionArg(): readonly QoderRegion[] {
-  const index = process.argv.indexOf('--region')
-  if (index !== -1) {
-    const value = process.argv[index + 1]
-    if (value === 'cn' || value === 'global') return [value]
+/** `--region` 的三态解析结果；非法值必须在任何删除动作之前终止。 */
+export type RegionArg =
+  | { kind: 'all'; regions: readonly QoderRegion[] }
+  | { kind: 'one'; regions: readonly QoderRegion[] }
+  | { kind: 'invalid'; reason: string }
+
+/**
+ * 三态解析 `--region`（只看第一次出现）。
+ *
+ * 以前缺值/拼错会安静地退回「全部区域」，而 `logout` 会删掉每个区域的 vault
+ * 与池测量文件——一个输入错误被放大成不可撤销的删除。现在非法参数必须在
+ * **任何文件操作之前**终止。
+ */
+export function regionArgOf(argv: readonly string[]): RegionArg {
+  const index = argv.indexOf('--region')
+  if (index === -1) return { kind: 'all', regions: REGION_KEYS }
+  const value = argv[index + 1]
+  if (value === undefined || value === '' || value.startsWith('-')) {
+    return { kind: 'invalid', reason: '--region requires a value' }
   }
-  return REGION_KEYS
+  if (!REGION_KEYS.includes(value as QoderRegion)) {
+    return { kind: 'invalid', reason: `--region ${JSON.stringify(value)} is not a known region` }
+  }
+  return { kind: 'one', regions: [value as QoderRegion] }
+}
+
+function regionArg(): RegionArg {
+  return regionArgOf(process.argv)
 }
 
 /**
@@ -174,6 +179,16 @@ interface StatusEntry {
   patSource?: 'env' | 'vault' | 'none'
   models: number
   creditsTotal?: number
+  /** 基础积分到期时刻；缺席 = 该账号没有基础积分这一项，null = 有但上游未给有效时刻。 */
+  baseExpiresAtMs?: number | null
+  /** 专属积分逐条展示（不合并）；标题/剩余/总额/各自的到期与是否计入合计。 */
+  dedicatedPackages?: Array<{
+    title: string
+    remaining?: number
+    total?: number
+    expiresAtMs: number | null
+    counted: boolean
+  }>
   error?: string
 }
 
@@ -203,6 +218,29 @@ async function status(): Promise<void> {
         const usage = await client.fetchUsage(pat)
         const credits = creditsTotal(usage)
         if (credits !== undefined) entry.creditsTotal = credits
+        // 与卡片同一判据：只有真的有基础积分（userQuota.total > 0）才写这一行；
+        // 有这一项但取不到可用时刻时写 null，输出层渲染成 unknown。
+        if (usage !== undefined && (usage.userQuota?.total ?? 0) > 0) {
+          entry.baseExpiresAtMs = baseCreditExpiresAtMs(usage) ?? null
+        }
+        // 专属积分一个包一行，不合并：各自绑不同模型系列、各有各的到期。
+        // 标题优先英文（CLI 输出英文），缺席中文回退、再回退通用词；到期过滤哨兵；
+        // counted 判据与宿主「Qwen 计入合计」完全同源（见共享 credit-rules）。
+        const rawDedicated = Array.isArray(usage?.dedicatedResourcePackages)
+          ? usage.dedicatedResourcePackages.filter(
+            (pkg): pkg is QoderDedicatedPackage =>
+              pkg !== null && typeof pkg === 'object' && !Array.isArray(pkg),
+          )
+          : []
+        if (rawDedicated.length > 0) {
+          entry.dedicatedPackages = rawDedicated.map(pkg => ({
+            title: pkg.title?.en ?? pkg.title?.zh ?? 'dedicated credits',
+            ...(pkg.remaining === undefined ? {} : { remaining: pkg.remaining }),
+            ...(pkg.total === undefined ? {} : { total: pkg.total }),
+            expiresAtMs: usableCreditExpiryMs(pkg.expiresAtMs) ?? null,
+            counted: dedicatedCountedInTotal(pkg),
+          }))
+        }
       } catch {
         // 用量读取失败不掩盖模型可达性。
       }
@@ -227,30 +265,124 @@ async function status(): Promise<void> {
     } else if (entry.patSource !== 'none') {
       const credits = entry.creditsTotal === undefined ? '' : `, credits ${entry.creditsTotal}`
       process.stdout.write(`  upstream: OK, ${entry.models} models${credits}\n`)
+      if (Object.hasOwn(entry, 'baseExpiresAtMs')) {
+        const at = entry.baseExpiresAtMs
+        const text = at === null || at === undefined
+          ? 'unknown (upstream reported no usable expiry)'
+          : `${new Date(at).toLocaleString()} (${remainingDaysText(at)})`
+        process.stdout.write(`  base credits expire: ${text}\n`)
+      }
+      for (const pkg of entry.dedicatedPackages ?? []) {
+        const amount = pkg.remaining === undefined
+          ? '—'
+          : `${pkg.remaining}${pkg.total === undefined ? '' : ` / ${pkg.total}`}`
+        const exp = pkg.expiresAtMs === null
+          ? 'expiry unknown'
+          : `valid until ${new Date(pkg.expiresAtMs).toLocaleDateString()}`
+        process.stdout.write(
+          `  dedicated: ${pkg.title} — ${amount} left, ${exp} (${pkg.counted ? 'in the total' : 'not in the total'})\n`,
+        )
+      }
     }
   }
 }
 
-async function logout(): Promise<void> {
-  const regions = regionArg()
-  const cleared: string[] = []
-  for (const region of regions) {
-    for (const path of [qoderAccountsPath(region), qoderPoolStorePath(region)]) {
+/** `2026-12-17` 之后剩余多少天，给 CLI 一句人话；已过期时明说。 */
+function remainingDaysText(atMs: number): string {
+  const left = atMs - Date.now()
+  if (left <= 0) return 'already past'
+  const days = Math.floor(left / 864e5)
+  if (days < 1) return 'under 1 day left'
+  return days === 1 ? '1 day left' : `${days} days left`
+}
+
+type RemoveResult =
+  | { outcome: 'cleared' | 'absent'; path: string }
+  | { outcome: 'failed'; path: string; error: string }
+
+function errorCodeOf(error: unknown): string | undefined {
+  if (error === null || typeof error !== 'object') return undefined
+  const code = (error as Record<string, unknown>)['code']
+  return typeof code === 'string' ? code : undefined
+}
+
+/**
+ * 删一个数据文件，并**如实**报告发生了什么（cleared / absent / failed）。
+ *
+ * - 不使用 `rm(path, { force: true })`：force 会把 ENOENT 抹平成成功，分不清
+ *   「我删掉了」与「本来就没有」；先 stat 分类，再执行不带 force 的 rm。
+ * - **与宿主共用锁**：宿主对同一数据文件路径（`qoderAccountsPath` /
+ *   `qoderPoolStorePath`）的读改写都在 `withFileLock(path, …)` 内；这里传入同一个
+ *   path，锁文件由 withFileLock 按该 path 派生，所以落在同一把锁上，避免「宿主读到
+ *   旧内容、CLI 删完之后宿主又写回」。不要另建旁路锁文件——不同路径就是不同的锁。
+ * - 该 peer 已由 `host-heartbeat` 依赖；缺它时 CLI 原本也无法加载。拿锁失败也如实
+ *   按 failed 报告，不吞成已删/未删。
+ */
+async function removeDataFile(path: string): Promise<RemoveResult> {
+  try {
+    return await withFileLock(path, async (): Promise<RemoveResult> => {
       try {
-        await rm(path, { force: true })
-        cleared.push(path)
-      } catch {
-        // 已删除或不可达：继续。
+        await stat(path)
+      } catch (error) {
+        if (errorCodeOf(error) === 'ENOENT') return { outcome: 'absent', path }
+        return { outcome: 'failed', path, error: safeMessage(error) }
       }
-    }
+      try {
+        await rm(path)
+        return { outcome: 'cleared', path }
+      } catch (error) {
+        if (errorCodeOf(error) === 'ENOENT') return { outcome: 'absent', path }
+        return { outcome: 'failed', path, error: safeMessage(error) }
+      }
+    })
+  } catch (error) {
+    // 拿锁失败（或锁实现自身抛错）：无法证明文件状态，如实按失败报告。
+    return { outcome: 'failed', path, error: safeMessage(error) }
   }
-  if (process.argv.includes('--json')) {
-    printJson({ schemaVersion: JSON_SCHEMA_VERSION, cleared })
+}
+
+async function logout(): Promise<void> {
+  const parsed = regionArg()
+  if (parsed.kind === 'invalid') {
+    // 参数错误必须在**碰任何文件之前**结束：到这里一条 stat 都还没跑过。
+    process.stderr.write(`dsh-connect-qoder: ${parsed.reason}\n`)
+    process.stderr.write('Refusing to clear anything. Usage: dsh-connect-qoder logout [--json] [--region cn|global]\n')
+    process.exitCode = 2
     return
   }
-  process.stdout.write(cleared.length === 0
-    ? 'Nothing to clear (no vault files present).\n'
-    : `Cleared:\n${cleared.map(path => `  ${path}\n`).join('')}`)
+  if (parsed.kind === 'all') {
+    process.stderr.write(
+      `dsh-connect-qoder: no --region given — clearing ALL regions (${REGION_KEYS.join(', ')}). Pass --region cn|global to clear only one.\n`,
+    )
+  }
+  const results: RemoveResult[] = []
+  for (const region of parsed.regions) {
+    for (const path of [qoderAccountsPath(region), qoderPoolStorePath(region)]) {
+      results.push(await removeDataFile(path))
+    }
+  }
+  const pathsOf = (outcome: RemoveResult['outcome']): string[] =>
+    results.filter(entry => entry.outcome === outcome).map(entry => entry.path)
+  const cleared = pathsOf('cleared')
+  const absent = pathsOf('absent')
+  const failed = results
+    .filter((entry): entry is Extract<RemoveResult, { outcome: 'failed' }> => entry.outcome === 'failed')
+    .map(entry => ({ path: entry.path, error: entry.error }))
+  // 有任何一个删不掉就不能报成功：脚本靠退出码判断。
+  if (failed.length > 0) process.exitCode = 1
+  if (process.argv.includes('--json')) {
+    printJson({ schemaVersion: JSON_SCHEMA_VERSION, cleared, absent, failed })
+    return
+  }
+  if (cleared.length === 0 && failed.length === 0) {
+    process.stdout.write('Nothing to clear (no vault files present).\n')
+    return
+  }
+  if (cleared.length > 0) process.stdout.write(`Cleared:\n${cleared.map(path => `  ${path}\n`).join('')}`)
+  if (absent.length > 0) process.stdout.write(`Not present (nothing to do):\n${absent.map(path => `  ${path}\n`).join('')}`)
+  if (failed.length > 0) {
+    process.stderr.write(`Failed to clear:\n${failed.map(entry => `  ${entry.path}: ${entry.error}\n`).join('')}`)
+  }
 }
 
 async function main(): Promise<void> {

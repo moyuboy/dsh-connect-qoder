@@ -213,6 +213,27 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
    * 没有第二来源可按，必须有）。
    */
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | undefined>(undefined)
+  /**
+   * 二次确认条要**接住键盘焦点**：点「删除」后原按钮从 DOM 消失，焦点会掉到
+   * body；进入确认时把焦点放到「取消」（破坏性操作里更安全的那颗），Esc 与
+   * 取消/退出后把它还给**这一行**的删除按钮。
+   *
+   * 按 accountId 记 ref 的 Map，而不是共享单 ref：多行列表里共享 ref 会被最后
+   * 一行覆盖，焦点会跳到不相干的账号上。
+   */
+  const deleteButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (confirmDeleteId === undefined) return
+    cancelDeleteRef.current?.focus()
+  }, [confirmDeleteId])
+  const leaveDeleteConfirm = (accountId: string): void => {
+    setConfirmDeleteId(undefined)
+    const focusBack = (): void => { deleteButtonRefs.current.get(accountId)?.focus() }
+    // jsdom 不一定有 rAF；没有就退回定时器，行为一致。
+    if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(focusBack)
+    else window.setTimeout(focusBack, 0)
+  }
   // 日志种子来自模块级 logStore：折叠卡片/切换 tab 导致的 unmount 不再清空
   // 历史（workbuddy 同规）。两个区域各持一份，切 tab 是换历史而不是混历史。
   const [log, setLog] = useState<readonly PoolLogEntry[]>(() => logStore.get(region) ?? [])
@@ -1285,7 +1306,17 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
                     ? null
                     : confirmDeleteId === account.accountId
                       ? (
-                        <span className="dsm-qoder-pool-confirm" role="group" aria-label={t('row.poolDeleteConfirmAria', { accountName: name })}>
+                        <span
+                          className="dsm-qoder-pool-confirm"
+                          role="group"
+                          aria-label={t('row.poolDeleteConfirmAria', { accountName: name })}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Escape') {
+                              event.stopPropagation()
+                              leaveDeleteConfirm(account.accountId)
+                            }
+                          }}
+                        >
                           <span className="dsm-qoder-pool-confirm-text">{t('row.poolDeleteConfirm', { accountName: name })}</span>
                           <button
                             type="button"
@@ -1296,10 +1327,11 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
                             {t('row.poolDeleteConfirmYes')}
                           </button>
                           <button
+                            ref={cancelDeleteRef}
                             type="button"
                             className="dsm-btn dsm-btn-outline dsm-qoder-pool-small-btn"
                             disabled={removingId !== undefined}
-                            onClick={() => setConfirmDeleteId(undefined)}
+                            onClick={() => leaveDeleteConfirm(account.accountId)}
                           >
                             {t('row.poolDeleteCancel')}
                           </button>
@@ -1307,6 +1339,10 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
                       )
                       : (
                         <button
+                          ref={(node) => {
+                            if (node === null) deleteButtonRefs.current.delete(account.accountId)
+                            else deleteButtonRefs.current.set(account.accountId, node)
+                          }}
                           type="button"
                           className="dsm-btn dsm-btn-outline dsm-qoder-pool-small-btn dsm-qoder-pool-delete-btn"
                           title={t('row.poolRowDeleteHint')}

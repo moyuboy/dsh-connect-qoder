@@ -448,25 +448,24 @@ export const en = {
   'composer.panelTitleCn': 'QD CN credits',
   'composer.panelTitleGlobal': 'QD AI credits',
   'composer.account': 'Account',
-  // 专属积分包那一列（issue #38）。**表头用上游自己的话**：上游
-  // `displayLabels[].valueI18n` 已经给了 zh-CN / en-US 两种原文（「SOTA 专属积分」
-  // /「SOTA Exclusive Credits」），那一列的表头就取它，所以这里只是一条**兜底**
-  // ——上游哪天没有下发标题时，面板仍要有一个能读的表头，而不是空白的 th。
-  'composer.dedicated': 'SOTA',
-  // 悬停：说清这一列是什么、钱花在哪、什么时候到期。上游的描述自己带一句
-  // （「在模型选择器中选择 Sonus 时优先抵扣该积分」），有它就用它，这句兜底。
-  'composer.dedicatedHint': 'Exclusive credits, used first when you pick the model they are tied to. Not counted in the credits column: they cannot be spent on any other model.',
-  'composer.dedicatedExpires': 'Expires {time}',
-  // issue #43：多个包的用途不同、不能互换，主列只显示主包余额 + +N。
-  // 悬停这一行只说「共几个包」，不再带合计数字 —— 合计不对应任何能花出去的额度。
-  'composer.dedicatedMultiple': '{count} exclusive packages (see each balance below)',
-  // 「积分」数字下面那行组成的词表（2026-12-04）。bucket 名（base/addon/org）来自
-  // `creditsOf`，是稳定键；界面只负责把它翻成用户看得懂的两三个字。
-  'composer.pkgBase': 'Plan',
-  'composer.pkgAddon': 'Top-up',
-  'composer.pkgOrg': 'Org',
-  'composer.pkgOther': 'Other',
-  'composer.pkgLine': '{name}: {remain} left of {size}',
+  // 悬停/读屏明细：合计（基础 + 加量 + 计入合计的专属积分）、逐积分桶、到期与
+  // 专属积分逐条。数字旁边不再常驻组成行。
+  'composer.creditTotal': 'Total {amount}',
+  'composer.creditNotCounted': ' (not counted)',
+  'composer.creditBaseExpiryAt': 'Base credits refresh with the plan period on {at}',
+  'composer.creditBaseExpirySoon': 'Base credits reset with the plan {left} ({at})',
+  'composer.creditBaseExpiryPast': 'The plan period for base credits ended on {at}; waiting on upstream refresh',
+  'composer.creditBaseExpiryUnknown': 'Base credit expiry: unknown (not reported upstream)',
+  'composer.dedicatedFallbackTitle': 'Dedicated credits',
+  'composer.creditDedicatedExpires': 'valid until {at}',
+  'composer.creditDedicatedExpiryUnknown': 'expiry unknown',
+  'composer.creditRemain': '{amount} left',
+  'composer.creditCapacity': 'of {amount}',
+  // 积分桶标签（bucket 名 base/addon/org 来自宿主 `creditsOf`，是稳定键）。
+  'composer.packageBase': 'Base',
+  'composer.packageAddon': 'Add-on',
+  'composer.packageOrg': 'Org',
+  'composer.packageOther': 'Other credits',
   'composer.credits': 'Credits',
   'composer.switchTo': 'Switch to {account}',
   'composer.noAccounts': 'No account in this region',
@@ -487,6 +486,7 @@ export const en = {
   // refresh broke.
   'composer.refreshAccountsFailed': 'Could not refresh the account status',
   'composer.refreshFailed': 'Could not refresh credits',
+  'composer.creditsUnavailable': 'Could not read account balances',
   'composer.lastRefresh': 'Last refreshed',
   'composer.dataStale': 'not updated',
   // 第二行的「当前选用」提示：能用的号本来就是绿点，哪一个是它靠这行字说。
@@ -906,17 +906,22 @@ export const zh: Record<QoderSettingsKey, string> = {
   'composer.panelTitleCn': 'QD CN 积分',
   'composer.panelTitleGlobal': 'QD AI 积分',
   'composer.account': '账号',
-  // 专属积分包那一列（issue #38），见 en 侧同名注释：表头优先用上游自己的话。
-  'composer.dedicated': 'SOTA',
-  'composer.dedicatedHint': '专属积分，选中与之绑定的模型时优先抵扣。不计入右边的「积分」列：不选那只模型时这笔钱一分都动不了。',
-  'composer.dedicatedExpires': '{time} 到期',
-  // issue #43：不再写「合计剩余」——不同用途的包相加是个花不掉的数。
-  'composer.dedicatedMultiple': '共 {count} 个专属包，各自余额见下',
-  'composer.pkgBase': '基础',
-  'composer.pkgAddon': '加量',
-  'composer.pkgOrg': '组织',
-  'composer.pkgOther': '其它',
-  'composer.pkgLine': '{name}：剩 {remain}（共 {size}）',
+  // 见 en 侧同名注释：悬停/读屏明细与积分桶标签。
+  'composer.creditTotal': '合计 {amount}',
+  'composer.creditNotCounted': '（不计入合计）',
+  'composer.creditBaseExpiryAt': '基础积分随套餐周期于 {at} 刷新',
+  'composer.creditBaseExpirySoon': '基础积分将于{left}随套餐周期重置（{at}）',
+  'composer.creditBaseExpiryPast': '基础积分的套餐周期已于 {at} 结束，等待上游刷新',
+  'composer.creditBaseExpiryUnknown': '基础积分到期时间：未知（上游未返回）',
+  'composer.dedicatedFallbackTitle': '专属积分',
+  'composer.creditDedicatedExpires': '有效期至 {at}',
+  'composer.creditDedicatedExpiryUnknown': '有效期未知',
+  'composer.creditRemain': '剩余 {amount}',
+  'composer.creditCapacity': '共 {amount}',
+  'composer.packageBase': '基础积分',
+  'composer.packageAddon': '加量积分',
+  'composer.packageOrg': '团队积分',
+  'composer.packageOther': '其他积分',
   'composer.credits': '积分',
   'composer.switchTo': '切换到 {account}',
   'composer.noAccounts': '该区域暂无账号',
@@ -928,6 +933,7 @@ export const zh: Record<QoderSettingsKey, string> = {
   'composer.refreshHint': '刷新本区所有账号的状态——逐个探测每个账号（会消耗少量积分，最长约一分钟）',
   'composer.refreshAccountsFailed': '账号状态刷新失败',
   'composer.refreshFailed': '积分刷新失败',
+  'composer.creditsUnavailable': '账号余额读取失败',
   'composer.lastRefresh': '最近刷新',
   'composer.dataStale': '未更新',
   // 第二行的「当前选用」提示：能用的号本来就是绿点，哪一个是它靠这行字说。

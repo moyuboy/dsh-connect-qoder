@@ -611,6 +611,46 @@ describe('parseUsage', () => {
     expect(usage?.dedicatedResourcePackages?.[2]?.total).toBeUndefined()
     expect(usage?.dedicatedResourcePackages?.[3]?.remaining).toBe(0)
   })
+
+  it('keeps refreshAt + unit and filters non-finite numbers to absent', () => {
+    const usage = parseUsage({
+      qoderUsage: {
+        expiresAt: 1780000000000,
+        refreshAt: 1780000000000,
+        userQuota: { total: 1000, used: 200, remaining: 800, percentage: 0.2, unit: 'credits' },
+        addOnQuota: { total: 500, unit: 'credits' },
+      },
+    })
+    expect(usage?.refreshAt).toBe(1780000000000)
+    expect(usage?.userQuota?.unit).toBe('credits')
+    expect(usage?.addOnQuota?.unit).toBe('credits')
+
+    const bad = parseUsage({
+      qoderUsage: {
+        expiresAt: Number.POSITIVE_INFINITY,
+        refreshAt: Number.NaN,
+        userQuota: { total: Number.POSITIVE_INFINITY, used: Number.NaN, remaining: 'n/a', unit: '  ' },
+      },
+    })
+    expect(bad?.expiresAt).toBeUndefined()
+    expect(bad?.refreshAt).toBeUndefined()
+    expect(bad?.userQuota?.total).toBeUndefined()
+    expect(bad?.userQuota?.used).toBeUndefined()
+    expect(bad?.userQuota?.remaining).toBeUndefined()
+    expect(bad?.userQuota?.unit).toBeUndefined()
+  })
+
+  it('preserves org.available as a tri-state (absent is not false)', () => {
+    const absent = parseUsage({ qoderUsage: { orgResourcePackage: { cap: 100, used: 10 } } })
+    expect('available' in (absent?.orgResourcePackage ?? {})).toBe(false)
+    expect(absent?.orgResourcePackage?.available).not.toBe(false)
+
+    const disabled = parseUsage({ qoderUsage: { orgResourcePackage: { cap: 100, available: false } } })
+    expect(disabled?.orgResourcePackage?.available).toBe(false)
+
+    const enabled = parseUsage({ qoderUsage: { orgResourcePackage: { cap: 100, available: true } } })
+    expect(enabled?.orgResourcePackage?.available).toBe(true)
+  })
 })
 describe('sash usage credential (regression)', () => {
   // 实测（2026-10，CN）：`sash/api/v2/me/usage` 只认 jobToken 交换产出的

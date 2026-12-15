@@ -29,6 +29,7 @@
 
 import type { QoderWebProbeOutcome, QoderWebProbeResult } from './status-paths.ts'
 import type { UpstreamErrorKind } from './upstream.ts'
+import { exclusionOf, type QoderPoolProbe } from './account-pool.ts'
 
 /** The family's default probe input, in tokens (a realistic conversation size). */
 export const DEFAULT_PROBE_INPUT_TOKENS = 25_000
@@ -421,4 +422,79 @@ export async function probeModel(input: {
       ...input.quotaRefreshAtMs === undefined ? {} : { quotaRefreshAtMs: input.quotaRefreshAtMs },
     }),
   }
+}
+
+// ---------------------------------------------------------------------------
+// 账号池运行态探针合并
+// ---------------------------------------------------------------------------
+
+/**
+ * 一条探针记录的**观测时刻**。
+ *
+ * 读不到就返回 `undefined`，刻意不退回 0：0 会被读成「1970 年观测的」，于是
+ * 一条没有时间戳的记录永远输给任何带时间戳的记录 —— 而「没有时间戳」与
+ * 「很久以前」是两件事，前者只是无法比较。
+ */
+export function probeAtMsOf(probe: QoderPoolProbe | undefined): number | undefined {
+  if (probe === null || typeof probe !== 'object') return undefined
+  const atMs = probe.atMs
+  return typeof atMs === 'number' && Number.isFinite(atMs) ? atMs : undefined
+}
+
+/**
+ * 这条新探针能不能盖掉运行态里的那条 —— **观测时间不倒退**。
+ *
+ * 批量测试的 rows 是逐个产生的，收尾时会把整批再折算成探针写回去。这期间同一
+ * 账号可能已被一次真实请求记成更新的失败；若收尾无条件覆盖，实时结论就被批次里
+ * 的旧值写了回去。无法比较时（任一方没有 `atMs`）以新值胜出：宁可更新，也不要
+ * 让一条无法证明更旧的记录把后续观测永久挡住。
+ */
+export function probeSupersedes(incumbent: QoderPoolProbe | undefined, patch: QoderPoolProbe): boolean {
+  const patchAt = probeAtMsOf(patch)
+  const currentAt = probeAtMsOf(incumbent)
+  if (patchAt === undefined || currentAt === undefined) return true
+  return patchAt >= currentAt
+}
+
+/**
+ * 把一批探针**原地**合并进 `runtime`，返回真正被采纳的那部分。
+ *
+ * 原地改而不是返回新对象：别的读者（排名、池视图、卡片读数）持有的是同一个引用，
+ * 换对象就等于让它们继续看旧值。返回值供调用方决定**落盘什么**：被拒收的旧观测
+ * 不该再写进文件，否则重启后它又是一条「新的」。
+ */
+export function mergePoolProbesInto(
+  runtime: Record<string, QoderPoolProbe>,
+  patch: Readonly<Record<string, QoderPoolProbe | undefined>>,
+): Record<string, QoderPoolProbe> {
+  const applied: Record<string, QoderPoolProbe> = {}
+  for (const [accountId, probe] of Object.entries(patch)) {
+    if (probe === undefined) continue
+    if (!probeSupersedes(runtime[accountId], probe)) continue
+    runtime[accountId] = probe
+    applied[accountId] = probe
+  }
+  return applied
+}
+
+/**
+ * 这批新观测里，哪些账号是**从被排除回到可用**（`previous` 是合并前的那几份）。
+ *
+ * 只认「上一次判为被排除、这一次判为可用」的翻转：账号本来就好着不算恢复，
+ * 一次「ok → ok」也不该把播报记录反复清掉。判据复用 `exclusionOf`，与排名、
+ * 换号用的是同一个。
+ */
+export function recoveriesOf(
+  previous: Readonly<Record<string, QoderPoolProbe | undefined>>,
+  applied: Readonly<Record<string, QoderPoolProbe>>,
+  nowMs: number,
+  modelId: string | undefined,
+): string[] {
+  const recovered: string[] = []
+  for (const [accountId, probe] of Object.entries(applied)) {
+    if (exclusionOf(previous[accountId], nowMs, modelId) === undefined) continue
+    if (exclusionOf(probe, nowMs, modelId) !== undefined) continue
+    recovered.push(accountId)
+  }
+  return recovered
 }

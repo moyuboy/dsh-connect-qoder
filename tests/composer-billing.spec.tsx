@@ -2,8 +2,8 @@
 /**
  * 胶囊的数字必须跟着**此刻在计费的号**走，而不是跟着文档级总额走。
  *
- * 用户截图（2026-10-24）：面板高亮「当前选用 丁晓潇 100」，胶囊却读
- * 「QD AI · 773」——773 是已用量上限的 `ddd`（选中号）的余额。根因是胶囊读
+ * 用户截图（2026-10-24）：面板高亮「当前选用 acct-b 777」，胶囊却读
+ * 「QD AI · 888」——888 是已用量上限的 `ddd`（选中号）的余额。根因是胶囊读
  * usage 文档的文档级 `credits`，而那份文档是 `refreshUsage` 用**第一发目标**
  * （选中号）读上来的；池接管时真正计费的号另有其人，两个数必然分叉。
  *
@@ -37,17 +37,17 @@ const t: any = (key: string, params?: Record<string, unknown>): string => {
   return [key, ...Object.entries(params).map(([k, v]) => `${k}=${String(v)}`)].join('|')
 }
 
-/** 截图同款现场：ddd 被排除（773）、丁晓潇接管（100）。 */
+/** 截图同款现场：ddd 被排除（888）、acct-b接管（777）。 */
 function takenOverDoc(poolAccounts: Array<Record<string, unknown>> | undefined): Record<string, unknown> {
   return {
     status: 'signed-in',
     accountId: 'ddd',
     accountName: 'ddd',
-    credits: { total: 773 },
+    credits: { total: 888 },
     creditsAtMs: Date.now(),
     accounts: [
       { id: 'ddd', accountName: 'ddd', selected: true },
-      { id: 'ding', accountName: '丁晓潇', selected: false },
+      { id: 'ding', accountName: 'acct-b', selected: false },
     ],
     ...poolAccounts === undefined ? {} : { pool: { enabled: true, accounts: poolAccounts } },
     models: [],
@@ -129,25 +129,26 @@ async function mountOpen(input: {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  document.body.innerHTML = ''
 })
 
 describe('胶囊数字跟着计费号走', () => {
   it('表格给了 current 行：读那一行的余额，不读文档总额（截图现场）', async () => {
     stubFetch({
       table: [
-        { id: 'ddd', accountName: 'ddd', selected: true, current: false, credits: 773, excludedBy: 'out-of-credit' },
-        { id: 'ding', accountName: '丁晓潇', selected: false, current: true, credits: 100 },
+        { id: 'ddd', accountName: 'ddd', selected: true, current: false, credits: 888, excludedBy: 'out-of-credit' },
+        { id: 'ding', accountName: 'acct-b', selected: false, current: true, credits: 777 },
       ],
       doc: takenOverDoc([
-        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 773 },
-        { accountId: 'ding', accountName: '丁晓潇', current: true, credits: 100 },
+        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 888 },
+        { accountId: 'ding', accountName: 'acct-b', current: true, credits: 777 },
       ]),
     })
     const { text, title, unmount } = await mountTrigger()
-    expect(text).toContain('100')
-    expect(text).not.toContain('773')
-    // 悬停说清 100 是谁的 —— 接管时「QD AI · 100」本身不说归属。
-    expect(title).toContain('丁晓潇')
+    expect(text).toContain('777')
+    expect(text).not.toContain('888')
+    // 悬停说清 777 是谁的 —— 接管时「QD AI · 777」本身不说归属。
+    expect(title).toContain('acct-b')
     await unmount()
   })
 
@@ -155,13 +156,13 @@ describe('胶囊数字跟着计费号走', () => {
     stubFetch({
       table: 'none',
       doc: takenOverDoc([
-        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 773 },
-        { accountId: 'ding', accountName: '丁晓潇', current: true, credits: 100 },
+        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 888 },
+        { accountId: 'ding', accountName: 'acct-b', current: true, credits: 777 },
       ]),
     })
     const { text, unmount } = await mountTrigger()
-    expect(text).toContain('100')
-    expect(text).not.toContain('773')
+    expect(text).toContain('777')
+    expect(text).not.toContain('888')
     await unmount()
   })
 
@@ -169,14 +170,14 @@ describe('胶囊数字跟着计费号走', () => {
     stubFetch({
       table: 'none',
       doc: takenOverDoc([
-        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 773 },
+        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 888 },
         // current 行没有 credits（逐号读失败）—— 文档总额是 ddd 的，不能拿来顶。
-        { accountId: 'ding', accountName: '丁晓潇', current: true },
+        { accountId: 'ding', accountName: 'acct-b', current: true },
       ]),
     })
     const { text, unmount } = await mountTrigger()
     expect(text).toContain('—')
-    expect(text).not.toContain('773')
+    expect(text).not.toContain('888')
     await unmount()
   })
 
@@ -186,40 +187,40 @@ describe('胶囊数字跟着计费号走', () => {
       doc: takenOverDoc(undefined),
     })
     const { text, unmount } = await mountTrigger()
-    expect(text).toContain('773')
+    expect(text).toContain('888')
     await unmount()
   })
 
   it('面板打开后表格给了 current 行：胶囊仍读计费号（表格路径）', async () => {
     const { triggerText, unmount } = await mountOpen({
       table: [
-        { id: 'ddd', accountName: 'ddd', selected: true, current: false, credits: 773, excludedBy: 'out-of-credit' },
-        { id: 'ding', accountName: '丁晓潇', selected: false, current: true, credits: 100 },
+        { id: 'ddd', accountName: 'ddd', selected: true, current: false, credits: 888, excludedBy: 'out-of-credit' },
+        { id: 'ding', accountName: 'acct-b', selected: false, current: true, credits: 777 },
       ],
       doc: takenOverDoc([
-        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 773 },
-        { accountId: 'ding', accountName: '丁晓潇', current: true, credits: 100 },
+        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 888 },
+        { accountId: 'ding', accountName: 'acct-b', current: true, credits: 777 },
       ]),
     })
-    expect(triggerText).toContain('100')
-    expect(triggerText).not.toContain('773')
+    expect(triggerText).toContain('777')
+    expect(triggerText).not.toContain('888')
     await unmount()
   })
 
-  it('选中行自己没有读数时回填**文档总额**，不回填胶囊显示值（否则 ddd 行会显示接管号的 100）', async () => {
+  it('选中行自己没有读数时回填**文档总额**，不回填胶囊显示值（否则 ddd 行会显示接管号的 777）', async () => {
     const { rowCredits, unmount } = await mountOpen({
-      // 表格只给身份不给余额：回填必须走文档总额（ddd 自己的 773）。
+      // 表格只给身份不给余额：回填必须走文档总额（ddd 自己的 888）。
       table: [
         { id: 'ddd', accountName: 'ddd', selected: true, current: false },
-        { id: 'ding', accountName: '丁晓潇', selected: false, current: true },
+        { id: 'ding', accountName: 'acct-b', selected: false, current: true },
       ],
       doc: takenOverDoc([
-        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 773 },
-        { accountId: 'ding', accountName: '丁晓潇', current: true, credits: 100 },
+        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 888 },
+        { accountId: 'ding', accountName: 'acct-b', current: true, credits: 777 },
       ]),
     })
-    expect(rowCredits.get('ddd')).toContain('773')
-    expect(rowCredits.get('ddd')).not.toContain('100')
+    expect(rowCredits.get('ddd')).toContain('888')
+    expect(rowCredits.get('ddd')).not.toContain('777')
     await unmount()
   })
 
@@ -227,37 +228,34 @@ describe('胶囊数字跟着计费号走', () => {
     stubFetch({
       table: 'none',
       doc: takenOverDoc([
-        { accountId: 'ddd', accountName: 'ddd', current: true, credits: 773 },
-        { accountId: 'ding', accountName: '丁晓潇', current: false, credits: 100 },
+        { accountId: 'ddd', accountName: 'ddd', current: true, credits: 888 },
+        { accountId: 'ding', accountName: 'acct-b', current: false, credits: 777 },
       ]),
     })
     const { text, unmount } = await mountTrigger()
-    expect(text).toContain('773')
+    expect(text).toContain('888')
     await unmount()
   })
 })
 
 /**
- * 专属积分那一列（issue #38）。
- *
- * 诉求很具体：点开对话框下方那个积分面板时，**SOTA 专属积分作为独立一列出现在
- * 普通积分的左边**；没有专属包时不显示（国内版与没有包的用户完全无感）。
- *
- * 这里钉四条，每一条都能单独把实现打回：
- *   1. 上游给了 `dedicated` → 表头多一格、且在「积分」左边；
- *   2. 没有 `dedicated` → 连 `th` 都不渲染，表头仍是两格（国内版形态）；
- *   3. 专属读数**不进**普通积分那一列（两个池子，加在一起是个花不掉的数）；
- *   4. 多个包显示合计，逐包细节进悬停。
+ * 面板形态（本地最终口径）：
+ *   - 两列「账号 / 积分」，每行只放一个总额；没有独立专属积分列，也不在数字下常驻组成行。
+ *   - 合计 = 基础 + 加量 + counted === true 的专属积分（团队包 counted:false 不计入）。
+ *   - 明细走行悬停 title 与账号格 aria-label，二者同源：合计、逐桶（团队标不计入）、
+ *     基础积分到期行（正常/临期/已过/未知）、逐条专属积分（各自有效期/未知；Qwen 计入
+ *     不带后缀，其余带「不计入合计」）。
+ * 金额/账号均为合成夹具。
  */
-describe('composer 面板的专属积分列（issue #38）', () => {
-  /** 面板打开后的表头文字与每行两格读数。 */
+describe('composer 面板：两列总额与行悬停/aria 明细', () => {
   async function openPanel(input: {
     table: Array<Record<string, unknown>>
     doc: Record<string, unknown>
   }): Promise<{
     headers: string[]
-    dedicatedCells: Map<string, string>
-    creditCells: Map<string, string>
+    creditsByRow: Map<string, string>
+    titlesByRow: Map<string, string | null>
+    ariaByRow: Map<string, string | null>
     panelClass: string
     unmount: () => Promise<void>
   }> {
@@ -275,19 +273,20 @@ describe('composer 面板的专属积分列（issue #38）', () => {
     const panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
     expect(panel).not.toBeNull()
     const headers = Array.from(panel.querySelectorAll('thead th')).map(th => th.textContent ?? '')
-    const dedicatedCells = new Map<string, string>()
-    const creditCells = new Map<string, string>()
+    const creditsByRow = new Map<string, string>()
+    const titlesByRow = new Map<string, string | null>()
+    const ariaByRow = new Map<string, string | null>()
     for (const tr of Array.from(panel.querySelectorAll('tbody tr'))) {
       const name = tr.querySelector('.dsm-qoder-composer-panel-name')?.textContent ?? ''
-      const dedicated = tr.querySelector('td.dsm-qoder-composer-panel-dedicated')
-      if (dedicated !== null) dedicatedCells.set(name, dedicated.textContent ?? '')
-      const cells = Array.from(tr.querySelectorAll('td.dsm-qoder-composer-panel-num'))
-      creditCells.set(name, cells[cells.length - 1]?.textContent ?? '')
+      creditsByRow.set(name, tr.querySelector('td.dsm-qoder-composer-panel-num')?.textContent ?? '')
+      titlesByRow.set(name, tr.getAttribute('title'))
+      ariaByRow.set(name, tr.querySelector('th[scope="row"]')?.getAttribute('aria-label') ?? null)
     }
     return {
       headers,
-      dedicatedCells,
-      creditCells,
+      creditsByRow,
+      titlesByRow,
+      ariaByRow,
       panelClass: panel.className,
       async unmount() {
         await act(async () => { root.unmount() })
@@ -297,184 +296,241 @@ describe('composer 面板的专属积分列（issue #38）', () => {
     }
   }
 
-  /** 一行专属包（上游实测形状，只留下面板用得上的那几个字段）。 */
-  const SOTA = {
-    id: 'pkg-example',
-    title: { zh: 'SOTA 专属积分', en: 'SOTA Exclusive Credits' },
-    description: { zh: '在模型选择器中选择 Sonus 模型时优先抵扣该积分。', en: 'Used first for Sonus.' },
-    remaining: 888,
-    total: 888,
-    expiresAtMs: 1798732800000,
-  }
-
-  it('有专属包：多一列、在「积分」左边、数字是它自己的余额', async () => {
-    const view = await openPanel({
-      table: [
-        { id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 300, dedicated: [SOTA] },
-        { id: 'b', accountName: 'acct-b', selected: false, current: false, credits: 120 },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 300 } },
-    })
-    // 三格：账号、专属（在左）、积分（在右）。
-    expect(view.headers).toHaveLength(3)
-    expect(view.headers[2]).toBe('composer.credits')
-    // 表头用**上游自己的话**。这里的语言是 jsdom 的 `navigator.language`（`en-US`）：
-    // 测试里的 `t` 是直通键名的，`hostLanguage(t)` 因此读不到宿主语言、按设计退回
-    // 浏览器语言 —— 于是取的是上游 `valueI18n['en-US']` 那一句，而不是字典里的兜底。
-    expect(view.headers[1]).toBe('SOTA Exclusive Credits')
-    expect(view.dedicatedCells.get('acct-a')).toBe('888')
-    // 另一个号没有专属包：画「—」，不借 a 的数字。
-    expect(view.dedicatedCells.get('acct-b')).toBe('—')
-    // 两个池子各归各的：专属那一列**没有**混进普通积分（300 仍在右边）。
-    expect(view.creditCells.get('acct-a')).toBe('300')
-    expect(view.creditCells.get('acct-b')).toBe('120')
-    // 多一列时浮层加宽（否则账号名被压成一截省略号）。
-    expect(view.panelClass).toContain('dsm-qoder-composer-panel-wide')
-    await view.unmount()
+  const docWith = (creditsTotal: number): Record<string, unknown> => ({
+    ...takenOverDoc(undefined),
+    accountId: 'a',
+    accountName: 'acct-a',
+    credits: { total: creditsTotal },
   })
 
-  it('表头挂 title：上游标题太长被截断时，悬停仍能读到全文', async () => {
-    const view = await openPanel({
-      table: [
-        { id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 300, dedicated: [SOTA] },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 300 } },
-    })
-    const th = document.querySelector('th.dsm-qoder-composer-panel-dedicated')
-    // 列宽是定死的（table-layout:fixed），表头又是上游的话、长度不可控：
-    // 2026-12-04 的「QBot 专属积分」在 56px 下被截成「QBot 专…」。宽度可以调，
-    // 但「再长一点就又会截」这件事只有 title 能兜住。
-    expect(th?.getAttribute('title')).toBe('SOTA Exclusive Credits')
-    await view.unmount()
-  })
-
-  it('「积分」数字下面显示组成：只列有余额的那几笔，悬停给全量', async () => {
+  it('两列：即使有 creditPackages 与专属积分也不多出列，行里只显示一个总额', async () => {
     const view = await openPanel({
       table: [
         {
-          id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 1759,
-          // 现场形状（2026-12-04，qwenwork-ag6mfg6f）：套餐 2000 已用尽，只剩加量包。
+          id: 'a',
+          accountName: 'acct-a',
+          selected: true,
+          current: true,
+          credits: 900,
           creditPackages: [
-            { packageName: 'base', remain: 0, size: 2000 },
-            { packageName: 'addon', remain: 1759, size: 3100 },
+            { packageName: 'base', remain: 500, size: 1000 },
+            { packageName: 'addon', remain: 300, size: 300 },
+            { packageName: 'org', remain: 400, size: 400, counted: false },
           ],
-        },
-        {
-          id: 'b', accountName: 'acct-b', selected: false, current: false, credits: 1440,
-          creditPackages: [
-            { packageName: 'base', remain: 0, size: 2000 },
-            { packageName: 'addon', remain: 1440, size: 2400 },
-          ],
-        },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 1759 } },
-    })
-    // 数字仍在，组成另起一行（同一个格子里）。0 的那一笔不占版面。
-    expect(view.creditCells.get('acct-a')).toBe('1,759composer.pkgAddon 1,759')
-    expect(view.creditCells.get('acct-b')).toBe('1,440composer.pkgAddon 1,440')
-    const spans = Array.from(document.querySelectorAll('.dsm-qoder-composer-panel-composition'))
-    expect(spans).toHaveLength(2)
-    // 悬停给全量：被用光的套餐也要写出来（「0 / 2,000」与「没有这个包」是两件事）。
-    const title = spans[0]?.getAttribute('title') ?? ''
-    expect(title).toContain('composer.pkgBase')
-    expect(title).toContain('composer.pkgAddon')
-    expect(title).toContain('0')
-    expect(title).toContain('2,000')
-    expect(title).toContain('1,759')
-    expect(title).toContain('3,100')
-    await view.unmount()
-  })
-
-  it('组成行一项一行：名字与金额不会被折到两行（2026-12-14 实拍「加量」/「917」分家）', async () => {
-    const view = await openPanel({
-      table: [
-        {
-          id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 2917,
-          // 现场形状（2026-12-14，moyuboy's Org2）：基础 2,000 + 加量 917。
-          creditPackages: [
-            { packageName: 'base', remain: 2000, size: 2000 },
-            { packageName: 'addon', remain: 917, size: 917 },
+          dedicatedPackages: [
+            { id: 'q', title: { zh: 'Qwen 专属积分', en: 'Qwen Exclusive Credits' }, remain: 100, size: 100, counted: true },
+            { id: 'b', title: { zh: 'Qoder Bot 专属积分', en: 'Qoder Bot Exclusive Credits' }, remain: 50, size: 50, counted: false },
           ],
         },
       ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 2917 } },
-    })
-    const lines = Array.from(document.querySelectorAll('.dsm-qoder-composer-panel-composition-line'))
-    // 两笔 → 两行；每行是完整的一句「名字 + 金额」，不是被浏览器折开的碎片。
-    expect(lines.map(line => line.textContent)).toEqual(['composer.pkgBase 2,000', 'composer.pkgAddon 917'])
-    await view.unmount()
-  })
-
-  it('旧宿主没有 creditPackages：不画组成行，数字照旧', async () => {
-    const view = await openPanel({
-      table: [
-        { id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 300 },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 300 } },
-    })
-    expect(view.creditCells.get('acct-a')).toBe('300')
-    expect(document.querySelectorAll('.dsm-qoder-composer-panel-composition')).toHaveLength(0)
-    await view.unmount()
-  })
-
-  it('没有专属包：连表头都不多一格，浮层也不加宽（国内版形态）', async () => {
-    const view = await openPanel({
-      table: [
-        { id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 300 },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 300 } },
+      doc: docWith(900),
     })
     expect(view.headers).toEqual(['composer.account', 'composer.credits'])
-    expect(view.dedicatedCells.size).toBe(0)
+    expect(view.creditsByRow.get('acct-a')).toBe('900')
+    expect(view.panelClass).toBe('dsm-qoder-composer-panel')
+    expect(document.querySelector('td.dsm-qoder-composer-panel-dedicated')).toBeNull()
+    expect(document.querySelector('.dsm-qoder-composer-panel-composition')).toBeNull()
+    expect(document.querySelector('.dsm-qoder-composer-panel-wide')).toBeNull()
+    await view.unmount()
+  })
+
+  it('行悬停与账号格 aria-label 同源：合计、逐桶、团队标不计入、专属逐条（Qwen 无后缀 / Bot 有后缀）', async () => {
+    const view = await openPanel({
+      table: [
+        {
+          id: 'a',
+          accountName: 'acct-a',
+          selected: true,
+          current: true,
+          credits: 900,
+          creditPackages: [
+            { packageName: 'base', remain: 500, size: 1000 },
+            { packageName: 'addon', remain: 300, size: 300 },
+            { packageName: 'org', remain: 400, size: 400, counted: false },
+          ],
+          dedicatedPackages: [
+            { id: 'q', title: { zh: 'Qwen 专属积分', en: 'Qwen Exclusive Credits' }, remain: 100, size: 100, counted: true },
+            { id: 'b', title: { zh: 'Qoder Bot 专属积分', en: 'Qoder Bot Exclusive Credits' }, remain: 50, size: 50, counted: false },
+          ],
+        },
+      ],
+      doc: docWith(900),
+    })
+    const title = view.titlesByRow.get('acct-a') ?? ''
+    const aria = view.ariaByRow.get('acct-a') ?? ''
+    expect(title).toContain('composer.creditTotal|amount=900')
+    expect(title).toContain('composer.packageBase: composer.creditRemain|amount=500')
+    expect(title).toContain('composer.packageAddon: composer.creditRemain|amount=300')
+    expect(title).toContain('composer.packageOrg: composer.creditRemain|amount=400')
+    const lines = title.split('\n')
+    const orgLine = lines.find(line => line.includes('composer.packageOrg')) ?? ''
+    expect(orgLine).toContain('composer.creditNotCounted')
+    const qwenLine = lines.find(line => line.includes('Qwen Exclusive Credits')) ?? ''
+    const botLine = lines.find(line => line.includes('Qoder Bot Exclusive Credits')) ?? ''
+    expect(qwenLine).not.toBe('')
+    expect(botLine).not.toBe('')
+    expect(qwenLine).not.toContain('composer.creditNotCounted')
+    expect(botLine).toContain('composer.creditNotCounted')
+    // aria-label 是同一份信息的单行版（不含换行，以 · 连接）。
+    expect(aria).not.toContain('\n')
+    expect(aria).toContain('composer.creditTotal|amount=900')
+    expect(aria).toContain('Qwen Exclusive Credits')
+    expect(aria).toContain('Qoder Bot Exclusive Credits')
+    await view.unmount()
+  })
+
+  it('只有专属积分、没有 packages：悬停仍显示，回退合计只算 counted 的专属积分', async () => {
+    const view = await openPanel({
+      table: [
+        {
+          id: 'a',
+          accountName: 'acct-a',
+          selected: false,
+          current: true,
+          dedicatedPackages: [
+            { id: 'q', title: { zh: 'Qwen 专属积分', en: 'Qwen Exclusive Credits' }, remain: 700, size: 700, counted: true },
+            { id: 'b', title: { zh: 'Qoder Bot 专属积分', en: 'Qoder Bot Exclusive Credits' }, remain: 500, size: 500, counted: false },
+          ],
+        },
+      ],
+      doc: { ...docWith(700), accountId: 'doc', accountName: 'acct-doc' },
+    })
+    const title = view.titlesByRow.get('acct-a') ?? ''
+    expect(view.creditsByRow.get('acct-a')).toBe('—')
+    // 宿主没给 credits 时，回退合计 = 计入的 Qwen 700；Bot 的 500 不算进去。
+    expect(title).toContain('composer.creditTotal|amount=700')
+    expect(title).not.toContain('composer.creditTotal|amount=1,200')
+    expect(title).toContain('Qwen Exclusive Credits')
+    expect(title).toContain('Qoder Bot Exclusive Credits')
+    await view.unmount()
+  })
+
+  it('回退合计：packages 非 counted:false 的 remain + 专属 counted:true 的 remain', async () => {
+    const view = await openPanel({
+      table: [
+        {
+          id: 'a',
+          accountName: 'acct-a',
+          selected: false,
+          current: true,
+          creditPackages: [
+            { packageName: 'base', remain: 200, size: 1000 },
+            { packageName: 'addon', remain: 100, size: 300 },
+            { packageName: 'org', remain: 900, size: 900, counted: false },
+          ],
+          dedicatedPackages: [
+            { id: 'q', title: { en: 'Qwen Exclusive Credits' }, remain: 50, size: 50, counted: true },
+            { id: 'b', title: { en: 'Qoder Bot Exclusive Credits' }, remain: 900, size: 900, counted: false },
+          ],
+        },
+      ],
+      doc: { ...docWith(350), accountId: 'doc', accountName: 'acct-doc' },
+    })
+    const title = view.titlesByRow.get('acct-a') ?? ''
+    expect(title).toContain('composer.creditTotal|amount=350')
+    await view.unmount()
+  })
+
+  it('基础积分到期行：正常 / 3 天内临期 / 已过期 / 未知（哨兵与非有限值）', async () => {
+    const DAY = 86_400_000
+    const tableFor = (baseExpiresAtMs: unknown): Array<Record<string, unknown>> => [
+      {
+        id: 'a',
+        accountName: 'acct-a',
+        selected: true,
+        current: true,
+        credits: 888,
+        creditPackages: [{ packageName: 'base', remain: 888, size: 888 }],
+        ...typeof baseExpiresAtMs === 'number' ? { baseExpiresAtMs } : {},
+      },
+    ]
+    const atTitle = async (baseExpiresAtMs: unknown): Promise<string> => {
+      const view = await openPanel({ table: tableFor(baseExpiresAtMs), doc: docWith(888) })
+      const title = view.titlesByRow.get('acct-a') ?? ''
+      await view.unmount()
+      return title
+    }
+    expect(await atTitle(Date.now() + 10 * DAY)).toContain('composer.creditBaseExpiryAt')
+    const soon = await atTitle(Date.now() + 2 * DAY)
+    expect(soon).toContain('composer.creditBaseExpirySoon')
+    expect(soon).toContain('row.remainingDays|count=2')
+    expect(await atTitle(Date.now() - DAY)).toContain('composer.creditBaseExpiryPast')
+    // 缺失 / 9999 哨兵 / <=0 / 非有限：都按未知（不能显示 1970/9999/Invalid Date）。
+    for (const value of [undefined, 253402214400000, Date.UTC(9000, 0, 1), 0, -1, Number.POSITIVE_INFINITY, '2027-01-13']) {
+      const title = await atTitle(value)
+      expect(title, `value=${String(value)}`).toContain('composer.creditBaseExpiryUnknown')
+      expect(title).not.toContain('Invalid Date')
+    }
+  })
+
+  it('没有基础积分时不追加基础到期行（即便上游给了 expiresAt）', async () => {
+    const view = await openPanel({
+      table: [
+        {
+          id: 'a',
+          accountName: 'acct-a',
+          selected: true,
+          current: true,
+          credits: 888,
+          baseExpiresAtMs: Date.now() + 10 * 86_400_000,
+          creditPackages: [{ packageName: 'addon', remain: 888, size: 888 }],
+        },
+      ],
+      doc: docWith(888),
+    })
+    const title = view.titlesByRow.get('acct-a') ?? ''
+    expect(title).not.toContain('composer.creditBaseExpiry')
+    await view.unmount()
+  })
+
+  it('专属积分到期：有效有效期 / 缺失 / 哨兵 / 非正数都正确降级；remain/size 缺失画 —', async () => {
+    const DAY = 86_400_000
+    const view = await openPanel({
+      table: [
+        {
+          id: 'a',
+          accountName: 'acct-a',
+          selected: true,
+          current: true,
+          credits: 0,
+          dedicatedPackages: [
+            { id: 'q1', title: { en: 'Qwen Exclusive Credits' }, remain: 888, size: 1000, expiresAtMs: Date.now() + 5 * DAY, counted: true },
+            { id: 'q2', title: { en: 'Qwen Expired Sentinel' }, remain: 888, size: 1000, expiresAtMs: 253402214400000, counted: true },
+            { id: 'q3', title: { en: 'Qoder Bot Exclusive Credits' }, counted: false },
+          ],
+        },
+      ],
+      doc: docWith(1776),
+    })
+    const lines = (view.titlesByRow.get('acct-a') ?? '').split('\n')
+    const q1 = lines.find(line => line.includes('Qwen Exclusive Credits')) ?? ''
+    const q2 = lines.find(line => line.includes('Qwen Expired Sentinel')) ?? ''
+    const q3 = lines.find(line => line.includes('Qoder Bot Exclusive Credits')) ?? ''
+    expect(q1).toContain('composer.creditDedicatedExpires')
+    expect(q1).not.toContain('composer.creditNotCounted')
+    expect(q2).toContain('composer.creditDedicatedExpiryUnknown')
+    expect(q2).not.toContain('9999')
+    expect(q3).toContain('composer.creditDedicatedExpiryUnknown')
+    expect(q3).toContain('composer.creditNotCounted')
+    // q3 没有 remain/size：画「—」，不写成 0（0 是「用完了」的断言）。
+    expect(q3).toContain('composer.creditRemain|amount=—')
+    expect(q3).not.toContain('amount=0')
+    await view.unmount()
+  })
+
+  it('没有分桶也没有专属积分：行照常显示总额，不挂空的悬停明细', async () => {
+    const view = await openPanel({
+      table: [
+        { id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 300 },
+      ],
+      doc: docWith(300),
+    })
+    expect(view.creditsByRow.get('acct-a')).toBe('300')
+    // 没有明细可挂：标题/读屏只保留抬头（账号名 · 当前选用），不挂空的「合计」段。
+    expect(view.titlesByRow.get('acct-a')).toBe('acct-a · composer.currentPick')
+    expect(view.ariaByRow.get('acct-a')).toBe('acct-a · composer.currentPick')
     expect(view.panelClass).not.toContain('dsm-qoder-composer-panel-wide')
-    await view.unmount()
-  })
-
-  it('多个专属包：主列只显示主包自己的余额 + +N，不再显示花不掉的合计（issue #43）', async () => {
-    const view = await openPanel({
-      table: [
-        {
-          id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 100,
-          dedicated: [
-            { id: 'p1', title: { zh: 'SOTA 专属积分', en: 'SOTA Exclusive Credits' }, remaining: 1960 },
-            { id: 'p2', title: { zh: '极致专属积分', en: 'Ultimate Exclusive Credits' }, remaining: 500 },
-          ],
-        },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 100 } },
-    })
-    // 2,460 不对应任何能花出去的额度：SOTA 只能用 1,960，极致只能用 500，
-    // 两笔钱绑不同模型、不能互换。主列必须是一个真实的数 + 溢出标记。
-    expect(view.dedicatedCells.get('acct-a')).toBe('1,960+1')
-    const cell = document.querySelector('td.dsm-qoder-composer-panel-dedicated')
-    const title = cell?.querySelector('span')?.getAttribute('title') ?? ''
-    // 悬停逐包列出各自余额（标题取上游 `displayLabels` 里与界面语言对应的
-    // 那一侧，此处 en-US，见上面的用例），且不再出现误导性的合计。
-    expect(title).toContain('SOTA Exclusive Credits: 1,960')
-    expect(title).toContain('Ultimate Exclusive Credits: 500')
-    expect(title).not.toContain('2,460')
-    await view.unmount()
-  })
-
-  it('两个专属包时悬停仍给出「共几个」的说明，但不带合计数字（issue #43）', async () => {
-    const view = await openPanel({
-      table: [
-        {
-          id: 'a', accountName: 'acct-a', selected: true, current: true, credits: 100,
-          dedicated: [
-            { id: 'p1', title: { zh: 'SOTA 专属积分', en: 'SOTA Exclusive Credits' }, remaining: 888 },
-            { id: 'p2', title: { zh: 'Cantus 专属积分', en: 'Cantus Exclusive Credits' }, remaining: 112 },
-          ],
-        },
-      ],
-      doc: { ...takenOverDoc(undefined), accountId: 'a', accountName: 'acct-a', credits: { total: 100 } },
-    })
-    expect(view.dedicatedCells.get('acct-a')).toBe('888+1')
-    const cell = document.querySelector('td.dsm-qoder-composer-panel-dedicated')
-    const title = cell?.querySelector('span')?.getAttribute('title') ?? ''
-    expect(title).toContain('composer.dedicatedMultiple')
-    expect(title).toContain('SOTA Exclusive Credits: 888')
-    expect(title).toContain('Cantus Exclusive Credits: 112')
+    expect(document.querySelector('.dsm-qoder-composer-panel-composition')).toBeNull()
     await view.unmount()
   })
 })

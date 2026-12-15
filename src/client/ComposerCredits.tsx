@@ -35,8 +35,35 @@ import { accountStateTone, accountStateColor } from './account-state.ts'
 import { QODER_COMPOSER_CSS } from './styles.ts'
 import { installPluginStyle } from './style-injector.ts'
 import { pollMinutesOf } from '../status-paths.ts'
-import type { QoderWebAccountCredit, QoderWebCreditPackage, QoderWebDedicatedPackage, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
+import type { QoderWebAccountCredit, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
 import type { QoderSettingsKey, Translate } from './locales.ts'
+
+/** A credit bucket as sent by the Host (newer Hosts may add `counted: false`). */
+interface CreditPackage {
+  packageName: string
+  remain: number
+  size: number
+  counted?: boolean
+}
+
+/** One dedicated credit package in the Host's final DTO shape. */
+interface DedicatedCredit {
+  id?: string
+  title?: { zh?: string, en?: string }
+  description?: { zh?: string, en?: string }
+  remain?: number
+  size?: number
+  expiresAtMs?: number
+  counted?: boolean
+}
+
+/** Account row fields used by this panel; keeps us independent of the Host's DTO timing. */
+type CreditRow = Omit<QoderWebAccountCredit, 'credits' | 'creditPackages' | 'dedicated'> & {
+  credits?: number
+  creditPackages?: readonly CreditPackage[]
+  baseExpiresAtMs?: number
+  dedicatedPackages?: readonly DedicatedCredit[]
+}
 
 /**
  * Inject the readout's styles into the document head, once, on module load.
@@ -102,8 +129,14 @@ export const QODER_COMPOSER_PROVIDERS: Readonly<Record<string, QoderWebRegion>> 
   'qoder-global': 'global',
 }
 
-/** The credit total out of one usage document, or undefined. */
-function creditsOf(usage: QoderWebUsage): number | undefined {
+/**
+ * The credit total out of one usage document, or undefined.
+ *
+ * Named `creditTotalOf` (not `creditsOf`) so it is not confused with the Host's
+ * `creditsOf`, which also splits the packages; this function only reads the
+ * already-aggregated total.
+ */
+function creditTotalOf(usage: QoderWebUsage): number | undefined {
   if (usage.status !== 'signed-in') return undefined
   return usage.credits?.total
 }
@@ -111,6 +144,162 @@ function creditsOf(usage: QoderWebUsage): number | undefined {
 /** Group the digits so a four-figure balance stays readable in a narrow row. */
 function formatCredits(value: number): string {
   return value.toLocaleString('en-US', { maximumFractionDigits: 0 })
+}
+
+/** 临期阈值与宿主的「临期积分」高亮同一条（3 天），两处不能各定各的。 */
+const CREDIT_SOON_MS = 2592e5
+/** 9000 年上界只用于识别「没有到期」的哨兵（实测 9999-12-31），不是业务阈值。 */
+const CREDIT_EXPIRY_MAX_MS = Date.UTC(9000, 0, 1)
+
+/**
+ * 把一个到期时刻规范成「可见时刻」；`undefined` 留给界面显示「未知」。
+ *
+ * 非数字 / 非有限 / `<= 0` / 哨兵值（`>= 9000 年`，实测 `253402214400000`）
+ * 都不能直接 `new Date(...)`，否则会显示成 1970、9999 或 Invalid Date。
+ */
+function usableCreditExpiryMs(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined
+  return value < CREDIT_EXPIRY_MAX_MS ? value : undefined
+}
+
+/**
+ * 积分桶的本地化标签。中英原文都在 locale 字典里，不再写死在逻辑里；
+ * 未知桶走通用标签，避免中文界面裸露出英文内部键（如 `org`）。
+ */
+function creditPackageLabelOf(t: Translate, packageName: string): string {
+  if (packageName === 'base') return t('composer.packageBase')
+  if (packageName === 'addon') return t('composer.packageAddon')
+  if (packageName === 'org') return t('composer.packageOrg')
+  return t('composer.packageOther')
+}
+
+/**
+ * 基础积分的到期那一段：**能说就说得具体，不能说就说未知**。
+ *
+ * 为什么单独一段而不是塞进 `base` 那行：`userQuota` 自己没有有效期字段，它的
+ * 到期时刻来自**套餐周期边界**（`qoderUsage.expiresAt` / `refreshAt`）。把周期
+ * 时刻贴在「基础积分」这一行，等于说了一件来源不同的事；单独一段才能写清
+ * 「随套餐周期刷新」。
+ *
+ * @param atMs 上游给出的可用到期时刻；非数字 / 非有限 / `<= 0` / 哨兵值一律按未知处理
+ * @param nowMs 判定临期的参照
+ * @returns 一行文案；基础积分这一项不存在时由调用方决定不显示
+ */
+function baseCreditExpiryText(t: Translate, atMs: unknown, nowMs: number = Date.now()): string {
+  /**
+   * 未知必须**说出来**，不能留白：留白看起来像「不过期」，而「上游没说」与
+   * 「不会过期」是两件事（本机实测某长期账号的 `expiresAt` 是 9999 哨兵值，
+   * 那个值被宿主判为「没有可用时刻」，于是走到这里）。
+   *
+   * 客户端自己再挡一次非法值：宿主会过滤，但旧宿主 / 缓存 / 直接构造的 DTO
+   * 仍可能带进 0、负数、Infinity、9999 哨兵或字符串，不能让它们渲染成
+   * 1970 / 9999 / Invalid Date。
+   */
+  const usableAtMs = usableCreditExpiryMs(atMs)
+  if (usableAtMs === undefined) return t('composer.creditBaseExpiryUnknown')
+  const left = usableAtMs - nowMs
+  const when = new Date(usableAtMs).toLocaleString()
+  if (left <= 0) return t('composer.creditBaseExpiryPast', { at: when })
+  if (left < CREDIT_SOON_MS) {
+    return t('composer.creditBaseExpirySoon', {
+      at: when,
+      left: t('row.remainingDays', { count: Math.max(1, Math.round(left / 86_400_000)) }),
+    })
+  }
+  return t('composer.creditBaseExpiryAt', { at: when })
+}
+
+/**
+ * 一个专属积分包的标题：**优先用上游给的双语原文**。
+ *
+ * 上游 `displayLabels.valueI18n` 自带 zh-CN / en-US。插件自己翻译这类营销词
+ * 只会在上游改词时落后，所以按当前界面语言挑一条，两边都没有才落到通用词。
+ */
+function dedicatedTitleOf(t: Translate, entry: DedicatedCredit, english: boolean): string {
+  const title = entry.title
+  const picked = (english ? title?.en : title?.zh) ?? title?.zh ?? title?.en
+  return picked !== undefined && picked.trim() !== '' ? picked : t('composer.dedicatedFallbackTitle')
+}
+
+/**
+ * 一行专属积分的明细。**一个包一行**，因为它们各绑各的模型系列、各有各的到期。
+ *
+ * `remain` / `size` 缺席时画「—」而不是 0：上游这一行没报，与「用完了」是
+ * 两件事（与积分包那一族同一条规矩）。到期缺席或非法时同样说「未知」，
+ * 留白会被读成「不过期」。
+ *
+ * 后缀只挂在**不计入合计**的那些上（如 Qoder Bot 专属积分：只在 Qoder Bot 界面
+ * 抵扣，DSH 花不到）。计入合计的（Qwen 系）不加后缀 —— 它和基础、加量一样，
+ * 已经是上面那行合计的一部分，再标一句「不计入」就自相矛盾了。
+ */
+function dedicatedLineOf(t: Translate, entry: DedicatedCredit, english: boolean): string {
+  const remain = entry.remain === undefined ? '—' : formatCredits(entry.remain)
+  const size = entry.size === undefined ? '' : `${english ? ' ' : ' / '}${t('composer.creditCapacity', { amount: formatCredits(entry.size) })}`
+  /**
+   * 专属到期同样先过 `usableCreditExpiryMs`：上游这一行没报、或报了 0 / 负数 /
+   * 9999 哨兵 / 非数字时都落到「有效期未知」，不能 `new Date(...)` 出 Invalid Date。
+   */
+  const usableExpiresAtMs = usableCreditExpiryMs(entry.expiresAtMs)
+  const expiry = usableExpiresAtMs === undefined
+    ? t('composer.creditDedicatedExpiryUnknown')
+    : t('composer.creditDedicatedExpires', { at: new Date(usableExpiresAtMs).toLocaleDateString() })
+  const suffix = entry.counted === true ? '' : t('composer.creditNotCounted')
+  return `${dedicatedTitleOf(t, entry, english)}${english ? ': ' : '：'}${t('composer.creditRemain', { amount: remain })}${size} · ${expiry}${suffix}`
+}
+
+/**
+ * 悬停/读屏明细：一行合计，加逐包「剩余 / 共」，基础到期一行，最后逐条专属积分。
+ *
+ * 返回 `undefined` 只在 **`packages` 与 `dedicated` 都为空** 时发生：那时连一个可分桶
+ * 的读数都没有，挂空 tooltip 比不挂更糟。只有专属积分（`packages` 为空）的账号仍有
+ * 明细可展示，不能提前返回。
+ *
+ * @param total 宿主给的合计（基础 + 加量 + `counted === true` 的专属积分）；
+ *   缺席或非有限时退回按明细重算，重算也必须把计入的专属积分算进去。
+ */
+function creditDetailOf(
+  t: Translate,
+  packages: readonly CreditPackage[] | undefined,
+  english: boolean,
+  total: number | undefined,
+  baseExpiresAtMs: number | undefined,
+  dedicated: readonly DedicatedCredit[] | undefined,
+): string | undefined {
+  const packageList = Array.isArray(packages) ? packages : []
+  const dedicatedList = Array.isArray(dedicated) ? dedicated : []
+  if (packageList.length === 0 && dedicatedList.length === 0) return undefined
+  const fallbackSum = packageList.reduce(
+    (acc, entry) => acc + (entry.counted === false ? 0 : Number.isFinite(entry.remain) ? entry.remain : 0),
+    0,
+  ) + dedicatedList.reduce(
+    (acc, entry) => acc + (entry.counted === true && Number.isFinite(entry.remain) ? entry.remain as number : 0),
+    0,
+  )
+  const sum = typeof total === 'number' && Number.isFinite(total) ? total : fallbackSum
+  const lines = [t('composer.creditTotal', { amount: formatCredits(sum) })]
+  for (const entry of packageList) {
+    const name = creditPackageLabelOf(t, entry.packageName)
+    const remain = formatCredits(entry.remain ?? 0)
+    const size = entry.size === undefined ? '' : `${english ? ' ' : ' / '}${t('composer.creditCapacity', { amount: formatCredits(entry.size) })}`
+    /**
+     * `counted === false`（目前只有团队资源包）必须**说出来**：它出现在明细里、却不参与
+     * 上面那行合计。不说的话，用户会自己把它们加起来，然后发现与「合计」对不上。
+     */
+    const excluded = entry.counted === false ? t('composer.creditNotCounted') : ''
+    lines.push(`${name}${english ? ': ' : '：'}${t('composer.creditRemain', { amount: remain })}${size}${excluded}`)
+  }
+  /**
+   * 基础积分那一段只在**真的有这一桶积分**时追加。`packages` 里没有 `base`
+   * 就意味着这个账号没有基础积分（上游 `userQuota.total === 0`），此时谈它的
+   * 到期时间是给一项不存在的余额编故事。
+   */
+  if (packageList.some(entry => entry.packageName === 'base')) lines.push(baseCreditExpiryText(t, baseExpiresAtMs))
+  /**
+   * 专属积分排在最后、**逐条**列出（Qoder Bot / Qwen / … 各一行）。后缀取决于 `counted`：
+   * `counted === true`（Qwen 系）已经计入上方合计、不带「不计入合计」后缀；其余带后缀。
+   */
+  for (const entry of dedicatedList) lines.push(dedicatedLineOf(t, entry, english))
+  return lines.join('\n')
 }
 
 /**
@@ -129,36 +318,6 @@ function formatClock(value: number): string {
   return new Date(value).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
 }
 
-/**
- * A calendar date in the reader's locale — for an expiry, which is usually not
- * today.
- *
- * Separate from {@link formatClock} on purpose: a bare `11:59 PM` on a package
- * that expires next week reads as tonight. The expiry of an exclusive credit
- * package is a date the user plans around, so it gets its own format.
- */
-function formatDay(value: number): string {
-  return new Date(value).toLocaleDateString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit' })
-}
-
-/**
- * 上游给的双语文案按**界面语言**挑一侧（issue #38）。
- *
- * 语言信号复用 `promo-badge.ts` 的 `hostLanguage(t)`：宿主绑定好的 `t` 是这里
- * 唯一能读到的界面语言（浏览器语言不会跟着 DSH 的语言设置变，只看
- * `navigator.language` 会出现「中文界面配英文表头」）。
- *
- * 只在下发的那一侧缺席时退回另一侧 —— 两条都是上游自己的话，不是我们翻译的，
- * 所以「退回」不是降级，只是换了上游给的另一种说法。
- */
-function localizedLabel(
-  label: { zh?: string, en?: string } | undefined,
-  english: boolean,
-): string | undefined {
-  if (label === undefined) return undefined
-  return english ? (label.en ?? label.zh) : (label.zh ?? label.en)
-}
-
 export function ComposerCredits(props: ComposerCreditsProps) {
   const { t, provider, region, settingsScope, openSettings } = props
   if (t === undefined) throw new Error('Composer credits readout requires its translation function')
@@ -166,7 +325,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const activeRegion = region ?? owned
 
   const [usage, setUsage] = useState<QoderWebUsage | undefined>(undefined)
-  const [accountCredits, setAccountCredits] = useState<QoderWebAccountCredit[] | undefined>(undefined)
+  const [accountCredits, setAccountCredits] = useState<CreditRow[] | undefined>(undefined)
   const [busy, setBusy] = useState(false)
   const [switchingId, setSwitchingId] = useState<string | undefined>(undefined)
   const [failed, setFailed] = useState(false)
@@ -176,7 +335,27 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const [testing, setTesting] = useState(false)
   /** The last pool batch failed to start. */
   const [testFailed, setTestFailed] = useState(false)
-  const inFlight = useRef(false)
+  /**
+   * usage 读的在飞记账，与账号表那条 {@link fetchAccountCredits} 同规：
+   *
+   * - `usageInFlight`（区域 → 该区域在飞那一发的代号）：只有当某区域在飞的那一发
+   *   **仍是最新代号**时，该区域的再一发才**让位**。这样两头都对：同一区域里
+   *   轮询与手动刷新不会堆成串；切区域时代号被推高一格，旧区域那发即便还在飞
+   *   也挡不住新区域的第一发，而它的 `finally` 只会清掉自己那条记录。
+   * - `usageReadGeneration`：每次读领一个自增代号，答复与 `finally` 都要对得上
+   *   「是不是最新那一代」才动手。
+   */
+  const usageInFlight = useRef<Record<string, number>>({})
+  const usageReadGeneration = useRef(0)
+  /**
+   * 最近一次渲染看到的区域 —— 「这份答复还属于当前面板吗」的判据。
+   *
+   * 两个读取函数的闭包都铆在 `activeRegion` 上：一次读在飞时用户换了区域，
+   * 闭包里的仍是旧区域的地址，响应回来时 `mounted` / `signal` 都还是「有效」
+   * 的，于是旧区域的数据写进了新区域的面板（圆点与数字回跳）。ref 记的是此刻
+   * 的真相，与闭包里的值一比就能认出「这是上一个区域的答复」。
+   */
+  const activeRegionRef = useRef<QoderWebRegion | undefined>(activeRegion)
   const mounted = useRef(true)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
@@ -197,12 +376,30 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   })
   useDismissOnOutsidePointer(rootRef, open, setOpen, panelRef)
 
+  /**
+   * 读这一区域的 usage 文档。
+   *
+   * 与账号表那条 {@link fetchAccountCredits} 同一套生命周期：**不排队**（同一
+   * 区域已有读在飞时再一发直接让位）、**最新者胜**（每次读领一个自增代号，
+   * 落地前四道校验：已挂载 / 未中止 / 区域未变 / 代号仍是最新）。
+   *
+   * 这里此前只有一个共享的 `inFlight` 布尔，切区域时会出现两头都错的组合：
+   * 布尔把新区域的读挡在门外，旧读的 `finally` 又把忙碌状态按掉 —— 面板于是
+   * 停在旧区域的数字上且没有任何提示。忙碌状态因此只允许**发起它的那一代**
+   * 解除。
+   */
   const fetchUsage = useCallback(async (signal?: AbortSignal): Promise<void> => {
-    if (inFlight.current || activeRegion === undefined) return
-    inFlight.current = true
+    if (activeRegion === undefined) return
+    /** 这一发读的是哪个区域 —— 在闭包里定住，切区之后再也不会变。 */
+    const region = activeRegion
+    if (activeRegionRef.current !== region) return
+    const inFlight = usageInFlight.current[region]
+    if (inFlight !== undefined && inFlight === usageReadGeneration.current) return
+    const generation = ++usageReadGeneration.current
+    usageInFlight.current[region] = generation
     if (mounted.current) setBusy(true)
     try {
-      const response = await fetch(withQoderRegion(QODER_USAGE_PATH, activeRegion), {
+      const response = await fetch(withQoderRegion(QODER_USAGE_PATH, region), {
         headers: { accept: 'application/json' },
         credentials: 'same-origin',
         ...signal === undefined ? {} : { signal },
@@ -210,24 +407,57 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const value = await response.json() as QoderWebUsage
       if (!mounted.current || signal?.aborted === true) return
+      if (activeRegionRef.current !== region) return
+      if (generation !== usageReadGeneration.current) return
       setUsage(value)
       setLastRefresh(Date.now())
       setFailed(false)
     } catch {
-      // Keep the previous value: a stale number is better than a blank row.
-      if (mounted.current && signal?.aborted !== true) setFailed(true)
+      if (
+        mounted.current
+        && signal?.aborted !== true
+        && activeRegionRef.current === region
+        && generation === usageReadGeneration.current
+      ) setFailed(true)
     } finally {
-      inFlight.current = false
-      if (mounted.current) setBusy(false)
+      if (usageInFlight.current[region] === generation) delete usageInFlight.current[region]
+      /** 忙碌状态只由发起它的那一代解除：切区后旧读的 finally 不许按掉新读的。 */
+      if (mounted.current && generation === usageReadGeneration.current) setBusy(false)
     }
   }, [activeRegion])
 
+  /** 在飞的全量账号表读数：>0 时非 force 的读直接让位，不排队。 */
+  const accountsInFlight = useRef(0)
+  /** 每次读的代号；只有最新一代的答复允许落地（latest-wins）。 */
+  const accountsReadGeneration = useRef(0)
+  /** 最近一次账号表读的失败原因；成功即清空。 */
+  const [accountsError, setAccountsError] = useState<string | undefined>(undefined)
   /**
    * Every account's balance in the region — one upstream read per account.
    * Paid only while the panel is open. On failure keep the previous rows.
+   *
+   * 并发与生命周期（移植自 dsh-connect-workbuddy 的 ComposerCredits 同名函数，
+   * 那里的注释是 "latest-wins rather than a queue"）：
+   *
+   * - **不排队**：非 force 的读碰到已在飞的读就立刻让位（返回 `false`）。批次
+   *   探测每 1.5 秒一拍，若排队，按压触发的读后面会跟上一整串过期的全量读。
+   * - **最新者胜**：每次读领一个自增代号，落地前四道校验（已挂载、未中止、
+   *   区域未变、代号仍是最新）；任一道不过就整份丢弃 —— 旧答复再也压不掉新
+   *   答复，圆点与数字不回跳。
+   * - **返回值 = 「这次读结束了」**，不是「成功」：调用方拿它串行下一发
+   *   （`switchTo` 的「先账号表、再文档」正是靠这个顺序）。
+   * - 失败不再无声：原因留在 {@link accountsError} 里（落地同样按四道校验过滤，
+   *   过期读的失败不盖章），成功即清空。
+   *
+   * 响应兼容两种形状：裸数组，以及宿主正在迁移到的 `{ accounts: [...] }`
+   * 信封 —— 升级期间两种宿主都要能读。
    */
-  const fetchAccountCredits = useCallback(async (signal?: AbortSignal): Promise<void> => {
-    if (activeRegion === undefined) return
+  const fetchAccountCredits = useCallback(async (signal?: AbortSignal, force = false): Promise<boolean> => {
+    if (activeRegion === undefined || signal?.aborted === true) return false
+    if (activeRegionRef.current !== activeRegion) return false
+    if (force !== true && accountsInFlight.current > 0) return false
+    const generation = ++accountsReadGeneration.current
+    accountsInFlight.current += 1
     try {
       const response = await fetch(withQoderRegion(QODER_ACCOUNT_CREDITS_PATH, activeRegion), {
         headers: { accept: 'application/json' },
@@ -236,12 +466,57 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json() as unknown
-      if (!mounted.current || signal?.aborted === true) return
-      // Qoder's account-credits route returns the array directly (no wrappers).
-      if (Array.isArray(data)) setAccountCredits(data as QoderWebAccountCredit[])
+      const accounts: CreditRow[] | undefined = Array.isArray(data)
+        ? data as CreditRow[]
+        : data !== null && typeof data === 'object' && Array.isArray((data as Record<string, unknown>)['accounts'])
+          ? (data as Record<string, unknown>)['accounts'] as CreditRow[]
+          : undefined
+      if (accounts === undefined) throw new Error('unexpected accounts payload')
+      if (!mounted.current || signal?.aborted) return true
+      if (activeRegionRef.current !== activeRegion) return true
+      if (generation !== accountsReadGeneration.current) return true
+      setAccountCredits(accounts)
+      setLastRefresh(Date.now())
+      setAccountsError(undefined)
+      return true
     } catch {
-      // Keep the previous rows; see above.
+      if (mounted.current && !signal?.aborted && generation === accountsReadGeneration.current) {
+        setAccountsError('账号表读取失败')
+      }
+      return true
+    } finally {
+      accountsInFlight.current = Math.max(0, accountsInFlight.current - 1)
     }
+  }, [activeRegion])
+
+  /**
+   * 切区域：**先让旧区域的一切退场**，再让下面那几个 effect 起新的读。
+   *
+   * 三类东西必须在这一刻清掉，否则新区域的第一帧会拿旧区域的状态画：
+   *   1. `usage` / `accountCredits` / `lastRefresh` —— 面板会先显示上一个区域的
+   *      余额与圆点，等新答复回来才跳正（一次「回跳」）；
+   *   2. `failed` / `accountsError` —— 旧读的失败会盖在新区域头上；
+   *   3. 两类的在飞占位与代号 —— 见 {@link usageInFlight}。
+   *
+   * 清占位不会放过有效读：旧读的 `abort()` 由上面那个 effect 的 cleanup 负责，
+   * 而代号会挡掉任何迟到的答复。`switchingId` / `testing` 也归零：它们是「这一区域
+   * 正在做什么」的标记，跟着区域走；批次本身在宿主侧按区域记账，切走不会打断它。
+   */
+  useEffect(() => {
+    if (activeRegionRef.current === activeRegion) return
+    activeRegionRef.current = activeRegion
+    accountsInFlight.current = 0
+    /** 代号推高一格 = 在飞的那几发全部作废；按区域的占位表不用清（见 usageInFlight）。 */
+    usageReadGeneration.current += 1
+    setUsage(undefined)
+    setAccountCredits(undefined)
+    setFailed(false)
+    setLastRefresh(undefined)
+    setAccountsError(undefined)
+    setBusy(false)
+    setSwitchingId(undefined)
+    setTesting(false)
+    setTestFailed(false)
   }, [activeRegion])
 
   /**
@@ -276,7 +551,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   useEffect(() => {
     if (!open || activeRegion === undefined) return undefined
     const controller = new AbortController()
-    void fetchAccountCredits(controller.signal)
+    void fetchAccountCredits(controller.signal, false)
     return () => { controller.abort() }
   }, [open, activeRegion, fetchAccountCredits])
 
@@ -300,8 +575,12 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     setFailed(false)
     try {
       await writeAccountSlot(settingsScope, activeRegion, accountId)
-      await fetchUsage()
-      await fetchAccountCredits()
+      /**
+       * 先账号表、再文档，且串行。账号表这一发是 force：不因别的读在飞而让位。
+       * 返回 `false` 只表示「这一发没读成」（区域已变 / 已中止），那时面板已不在
+       * 这个区域上，也就不必再刷文档；`true`（读结束，成败不论）才接着刷。
+       */
+      if (await fetchAccountCredits(undefined, true)) await fetchUsage()
     } catch {
       if (mounted.current) setFailed(true)
     } finally {
@@ -346,8 +625,11 @@ export function ComposerCredits(props: ComposerCreditsProps) {
         if (entry['action'] !== 'test' || !Array.isArray(entry['done'])) return
         const done = entry['done'] as unknown[]
         if (done.length <= cursor) return
-        cursor = done.length
-        await fetchAccountCredits()
+        /**
+         * 只有「这一读真的结束」才推进游标：让位给按压触发的 force 读时游标不动，
+         * 下一拍（1.5 秒后）再补 —— 既不抢读，也不漏掉这一段进度。
+         */
+        if (await fetchAccountCredits(undefined, false)) cursor = done.length
       } catch { /* 轮询失败不打扰用户：下一拍再试，整批响应仍是最终答案 */ }
     }
     let timer: number | undefined
@@ -365,7 +647,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       if (timer !== undefined) window.clearInterval(timer)
       // 成败都补一读：成功时把最后一行带进来；失败时探针可能已经落了一部分，
       // 至少别让表格停在测试前的旧账上。
-      await fetchAccountCredits()
+      await fetchAccountCredits(undefined, true)
       if (mounted.current) setTesting(false)
     }
   }
@@ -379,7 +661,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
    * 文档级总额：**这份文档是用哪个号读上来的**，就是哪个号的余额 —— 也就是
    * 第一发目标（选中号）的余额。它不等于「此刻在计费的号」的余额，见 `total`。
    */
-  const docTotal = signedIn === undefined ? undefined : creditsOf(signedIn)
+  const docTotal = signedIn === undefined ? undefined : creditTotalOf(signedIn)
   const signedOut = usage !== undefined && usage.status === 'signed-out'
   const label = t(activeRegion === 'cn' ? 'composer.pointsCn' : 'composer.pointsGlobal' as QoderSettingsKey)
 
@@ -406,8 +688,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
    * 优先表格的逐号读数（面板打开 / 切号 / 测试后取，最新），其次同一份 usage 文档
    * 里池视图的每行余额（composer 拉的是 full 文档，恒带）；**只有当计费账号就是
    * 文档自己的账号时**才退回文档级总额 —— 否则胶囊会显示一个根本没在计费的号的
-   * 余额：池接管的瞬间，文档级总额仍是被排除的选中号的读数（用户截图：面板高亮
-   * 「丁晓潇 100」，胶囊却读着已禁用的 ddd 的 773）。拿不到计费号的余额就显示
+   * 余额：池接管的瞬间，文档级总额仍是被排除的选中号的读数（示例：面板高亮
+   * 「acct-b 777」，胶囊却读着已禁用的 acct-a 的 888）。拿不到计费号的余额就显示
    * 「—」：说不知道，比说一个错的号强。
    */
   const billingCredits =
@@ -417,7 +699,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const valueText = total === undefined ? '—' : formatCredits(total)
   /** 悬停说清这个数字是谁的：接管发生时，光看「QD AI · 100」不知道 100 归谁。 */
   const billingTitle = billingName === undefined ? undefined : t('composer.billingAccount', { name: billingName })
-  const sourceRows: QoderWebAccountCredit[] = accountCredits
+  const sourceRows: CreditRow[] = accountCredits
     ?? (signedIn === undefined
       ? []
       : signedIn.accounts.map(account => ({
@@ -425,7 +707,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           accountName: account.accountName,
           selected: account.selected,
         })))
-  const rows: QoderWebAccountCredit[] = sourceRows.map(row => {
+  const rows: CreditRow[] = sourceRows.map(row => {
     // The selected account's balance is already in the usage document the
     // readout rendered, so fall back to it when the table request carried none.
     if (row.id !== selectedId || row.credits !== undefined || docTotal === undefined) return row
@@ -458,127 +740,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const poolMembers = signedIn?.pool?.effectiveMemberAccountIds ?? signedIn?.pool?.memberAccountIds
   const poolTestable = (poolMembers?.length ?? 0) > 0
 
-  /**
-   * 专属积分包那一列（issue #38）在**这一张表里**到底要不要画。
-   *
-   * 判据只有一条：**有没有哪一行真的带 `dedicated`**。不能按区域判（国内版实测
-   * 没有这个字段，但那是上游的现状、不是契约），也不能按「这份文档是国际版」判
-   * —— 面板列的是逐号读数，可能混着两个来源。没有专属包时整列（连 `th` 一起）
-   * 不渲染，于是国内版与没有专属包的用户看到的仍是原来那两列。
-   */
-  const dedicatedShown = rows.some(row => (row.dedicated?.length ?? 0) > 0)
   /** 界面是否英文 —— 只用来挑上游双语标题/描述里的哪一侧。 */
   const english = hostLanguage(t).toLowerCase().startsWith('en')
-
-  /**
-   * 一行的专属积分读数（主列 + 悬停）。
-   *
-   * **主列只显示「主包自己的余额 + 溢出标记」，绝不再把多个包相加**（issue #43）。
-   * issue #38 当时在「合计 / 按包分行」之间选了合计，但那个决定建立在「多个同类
-   * 的包」的假设上。实测上游会下发**用途不同**的包（SOTA 专属 1960 绑 Sonus、
-   * 极致专属 500 绑另一个模型），两笔钱各绑各的模型、不能互换 —— 它们相加出来的
-   * 2460 不对应任何能花出去的额度：选 Sonus 时超出 1960 的部分会掉回通用积分。
-   * 「一个数字必须对应一件真事」，所以主列取第一个包（主包）的真实余额，后面跟
-   * `+N` 表示还有 N 个别的包，逐包明细进悬停。
-   *
-   * 不按「按包分行」是为了保住 issue #38 的宽度预算：这一列只有 56px，一个账号
-   * 占三四行会挤掉别的账号；`+N` 把宽度控制在「四位数 + 两字符」以内，同时不让
-   * 数字撒谎。
-   */
-  const dedicatedOf = (packages: readonly QoderWebDedicatedPackage[] | undefined): {
-    text: string
-    title: string | undefined
-  } | undefined => {
-    if (packages === undefined || packages.length === 0) return undefined
-    // 主包 = 第一个有 `remaining` 的包。上游没报余额的包不能当主包（否则主列
-    // 只能画「—」，而后面的包明明有数）；全都没报才是真的「不知道」。
-    const primary = packages.find(entry => entry.remaining !== undefined)
-    const lines: string[] = []
-    for (const entry of packages) {
-      const name = localizedLabel(entry.title, english) ?? t('composer.dedicated')
-      const hint = localizedLabel(entry.description, english) ?? t('composer.dedicatedHint')
-      const amount = entry.remaining === undefined ? '—' : formatCredits(entry.remaining)
-      const expires = entry.expiresAtMs === undefined
-        ? ''
-        : ` · ${t('composer.dedicatedExpires', { time: formatDay(entry.expiresAtMs) })}`
-      lines.push(`${name}: ${amount}${expires} — ${hint}`)
-    }
-    // 多个包时先给一行「共几个」的说明，但**不带合计数字** —— 合计是个花不掉的
-    // 数，写出来就是误导（issue #43）。
-    if (packages.length > 1) {
-      lines.unshift(t('composer.dedicatedMultiple', { count: packages.length }))
-    }
-    const primaryText = primary === undefined ? '—' : formatCredits(primary.remaining ?? 0)
-    // +N：除了主包之外还有几个包。悬停里有它们的逐条明细。
-    const overflow = packages.length - 1
-    return {
-      text: primaryText + (overflow > 0 ? `+${overflow}` : ''),
-      title: lines.join('\n'),
-    }
-  }
-
-  /**
-   * 「积分」这个数**由什么组成**（2026-12-04 用户口径：积分组成要显示下）。
-   *
-   * 数字是 `creditsOf` 的合计，拆开就是 `base`（订阅套餐的当月额度）/ `addon`
-   * （买的加量包）/ `org`（组织资源）。这三笔的性质不同：套餐每月清零、加量包
-   * 有自己的到期、组织额度跟着团队走 —— 只看一个合计数，用户无法判断「下个月
-   * 还能不能干活」。
-   *
-   * 画法：只列**还有余额**的那几笔（0 的那笔不占版面），用 `·` 连起来；悬停给
-   * 全量表（含 `剩余 / 总量`），因为「套餐 0 / 2000」与「这个号压根没有套餐」
-   * 是两件事，前者要让人看见它被用光了。
-   */
-  /**
-   * 积分数字下面的组成行，**一项一行**。
-   *
-   * 2026-12-14：原先用 ` · ` 把几笔连成一句话，靠 `white-space:normal` 自动折行，
-   * 结果是「基础 2,000 · 加量」/「917」这种把数字与它的名字拆到两行的折法 ——
-   * 读的人得把上下两行拼起来才知道 917 是什么。改成每笔单独一行、每行不折，
-   * 折行只发生在**笔与笔之间**：名字与金额永远在一起，多一笔就多一行。
-   */
-  const compositionOf = (packages: readonly QoderWebCreditPackage[] | undefined): {
-    lines: string[]
-    title: string
-  } | undefined => {
-    if (packages === undefined || packages.length === 0) return undefined
-    const label = (name: string): string => t(
-      name === 'base'
-        ? 'composer.pkgBase'
-        : name === 'addon'
-          ? 'composer.pkgAddon'
-          : name === 'org' ? 'composer.pkgOrg' : 'composer.pkgOther',
-    )
-    const live = packages.filter(entry => entry.remain > 0)
-    const shownPackages = live.length === 0 ? packages : live
-    return {
-      lines: shownPackages.map(entry => `${label(entry.packageName)} ${formatCredits(entry.remain)}`),
-      title: packages
-        .map(entry => t('composer.pkgLine', {
-          name: label(entry.packageName),
-          remain: formatCredits(entry.remain),
-          size: formatCredits(entry.size),
-        }))
-        .join('\n'),
-    }
-  }
-
-  /**
-   * 这一列表头的文字：优先**上游自己的话**（`title` 的当前语言那一侧）。
-   *
-   * 上游在 `displayLabels` 里已经给了「SOTA 专属积分 / SOTA Exclusive Credits」，
-   * 而这是个营销词、不是术语 —— 自己再写一份译文只会在上游改词时落后。字典里
-   * 那条 `composer.dedicated` 只是上游没下发标题时的兜底，不是主文案。
-   */
-  const dedicatedHeader = (() => {
-    for (const row of rows) {
-      for (const entry of row.dedicated ?? []) {
-        const label = localizedLabel(entry.title, english)
-        if (label !== undefined) return label
-      }
-    }
-    return t('composer.dedicated')
-  })()
 
   /**
    * 页脚显示的时刻：优先用**数据的真实读取时刻**（宿主给的 `creditsAtMs`），
@@ -603,17 +766,12 @@ export function ComposerCredits(props: ComposerCreditsProps) {
         onClick={() => { setOpen(!open) }}
         {...billingTitle === undefined ? {} : { title: billingTitle }}
       >
-        {label} · {valueText}
+        <span className="dsm-qoder-composer-credits-text">{label} · {valueText}</span>
       </button>
       {open && createPortal(
         <div
           ref={panelRef}
-          // 多一列时把浮层加宽 56px（issue #38）：248px 是按「账号 + 64px 数字」
-          // 调的，第三列直接从账号名身下抢位置。加宽的是**浮层**而不是表格 ——
-          // 表格仍是 width:100%，`table-layout:fixed` 照旧（issue #34 的修复）。
-          className={dedicatedShown
-            ? 'dsm-qoder-composer-panel dsm-qoder-composer-panel-wide'
-            : 'dsm-qoder-composer-panel'}
+          className="dsm-qoder-composer-panel"
           style={position ?? { visibility: 'hidden', left: 0, top: 0 }}
           role="dialog"
           aria-label={t('composer.panelTitle')}
@@ -735,24 +893,6 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                   <thead>
                     <tr>
                       <th scope="col">{t('composer.account')}</th>
-                      {/* 专属积分（issue #38）：**独立一列、在普通积分左边**，因为
-                          它是「选了某只模型才优先抵扣」的另一笔钱 —— 加进右边那个
-                          数字会让胶囊显示一个用户花不掉的总数。没有专属包时这一列
-                          （连 th 一起）不渲染，两列形态与以前逐字相同。 */}
-                      {dedicatedShown
-                        ? (
-                          <th
-                            scope="col"
-                            className="dsm-qoder-composer-panel-num dsm-qoder-composer-panel-dedicated"
-                            /* 表头是上游的营销词，长度不可控（「QBot 专属积分」7 个字，
-                               56px 下当场截成「QBot 专…」—— 2026-12-04 用户实拍）。
-                               列宽已放宽到 72px，再兜一层 title：真被截断时悬停能读全文。 */
-                            title={dedicatedHeader}
-                          >
-                            {dedicatedHeader}
-                          </th>
-                          )
-                        : null}
                       <th scope="col" className="dsm-qoder-composer-panel-num">{t('composer.credits')}</th>
                     </tr>
                   </thead>
@@ -774,8 +914,21 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                       // 点色只有两种：能用绿、不能用红（account-state.ts 的同一判定，
                       // 与设置页大表同源）。此前它还要分辨「测过/没测过」，用户改口
                       // 后没测过但没被排除就是「能用」——绿。
-                      /** 这一行的专属积分读数（合计 + 悬停）；没有包时 `undefined`。 */
-                      const rowDedicated = dedicatedOf(row.dedicated)
+                      /** 这一行的悬停/读屏明细（合计 + 逐包 + 到期 + 专属积分）；没数据时 `undefined`。 */
+                      const creditDetail = creditDetailOf(
+                        t,
+                        row.creditPackages,
+                        english,
+                        row.credits,
+                        row.baseExpiresAtMs,
+                        row.dedicatedPackages,
+                      )
+                      /** 悬停与读屏共用同一组零件：抬头（账号名 + 状态标记）与分类明细。 */
+                      const rowHead = mark === undefined ? row.accountName : `${row.accountName} · ${mark}`
+                      /** 原生 tooltip：抬头，换行后逐类明细（`creditDetailOf` 每类一行）。 */
+                      const rowTitle = creditDetail === undefined ? rowHead : `${rowHead}\n${creditDetail}`
+                      /** 读屏与键盘都拿不到 `title`：把同一份信息压成一句挂到 `th` 的 `aria-label`。 */
+                      const rowWho = creditDetail === undefined ? rowHead : `${rowHead} · ${creditDetail.split('\n').join(' · ')}`
                       const dotColor = accountStateColor(accountStateTone({
                         ...row.excludedBy === undefined ? {} : { excludedBy: row.excludedBy },
                         ...row.probeOutcome === undefined ? {} : { probeOutcome: row.probeOutcome },
@@ -784,8 +937,9 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                         <tr
                           key={row.id}
                           className={current ? 'dsm-qoder-composer-panel-row-current' : undefined}
+                          title={rowTitle}
                         >
-                          <th scope="row">
+                          <th scope="row" aria-label={rowWho}>
                             <button
                               type="button"
                               className="dsm-qoder-composer-panel-switch"
@@ -814,36 +968,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                               </span>
                             </button>
                           </th>
-                          {/* 专属包只填在**它自己的那一行**：`dedicated` 是逐号读
-                              usage 时各号自己那份，别的行没有就是没有（不是 0）。 */}
-                          {dedicatedShown
-                            ? (
-                              <td className="dsm-qoder-composer-panel-num dsm-qoder-composer-panel-dedicated">
-                                {rowDedicated === undefined
-                                  ? <span className="dsm-qoder-composer-panel-none">—</span>
-                                  : <span title={rowDedicated.title}>{rowDedicated.text}</span>}
-                              </td>
-                              )
-                            : null}
                           <td className="dsm-qoder-composer-panel-num">
                             {row.credits === undefined ? '—' : formatCredits(row.credits)}
-                            {/* 组成行在数字**下面**、同边右对齐：它解释上面那个数，
-                                所以跟着数字走，而不是另起一列去抢账号名的宽度。 */}
-                            {(composition => composition === undefined
-                              ? null
-                              : (
-                                <span
-                                  className="dsm-qoder-composer-panel-composition"
-                                  title={composition.title}
-                                >
-                                  {composition.lines.map(line => (
-                                    <span
-                                      key={line}
-                                      className="dsm-qoder-composer-panel-composition-line"
-                                    >{line}</span>
-                                  ))}
-                                </span>
-                                ))(compositionOf(row.creditPackages))}
                           </td>
                         </tr>
                       )
@@ -868,6 +994,9 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           {testFailed
             ? <p className="dsm-qoder-composer-panel-error" role="status">{t('composer.refreshAccountsFailed')}</p>
             : null}
+          {accountsError === undefined
+            ? null
+            : <p className="dsm-qoder-composer-panel-error" role="status">{t('composer.creditsUnavailable')}</p>}
         </div>,
         document.body,
       )}

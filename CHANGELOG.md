@@ -2,6 +2,80 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.29.0 — 2026-12-16
+
+> **统一合并：以 `moyuboy/main` 1.28.3 为基线，保留远端 1.28.x 的新能力与测试覆盖，
+> 同时把本地维护线 `local-artifact-local17`（`1.27.1-local.17`）的积分口径、边界修复、
+> 安全与生命周期修复完整移植进源码仓库。** 源码现为单一真源（`src/`），产物与 locale
+> 仍由标准工具链生成；`package.json` 版本统一为 1.29.0。
+
+### 积分口径与边界（host / CLI / 客户端）
+
+- **新增 `src/credit-rules.ts` 共享积分规则**（纯函数、零宿主依赖），宿主、
+  `web-status`、账号池与 CLI 共用同一实现：`creditsOf`、`creditsTotal`、
+  `usableCreditExpiryMs`、`baseCreditExpiresAtMs`、`dedicatedCountedInTotal`。
+  合计口径 = `userQuota`（基础）+ `addOnQuota`（加量）+ **计入合计的专属积分**；
+  专属按标题中/英任一含 `qwen` 判定（如 Qwen 专属积分计入；Qoder Bot 专属积分只展示
+  不计入；标题缺失按不计入），团队资源包只展示且 `counted:false`。`scoreOf` 仍取合计。
+- **边界与降级**：基础积分无自身有效期字段，`baseExpiresAtMs` 取套餐周期
+  `expiresAt → refreshAt`，且只在存在基础积分时输出；`planExpiresAtMs` 与专属
+  `expiresAtMs` 同样经哨兵过滤（`<= 0`、非有限、`>= 9000 年`（如 9999-12-31 占位）按
+  缺席，界面与 CLI 显示未知，不借其他桶时刻）；`NaN` / `Infinity` 数值按缺席处理；
+  团队 `available` 保留布尔三态（缺席不视为停用）；`creditsOf` / `creditsTotal` 防御
+  非数组、非对象元素与 `null`。空数据时 `creditsOf({})` 仍返回 `total: 0`，
+  `creditsTotal({})` 仍返回 `undefined`。
+- **客户端积分面板**：积分表保持两列（账号 / 积分），每行一个合计；移除旧版独立专属
+  列与数字下方积分组成行。悬停与 `aria-label` 展示合计、基础 / 加量 / 团队（团队与
+  不计入专属标「不计入合计」）、基础积分到期（随套餐周期刷新 / 3 天内临期 / 已过期 /
+  未知）、专属逐条（上游双语标题优先、缺失通用词；剩余或总额缺失画「—」；各自有效期
+  或未知；计入项无后缀）。积分桶标签迁入中英 locale（`packageBase` / `packageAddon` /
+  `packageOrg` / `packageOther`）。
+- **CLI**：`status` 与界面同口径输出合计，并逐条显示 `base credits expire:` 与
+  `dedicated:`（含在/不计入合计标识）；`logout` 与宿主共用 `withFileLock`，区分
+  `cleared` / `absent` / `failed` 并以非零退出码报告失败；`--region` 缺值或非法在任何
+  删除前 `exit 2`；凭据库写入前严格读取（仅 `ENOENT` 视为空库，其余拒绝覆盖并保留
+  原文件）。
+- **导出范围**：客户端只提交选中 vault 账号的 `accountIds`，宿主只返回匹配记录，
+  零匹配返回空列表（不回退整库）；导出列表只列可导出的 vault 账号。
+
+### 安全与生命周期
+
+- **账号池运行态单源**：`poolRuntime` 统一读写入口，probe 合并按观测时间不倒退；手动
+  测试收尾不覆盖更新的实时结果。
+- **换号播报**：修正 `shouldAnnounceFailoverOnce` 的正向语义与登记时机；仅在账号从
+  排除恢复时清除播报记录。
+- **积分缓存隔离**：`usageCache` 与在飞请求按账号身份（`accountId` + `selectionId` +
+  `sourcesKey` 派生，原始 PAT 不入键）及请求代次隔离，迟到答复丢弃；超时降级只保留
+  同账号旧值。
+- **批次进度所有权**：每批分配唯一 batch id，单账号测试不触碰批次槽，非拥有者不能
+  写入或清除其他批次进度；`action=progress` 形状兼容并新增 `id`。
+- **设置写入**：删除路由层多余的 `mergeSlotWise`，只保留 `mutateField` 一层槽位合并，
+  避免整份 config 被当作 `regions` 补丁造成嵌套及 describe 行匹配错误；`pluginRow()`
+  按 `settingsNamespaceOf(ctx)` 精确匹配命名空间。
+- **自动签到生命周期**：`autoCheckinTick` / `scheduleAutoCheckin` / `syncAutoCheckin`
+  增加 `stopped` 守卫，`stopAutoCheckin` 先置位；卸载后在途 tick 不再重新挂定时器。
+- **客户端非积分修复**：删除账号二次确认焦点落到取消（Esc、按行归还焦点）、设置跳转
+  以 `aria-keyshortcuts` 收窄候选、侧栏开关关闭时回读判定与设置写入异常提示、模型
+  草稿 `dirty` / `saving` / `saveError` 按区域隔离、重复 DOM id 改用 `useId`、额度
+  浮层高度上限、主题强调色与焦点环 token 对齐、输入框读数切区与请求代次治理等
+  （沿用本地 local.9–17 的已验证修复）。
+
+### 保留与工具链
+
+- 保留远端 1.28.x 已有能力：0.3.0-rc.1 兼容、模型目录 / catalog 更新、locale JSON
+  资源、现有构建与测试工具链、隐私测试与完整测试覆盖。
+- 来源说明：本地维护分支 `local-artifact-local17`（`1.27.1-local.17`）。最终源码以
+  `src/` 为准，`lib/` 由构建生成。
+- 版本：`package.json` 1.29.0（`name` 仍为 `@dmh2002/dsh-connect-qoder`，仓库元数据
+  继续指向 `moyuboy/dsh-connect-qoder`，依赖未改动）。
+
+### 验证
+
+- `typecheck`（host + client）：通过，0 错误。
+- `vitest run` 全套：**1572 passed / 0 failed / 18 skipped**（73 个测试文件；含新增
+  `tests/credit-rules.spec.ts` 与 README 对等性用例）。
+- `tests/privacy.spec.ts`：**27 passed / 0 failed**。
+
 ## 1.28.3 — 2026-12-14
 
 ### 修复

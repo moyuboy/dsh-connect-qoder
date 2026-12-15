@@ -238,11 +238,12 @@ describe('registerQoderWebRoutes registration', () => {
     ])
   })
 
-  it('__save 按槽位合并：保存一个区域不会抹掉另一个区域', async () => {
-    // 用户实拍「保存模型保存不了」的真凶。客户端只发它要写的那**一个**区域
-    // （它读不到另一侧的当前状态），路由此前直接把这份 body 整个写进 settings
-    // ——于是保存 cn 模型的这一次操作会静默删掉**整个 global 槽位**。
-    // 后果已经发生：磁盘上只剩 cn，global 的全部配置被抹平。
+  it('__save 只透传客户端的区域补丁，不再在路由层重复做槽位合并', async () => {
+    // 路由层此前的 `mergeSlotWise` 会把整份 config 当 regions 补丁交给
+    // `settingsDeps.set`，再由 `mutateField` 合并时产生 `regions.regions` 嵌套，
+    // 并且可能读到别的插件的 describe 行。现在唯一一层合并发生在宿主的
+    // `mutateField`（它基于本插件当前 regions 做槽位级合并），路由只透传
+    // 客户端发来的 `{cn: slot}`。
     let written: unknown
     const described = [{
       ns: 'dsh-connect-qoder',
@@ -268,14 +269,7 @@ describe('registerQoderWebRoutes registration', () => {
     }), res)
     expect(status()).toBe(200)
 
-    const regions = (written as { regions: Record<string, Record<string, unknown>> }).regions
-    const cn = regions.cn!
-    // 写入的区域取新值
-    expect(cn.enabledModelKeys).toEqual(['auto'])
-    // 同槽位里请求没提到的字段保留（客户端已做过槽位内合并）
-    expect(cn.pat).toBe('pt-cn')
-    // 兄弟区域必须原样保留 —— 这是这条测试的核心
-    expect(regions.global).toEqual({ enabled: true, enabledModelKeys: ['gmodel'], pat: 'pt-global' })
+    expect(written).toEqual({ cn: { enabledModelKeys: ['auto'] } })
   })
 
   it('模型刷新路由优先调用会落状态的 refreshModels，而非只读的 discoverModels', async () => {
@@ -959,6 +953,36 @@ describe('transfer route', () => {
     expect(status()).toBe(200)
     expect(body()).toMatchObject({ accounts: [{ access_token: 'pt-x', uid: 'pat-x', nickname: 'A', domain: 'qoder.sh' }] })
     expect(handled).toEqual(['global'])
+  })
+
+  it('accountIds 只导出选中子集；零匹配回空数组而非全量；非法形状回 400', async () => {
+    const accounts = [
+      { access_token: 'pt-a', uid: 'pat-0000000000000000', nickname: 'A', domain: 'qoder.sh' },
+      { access_token: 'pt-b', uid: 'pat-1111111111111111', nickname: 'B', domain: 'qoder.sh' },
+    ]
+    const transfer = transferDeps({ exportAccounts: async () => ({ accounts }) })
+    const captured = await mountRoutes(deps({ transfer }))
+    const handler = findHandler(captured, QODER_TRANSFER_PATH)
+
+    const picked = response()
+    await handler(reqWithBody('POST', `${QODER_TRANSFER_PATH}?region=global&action=export`, {
+      accountIds: ['pat-0000000000000000'],
+    }), picked.res)
+    expect(picked.status()).toBe(200)
+    expect(picked.body()).toEqual({ accounts: [accounts[0]] })
+
+    const empty = response()
+    await handler(reqWithBody('POST', `${QODER_TRANSFER_PATH}?region=global&action=export`, {
+      accountIds: ['pat-2222222222222222'],
+    }), empty.res)
+    expect(empty.status()).toBe(200)
+    expect(empty.body()).toEqual({ accounts: [] })
+
+    for (const bad of [{ accountIds: ['not-an-id'] }, { accountIds: 'pat-0123456789abcdef' }]) {
+      const rejected = response()
+      await handler(reqWithBody('POST', `${QODER_TRANSFER_PATH}?region=global&action=export`, bad), rejected.res)
+      expect(rejected.status()).toBe(400)
+    }
   })
 
   it('answers preview with the desensitized listing and import with the counters', async () => {

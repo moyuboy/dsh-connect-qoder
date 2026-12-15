@@ -229,17 +229,40 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   // 用 useId 而不是手写 id：同一页可能挂两张同样的卡片，写死的 id 会重复。
   const creditsLabelId = useId()
   const creditsHintId = useId()
+  /** 两个 QoderCard 可能同挂（设置页分区 + 侧栏整页）：tab/panel id 必须实例唯一。 */
+  const tabsIdPrefix = useId()
+  const tabId = (id: QoderPanel): string => `dsm-qoder-tab-${tabsIdPrefix}-${id}`
+  const panelId = (id: QoderPanel): string => `dsm-qoder-panel-${tabsIdPrefix}-${id}`
   const [usages, setUsages] = useState<Partial<Record<QoderWebRegion, QoderWebUsage | undefined>>>({})
   const [busyRegions, setBusyRegions] = useState<ReadonlySet<QoderWebRegion>>(new Set())
   const [probes, setProbes] = useState<Partial<Record<QoderWebRegion, Record<string, QoderWebProbeResult | undefined>>>>({})
   const [probeBusy, setProbeBusy] = useState<ReadonlySet<string>>(new Set())
-  const [dirty, setDirty] = useState(false)
-  const [saving, setSaving] = useState(false)
+  /**
+   * 模型草稿的三态按**区域**分开：模型草稿本身是 `drafts[activeRegion]`（每区域
+   * 一份），全局单份的 dirty/saving/saveError 会让「在 CN 编辑、切到 Global」时
+   * Global 的保存按钮亮着；在 Global 保存/放弃又会把全局 dirty 清掉，切回 CN 草稿
+   * 还在、保存按钮却禁用。与 `AccountPool` 里同名三态无关（那是账号池草稿的）。
+   */
+  const [modelDirty, setModelDirty] = useState<Partial<Record<QoderWebRegion, boolean>>>({})
+  const [modelSaving, setModelSaving] = useState<Partial<Record<QoderWebRegion, boolean>>>({})
+  const [modelErrors, setModelErrors] = useState<Partial<Record<QoderWebRegion, string | undefined>>>({})
+  const modelDirtyOf = (region: QoderWebRegion): boolean => modelDirty[region] === true
+  const modelSavingOf = (region: QoderWebRegion): boolean => modelSaving[region] === true
+  const modelErrorOf = (region: QoderWebRegion): string | undefined => modelErrors[region]
+  /** 只在值真的变了时换对象：每次渲染 setter 都会重建，别丢掉这个短路。 */
+  const markModelDirty = (region: QoderWebRegion, next: boolean): void => {
+    setModelDirty(prev => (prev[region] === next ? prev : { ...prev, [region]: next }))
+  }
+  const markModelSaving = (region: QoderWebRegion, next: boolean): void => {
+    setModelSaving(prev => (prev[region] === next ? prev : { ...prev, [region]: next }))
+  }
+  const markModelError = (region: QoderWebRegion, message: string | undefined): void => {
+    setModelErrors(prev => (prev[region] === message ? prev : { ...prev, [region]: message }))
+  }
   // 账号池保存的 in-flight 信号（workbuddy 的 poolBusy 同规）：池与模型列表写
   // 同一个 region slot，两边必须互斥——池保存期间模型保存/区域开关/积分开关
   // 一律禁用，反之由 siblingBusy 覆盖。
   const [poolBusy, setPoolBusy] = useState(false)
-  const [saveError, setSaveError] = useState<string | undefined>(undefined)
   const [siblingBusy, setSiblingBusy] = useState(false)
   /**
    * 可选的**侧边栏面板**开关（对齐 workbuddy PR #188）。
@@ -478,8 +501,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   }
 
   const toggleModel = (key: string, on: boolean): void => {
-    setDirty(true)
-    setSaveError(undefined)
+    markModelDirty(activeRegion, true)
+    markModelError(activeRegion, undefined)
     setDrafts(prev => {
       const d = cloneDraft(prev[activeRegion] ?? draft)
       if (on) d.enabledModelKeys.add(key)
@@ -488,8 +511,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
     })
   }
   const toggleOff = (key: string, on: boolean): void => {
-    setDirty(true)
-    setSaveError(undefined)
+    markModelDirty(activeRegion, true)
+    markModelError(activeRegion, undefined)
     setDrafts(prev => {
       const d = cloneDraft(prev[activeRegion] ?? draft)
       if (on) d.offModelKeys.add(key)
@@ -500,8 +523,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   const toggleImageLight = (key: string, on: boolean): void => {
     // The image toggle rides along in the saved lastCatalog model's
     // `supportsImages` field; it is a presentation/persistence preference.
-    setDirty(true)
-    setSaveError(undefined)
+    markModelDirty(activeRegion, true)
+    markModelError(activeRegion, undefined)
     setDrafts(prev => {
       const d = cloneDraft(prev[activeRegion] ?? draft)
       if (on) d.supportsImages.add(key)
@@ -510,8 +533,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
     })
   }
   const setContextBudget = (key: string, tokens: number): void => {
-    setDirty(true)
-    setSaveError(undefined)
+    markModelDirty(activeRegion, true)
+    markModelError(activeRegion, undefined)
     setDrafts(prev => {
       const d = cloneDraft(prev[activeRegion] ?? draft)
       if (tokens > 0) d.contextBudgets[key] = tokens
@@ -522,8 +545,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
 
   /** 保存某个模型的思考强度；空串表示「跟随上游默认」（删掉保存值）。 */
   const setThinkingEffort = (key: string, effort: string): void => {
-    setDirty(true)
-    setSaveError(undefined)
+    markModelDirty(activeRegion, true)
+    markModelError(activeRegion, undefined)
     setDrafts(prev => {
       const d = cloneDraft(prev[activeRegion] ?? draft)
       if (effort === '') delete d.thinkingEfforts[key]
@@ -571,7 +594,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       await refresh(activeRegion, true)
     } catch (error) {
-      if (mounted.current) setSaveError(String((error as Error)?.message ?? error))
+      if (mounted.current) markModelError(activeRegion, String((error as Error)?.message ?? error))
     } finally {
       if (mounted.current) setSiblingBusy(false)
     }
@@ -579,27 +602,30 @@ export function QoderCard(props: QoderCardProps): ReactElement {
 
   const saveModels = async (): Promise<void> => {
     if (scope === undefined) return
-    setSaving(true)
-    setSaveError(undefined)
+    const region = activeRegion
+    markModelSaving(region, true)
+    markModelError(region, undefined)
     const payload = buildModelsPayload(draft, cartesianModels)
     try {
-      await writeRegionModels(scope, activeRegion, payload)
-      setDrafts(prev => ({ ...prev, [activeRegion]: undefined }))
-      setDirty(false)
-      await refresh(activeRegion, true)
+      await writeRegionModels(scope, region, payload)
+      setDrafts(prev => ({ ...prev, [region]: undefined }))
+      markModelDirty(region, false)
+      await refresh(region, true)
     } catch (error) {
-      setSaveError(isContention(error)
-        ? `${t('row.saveError', { message: String((error as Error)?.message ?? error) })}${t('row.saveContentionHint')}`
-        : t('row.saveError', { message: String((error as Error)?.message ?? error) }))
+      // 只存原始消息（冲突时追加后缀），渲染处统一包一次 row.saveError，避免两层前缀。
+      markModelError(region, isContention(error)
+        ? `${String((error as Error)?.message ?? error)}${t('row.saveContentionHint')}`
+        : String((error as Error)?.message ?? error))
     } finally {
-      if (mounted.current) setSaving(false)
+      if (mounted.current) markModelSaving(region, false)
     }
   }
 
   const discardModels = (): void => {
-    setDrafts(prev => ({ ...prev, [activeRegion]: undefined }))
-    setDirty(false)
-    setSaveError(undefined)
+    const region = activeRegion
+    setDrafts(prev => ({ ...prev, [region]: undefined }))
+    markModelDirty(region, false)
+    markModelError(region, undefined)
   }
 
   /**
@@ -693,7 +719,9 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                   // 状态标记（既有用例按 `button.dsm-qoder-tab-active` 取选中页），
                   // 但**不再由它自己画边框**。
                   className={`dsm-qoder-tab${on ? ' dsm-qoder-tab-active' : ''}${regionOnState ? '' : ' dsm-qoder-tab-off'}`}
-                  onClick={() => { setActiveRegion(region as 'cn' | 'global'); setSaveError(undefined) }}
+            // 不再清错误行：三态按区域分开后，别的区域的失败不会显示在这里；
+            // 本区域那条属于「还有未保存的修改」，不该因为切走一趟就被抹掉。
+            onClick={() => { setActiveRegion(region as 'cn' | 'global') }}
                 >
                   {usages[region] === undefined
                     ? null
@@ -768,8 +796,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                 key={id}
                 type="button"
                 role="tab"
-                id={`dsm-qoder-tab-${id}`}
-                aria-controls={`dsm-qoder-panel-${id}`}
+                id={tabId(id)}
+                aria-controls={panelId(id)}
                 aria-selected={panel === id}
                 className={`dsm-qoder-panel-tab${panel === id ? ' dsm-qoder-panel-tab-active' : ''}`}
                 onClick={() => { setPanel(id) }}
@@ -786,8 +814,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
           <div
             className="dsm-qoder-panel"
             role="tabpanel"
-            id="dsm-qoder-panel-accounts"
-            aria-labelledby="dsm-qoder-tab-accounts"
+            id={panelId('accounts')}
+            aria-labelledby={tabId('accounts')}
             hidden={panel !== 'accounts'}
           >
             {/* 积分显示那几个开关**已搬进「能力」栏**（1.20.0）。它们回答的是
@@ -809,8 +837,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
           <div
             className="dsm-qoder-panel"
             role="tabpanel"
-            id="dsm-qoder-panel-models"
-            aria-labelledby="dsm-qoder-tab-models"
+            id={panelId('models')}
+            aria-labelledby={tabId('models')}
             hidden={panel !== 'models'}
           >
             {renderModels()}
@@ -824,8 +852,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
           <div
             className="dsm-qoder-panel"
             role="tabpanel"
-            id="dsm-qoder-panel-capabilities"
-            aria-labelledby="dsm-qoder-tab-capabilities"
+            id={panelId('capabilities')}
+            aria-labelledby={tabId('capabilities')}
             hidden={panel !== 'capabilities'}
           >
             {renderCreditsSwitch()}
@@ -837,8 +865,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
           <div
             className="dsm-qoder-panel"
             role="tabpanel"
-            id="dsm-qoder-panel-diag"
-            aria-labelledby="dsm-qoder-tab-diag"
+            id={panelId('diag')}
+            aria-labelledby={tabId('diag')}
             hidden={panel !== 'diag'}
           >
             {renderDiag()}
@@ -1091,6 +1119,9 @@ export function QoderCard(props: QoderCardProps): ReactElement {
 
   function renderModels(): ReactElement {
     const modelList = signIn?.models ?? []
+    const dirty = modelDirtyOf(activeRegion)
+    const saving = modelSavingOf(activeRegion)
+    const saveError = modelErrorOf(activeRegion)
     /**
      * 活动徽标的判定时钟：**一次渲染一个时刻**。
      *
@@ -1589,7 +1620,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
               type="checkbox"
               className="dsm-qoder-sidebar-panel-check"
               checked={sidebarPanelSwitchedOn()}
-              disabled={!canWrite(scope) || saving || poolBusy || sidebarPanelBusy}
+              disabled={!canWrite(scope) || modelSavingOf(activeRegion) || poolBusy || sidebarPanelBusy}
               onChange={(event) => { void toggleSidebarPanel(event.target.checked) }}
             />
             <span className="dsm-qoder-pref-copy">
@@ -1626,7 +1657,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
         <AccountTransfer
           t={t}
           region={activeRegion}
-          accounts={doc.accounts.map(a => ({ id: a.id, accountName: a.accountName }))}
+          accounts={doc.accounts.map(a => ({ id: a.id, accountName: a.accountName, source: a.source }))}
           onChanged={() => refresh(activeRegion, true)}
         />
       </>

@@ -204,7 +204,10 @@ export async function writeSidebarPanelEnabled(
   } catch {
     delivered = false
   }
-  if (delivered && sidebarPanelEnabledOf(scope.getSnapshot().value)) return
+  // 回读必须是「等于目标值」，不能是「读到 true」：这个字段是布尔开关，目标可能是
+  // `false`；写成 `sidebarPanelEnabledOf(...)` 时关闭成功（读回 false）恒为假，
+  // 于是关掉面板一律被当失败抛出 QoderSettingsWriteError。
+  if (delivered && sidebarPanelEnabledOf(scope.getSnapshot().value) === enabled) return
   throw hostError instanceof Error
     ? hostError
     : new QoderSettingsWriteError(field, 'neither the Host save endpoint nor the settings scope persisted the value')

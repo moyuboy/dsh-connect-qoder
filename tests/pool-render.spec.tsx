@@ -673,6 +673,51 @@ describe('AccountPool render（workbuddy 单表同构）', () => {
     }
   })
 
+  it('删除确认条的键盘焦点：先落到取消，Esc / 取消后回到这一行的删除按钮', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) }) as Response))
+    const { container, unmount } = await mountPool()
+    const rows = (): Element[] =>
+      Array.from(container.querySelectorAll('.dsm-qoder-pool-row:not(.dsm-qoder-pool-row-head)'))
+    const waitFrame = async (): Promise<void> => {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    }
+    try {
+      const first = rows()[0]!
+      await act(async () => {
+        (first.querySelector('.dsm-qoder-pool-delete-btn') as HTMLButtonElement).click()
+      })
+      const confirm = first.querySelector('.dsm-qoder-pool-confirm')!
+      const cancel = Array.from(confirm.querySelectorAll('button'))
+        .find(button => button.textContent === 'row.poolDeleteCancel') as HTMLButtonElement
+      const yes = Array.from(confirm.querySelectorAll('button'))
+        .find(button => button.textContent === 'row.poolDeleteConfirmYes') as HTMLButtonElement
+      expect(document.activeElement).toBe(cancel)
+      expect(document.activeElement).not.toBe(yes)
+
+      // Esc 取消，焦点回到这一行的删除按钮。
+      await act(async () => {
+        cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      })
+      await waitFrame()
+      expect(rows()[0]!.querySelector('.dsm-qoder-pool-confirm')).toBeNull()
+      expect(document.activeElement).toBe(rows()[0]!.querySelector('.dsm-qoder-pool-delete-btn'))
+
+      // 第二行同理：归还到第二行自己的删除按钮，而不是共享 ref 的误解（第一行）。
+      const secondButton = rows()[1]!.querySelector('.dsm-qoder-pool-delete-btn') as HTMLButtonElement
+      await act(async () => { secondButton.click() })
+      const secondConfirm = rows()[1]!.querySelector('.dsm-qoder-pool-confirm')!
+      const secondCancel = Array.from(secondConfirm.querySelectorAll('button'))
+        .find(button => button.textContent === 'row.poolDeleteCancel') as HTMLButtonElement
+      expect(document.activeElement).toBe(secondCancel)
+      await act(async () => { secondCancel.click() })
+      await waitFrame()
+      expect(document.activeElement).toBe(rows()[1]!.querySelector('.dsm-qoder-pool-delete-btn'))
+      expect(document.activeElement).not.toBe(rows()[0]!.querySelector('.dsm-qoder-pool-delete-btn'))
+    } finally {
+      await unmount()
+    }
+  })
+
   it('settings/env 的账号不给删除按钮（那个 PAT 删不动，给了只会 409）', async () => {
     const withEnv = {
       ...poolFixture(),
@@ -1378,4 +1423,3 @@ describe('AccountPool 名次与可用性', () => {
     }
   })
 })
-

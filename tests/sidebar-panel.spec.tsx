@@ -27,6 +27,7 @@ import {
   sidebarPanelEnabledOf,
 } from '../src/status-paths.ts'
 import { apply } from '../src/client/index.tsx'
+import { writeSidebarPanelEnabled } from '../src/client/account-selection.ts'
 import {
   resetSidebarPanelWanted,
   setSidebarPanelWanted,
@@ -84,6 +85,30 @@ describe('sidebarPanel 的读与写', () => {
     expect(sidebarPanelEnabledOf({ [QODER_SIDEBAR_PANEL_FIELD]: body.value })).toBe(true)
     // 反过来：只写在区域槽里不算数。
     expect(sidebarPanelEnabledOf({ regions: { cn: { sidebarPanel: true } } })).toBe(false)
+  })
+
+  it('关闭开关时回读必须是「等于目标值 false」才算成功（不能要求读到 true）', async () => {
+    let stored = true
+    const writes: unknown[] = []
+    const scope = {
+      getSnapshot: () => ({ value: { sidebarPanel: stored } }),
+      set: async (field: string, value: unknown): Promise<boolean> => {
+        writes.push([field, value])
+        stored = value === true
+        return true
+      },
+    }
+    // Host 保存端点返回 404（beforeEach 的 fetch 桩），走 scope 回退路径。
+    await expect(writeSidebarPanelEnabled(scope, false)).resolves.toBeUndefined()
+    expect(writes).toEqual([['sidebarPanel', false]])
+  })
+
+  it('回读值不等于目标值（例如关闭没落地）仍要报失败', async () => {
+    const scope = {
+      getSnapshot: () => ({ value: { sidebarPanel: false } }),
+      set: async (): Promise<boolean> => true,
+    }
+    await expect(writeSidebarPanelEnabled(scope, true)).rejects.toThrow(/not persisted by the settings write/)
   })
 })
 

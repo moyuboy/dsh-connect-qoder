@@ -10,7 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { commandArgOf } from '../src/bin.ts'
+import { commandArgOf, regionArgOf } from '../src/bin.ts'
 
 describe('commandArgOf', () => {
   it('takes the command word on its own', () => {
@@ -43,5 +43,28 @@ describe('commandArgOf', () => {
       argv.filter(arg => arg !== '--json' && arg !== '--region' && ['cn', 'global'].includes(arg))[0]
     expect(legacyFilter(['doctor'])).toBeUndefined()   // 旧实现：命令词消失
     expect(commandArgOf(['doctor'])).toBe('doctor')    // 新实现：命令词保留
+  })
+})
+
+describe('regionArgOf (three-state --region)', () => {
+  it('returns all regions only when --region is not given', () => {
+    expect(regionArgOf(['logout'])).toEqual({ kind: 'all', regions: ['cn', 'global'] })
+  })
+
+  it('returns the single named region', () => {
+    expect(regionArgOf(['logout', '--region', 'cn'])).toEqual({ kind: 'one', regions: ['cn'] })
+    expect(regionArgOf(['logout', '--region', 'global'])).toEqual({ kind: 'one', regions: ['global'] })
+  })
+
+  it('rejects a missing, flag-like or unknown value instead of silently widening to all', () => {
+    for (const argv of [
+      ['logout', '--region'],
+      ['logout', '--region', ''],
+      ['logout', '--region', '--json'],
+      ['logout', '--region', 'cN'],
+      ['logout', '--region', 'bad'],
+    ]) {
+      expect(regionArgOf(argv).kind, JSON.stringify(argv)).toBe('invalid')
+    }
   })
 })

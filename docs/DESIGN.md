@@ -118,6 +118,7 @@ DSH PiAiAdapter（qoder / qoder-global 各一套）
 | 模块 | 职责 |
 |---|---|
 | `status-paths.ts` | node-free 契约中心：路由常量、DTO、区域/动作 helper |
+| `credit-rules.ts` | 积分口径唯一实现：合计 / 包桶 / 专属计入判据 / 到期哨兵过滤（宿主、web-status 与 CLI 共用，纯函数、零宿主依赖） |
 | `cosy.ts` | 协议层：自定义 Base64、`n/3` 重排、签名、RSA/AES 会话、指纹 |
 | `upstream.ts` | `exchangeJobToken` / `fetchModels` / `chatStream` / `fetchUsage` / `fetchCampaignFeed`；错误分类 |
 | `credentials.ts` | PAT 校验、`qoderAccountId`（sha256 前 16 位）、掩码 |
@@ -149,10 +150,31 @@ DSH PiAiAdapter（qoder / qoder-global 各一套）
 （可用性 → 临期积分 → 用户手排顺序 → 积分到期最近 → 积分高 → id）自动换账号。
 首字节之后绝不换账号（那会让用户看到两个人拼出来的回答）。
 
-> 「积分到期」与「套餐到期」是**两件事**（issue #31）：前者来自签到批次的
-> `validity.days`（`credit-expiry.ts`，悲观上界），进排序；后者是上游
-> `qoderUsage.expiresAt`（`planExpiresAtMs`，账号级试用/套餐），**不进排序** ——
-> 拿它当临期紧急度会让刚过试用期的号永远排在最前面，而它的分不会过期。
+> **三层到期语义**（别再混成两个）：
+>
+> - **签到批次到期**（`expiringSoon` / `nearestExpiryMs`）：上游只在签到活动里给过
+>   `validity.days`（30 天），插件按 FIFO 记下 `claimAtMs` + 数额并落盘
+>   （`$DSH_HOME/.qoder-pool.<region>.json` 的 `credits` / `windows`）；取最悲观上界，
+>   只有这一路进入 3 天临期高亮与排序（`rankPool` 的临期优先 / 到期最近）。
+> - **基础积分随套餐周期**（`baseExpiresAtMs` / `planExpiresAtMs`）：`userQuota` 自身没有
+>   有效期字段；`qoderUsage.expiresAt` 是账号级套餐 / 试用周期边界，`refreshAt` 是重置
+>   时刻。只有存在 base 包时才输出 `baseExpiresAtMs`（`expiresAt` → `refreshAt`），
+>   `planExpiresAtMs` 只取 `expiresAt`；两者都经 `usableCreditExpiryMs` 过滤 `<= 0`、
+>   非有限与 `>= 9000 年` 的哨兵（如 9999-12-31 占位），过滤后缺席即界面显示「未知」，
+>   不拿加量 / 团队 / 专属积分的时间顶替。这两个字段**不进 `expiringSoon` /
+>   `nearestExpiryMs`，也不进排序** —— 拿套餐边界当临期紧急度会让刚过周期的号永远
+>   排在最前面，而它的可花余额并不按那个时刻作废。
+> - **专属积分各自到期**（`dedicatedPackages[].expiresAtMs`）：每个专属包自带到期，
+>   同样经 `usableCreditExpiryMs` 过滤；只用于展示，不进排序。
+>
+> **合计与排序**：`creditsOf` 的 `total` = `userQuota`（基础）+ `addOnQuota`（加量）+
+> **计入合计的专属积分**（标题中/英任一含 `qwen` 的专属包计入；Qoder Bot 等只展示
+> 不计入）；团队资源包 `orgResourcePackage` 只展示且 `counted: false`。`scoreOf` 取
+> 这个 `total`，所以调整计入规则时排序自动同口径。没有基础积分时不输出
+> `baseExpiresAtMs`；空数据时 `creditsOf({})` 仍为 `total: 0`，而 CLI 的
+> `creditsTotal({})` 为 `undefined`（`status` 不打印 credits 行）。积分规则统一在
+> `credit-rules.ts` 实现，宿主、`web-status` 与 CLI 共用。
+>
 > 签到批次与当日窗口时刻都落在同一个池文件里（`credits` / `windows` 两键），
 > 所以进程重启不会让「30 天后作废」与「约 N 小时后解禁」一起丢失（issue #32）。
 

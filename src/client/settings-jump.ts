@@ -62,8 +62,9 @@
  * 本插件页，所以不能删。它现在是**第二选择**，这意味着它已知的弱点（导航行按本地化
  * 标签匹配，我们没出过的语种匹配不上）再也不会影响有座位的宿主。
  *
- *   1. 点外壳的设置触发器（`aria-haspopup="dialog"` + `aria-expanded`）—— 除非面板
- *      已经开着，那时再点会把它关掉，跳转变成「消失」；
+ *   1. 点外壳的设置触发器（`aria-haspopup="dialog"` + `aria-expanded`，并用
+ *      `aria-keyshortcuts` 收窄；0.3 起同形按钮不止一颗）—— 除非面板已经开着，
+ *      那时再点会把它关掉，跳转变成「消失」；
  *   2. 等面板挂上（它按需渲染到 body）；
  *   3. 按**标签**找到本插件那一行并点它。
  *
@@ -88,6 +89,14 @@ const SETTINGS_PANEL_SELECTOR = '[data-shortcut-modal="settings"]'
 
 /** 侧边栏那颗设置触发器：对话框语义 + 展开状态。 */
 const TRIGGER_SELECTOR = 'button[aria-haspopup="dialog"][aria-expanded]'
+
+/**
+ * 真正的设置触发器还带 `aria-keyshortcuts`（DSH 0.3 的 `SettingsRoot.tsx` 同时
+ * 写 `aria-label` 与它）。0.3 里 `aria-haspopup="dialog"` 的按钮有一堆同形的
+ * （上下文用量、统计胶囊、审批警告、插件市场……），裸形状会点到别人；先按快捷键
+ * 收窄，取不到再退回裸形状（老宿主 / 未配置快捷键时仍能用）。
+ */
+const TRIGGER_SHORTCUT_SELECTOR = 'button[aria-haspopup="dialog"][aria-expanded][aria-keyshortcuts]'
 
 /** 外壳发布设置状态句柄的那个槽位。 */
 const SETTINGS_SLOT = 'sidebar.settings'
@@ -256,7 +265,10 @@ export function openQoderSettingsSection(options: SettingsJumpOptions): boolean 
     // 触发器会把面板关掉，所以只有面板确实不在时才驱动触发器。
     const existing = doc.querySelector(SETTINGS_PANEL_SELECTOR)
     if (existing === null) {
-      const triggers = Array.from(doc.querySelectorAll<HTMLButtonElement>(TRIGGER_SELECTOR))
+      const withShortcut = Array.from(doc.querySelectorAll<HTMLButtonElement>(TRIGGER_SHORTCUT_SELECTOR))
+      const triggers = withShortcut.length > 0
+        ? withShortcut
+        : Array.from(doc.querySelectorAll<HTMLButtonElement>(TRIGGER_SELECTOR))
       const collapsed = triggers.find(button => button.getAttribute('aria-expanded') !== 'true')
       // 没有触发器 = 这台宿主没有设置面板（或侧边栏收起了）。不猜：直接走退路，
       // 而不是留一颗点了没反应的按钮。

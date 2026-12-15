@@ -30,8 +30,12 @@ import { BusyOverlay } from './BusyOverlay.tsx'
 export interface AccountTransferProps {
   t: Translate
   region: QoderWebRegion
-  /** The region's accounts (id + name), token-free, from the usage snapshot. */
-  accounts: readonly { id: string, accountName: string }[]
+  /**
+   * The region's accounts (id + name + source), token-free, from the usage snapshot.
+   * 只有 `source === 'vault'` 的账号可导出：settings/env 来源的 PAT 由别处管理，
+   * 宿主导出路由只读 vault，列进来会勾中一个必然导不出的号。
+   */
+  accounts: readonly { id: string, accountName: string, source?: string }[]
   /**
    * Called after an import actually added something, so the CARD can re-read
    * its snapshot.
@@ -109,25 +113,33 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
     return parsed
   }
 
+  const vaultAccounts = accounts.filter(account => account.source === 'vault')
+
   const runExport = async (): Promise<void> => {
     setPhase({ kind: 'exporting' })
     try {
-      const answer = await transferPost('export', {}) as { accounts: QoderTransferRecord[] }
-      if (!mounted.current) return
-      if (selected.size === 0 || answer.accounts.length === 0) {
+      const accountIds = [...selected]
+      if (accountIds.length === 0) {
         setPhase({ kind: 'error', message: t('row.transferError', { message: 'no selection' }) })
         return
       }
-      // The export records and the usage-snapshot accounts share no stable id,
-      // so match records to the selection by whichever identifying field lines
-      // up (uid / nickname / email against the account id or name). A selected
-      // account with no matching record is skipped rather than emitted empty.
-      const wanted = new Set([...selected])
-      const projected: QoderTransferRecord[] = answer.accounts.filter(record =>
-        wanted.has(record.uid ?? '') || wanted.has(record.nickname ?? '') || wanted.has(record.email ?? ''))
+      // 只把选中的账号 id 交给宿主筛：此前先把整区凭据拉到浏览器再本地过滤，
+      // 且过滤为空时退回全量，会把未选中的明文 PAT 一并交出去。范围绝不允许放大。
+      const answer = await transferPost('export', { accountIds }) as { accounts?: QoderTransferRecord[] }
+      if (!mounted.current) return
+      const records = Array.isArray(answer.accounts) ? answer.accounts : []
+      if (records.length !== accountIds.length) {
+        setPhase({
+          kind: 'error',
+          message: t('row.transferError', {
+            message: `host returned ${String(records.length)} of ${String(accountIds.length)} selected accounts`,
+          }),
+        })
+        return
+      }
       const fileName = exportFileName()
-      downloadJson(fileName, projected.length > 0 ? projected : answer.accounts)
-      setPhase({ kind: 'done', message: t('row.transferExported', { count: projected.length > 0 ? projected.length : answer.accounts.length, fileName }) })
+      downloadJson(fileName, records)
+      setPhase({ kind: 'done', message: t('row.transferExported', { count: records.length, fileName }) })
     } catch (error) {
       if (!mounted.current) return
       setPhase({ kind: 'error', message: t('row.transferError', { message: String((error as Error)?.message ?? error) }) })
@@ -191,7 +203,7 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
       {/* 名字落在这个按钮组上：工具区用 display:contents 把两条 bar 塌陷成一行，
           <section> 的名字在部分浏览器里会随之从无障碍树消失。 */}
       <div className="dsm-qoder-bar-actions" role="group" aria-label={t('row.transferTitle')}>
-        <button type="button" className="dsm-btn dsm-btn-outline" disabled={accounts.length === 0} onClick={() => { closeDialog(); setDialog('export'); setPhase({ kind: 'idle' }) }}>
+        <button type="button" className="dsm-btn dsm-btn-outline" disabled={vaultAccounts.length === 0} onClick={() => { closeDialog(); setDialog('export'); setPhase({ kind: 'idle' }) }}>
           {t('row.transferExport')}
         </button>
         <button type="button" className="dsm-btn dsm-btn-outline" onClick={() => { closeDialog(); setDialog('import'); setPhase({ kind: 'idle' }) }}>
@@ -201,9 +213,9 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
 
       {dialog === 'export' ? (
         <div className="dsm-qoder-transfer-dialog" role="dialog" aria-label={t('row.transferExport')}>
-          <p>{t('row.transferExportPick', { total: accounts.length })}</p>
+          <p>{t('row.transferExportPick', { total: vaultAccounts.length })}</p>
           <ul className="dsm-qoder-transfer-list">
-            {accounts.map(account => (
+            {vaultAccounts.map(account => (
               <li key={account.id}>
                 <label>
                   <input

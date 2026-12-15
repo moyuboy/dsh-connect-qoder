@@ -765,8 +765,11 @@ describe('页头控件的 CSS 契约', () => {
     expect(refresh).not.toContain('background:rgba')
     // 文字用次级色。
     expect(refresh).toContain('color:var(--dsw-alias-label-secondary')
-    // 设置那颗有底色（品牌色 10%）。
-    expect(ruleOf('dsm-qoder-composer-panel-settings')).toContain('background:rgba(86,134,254,.10)')
+    // 设置那颗有底色（强调色 10%），且用宿主主题变量而不是写死 RGB。
+    const settings = ruleOf('dsm-qoder-composer-panel-settings')
+    expect(settings).toContain('background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 10%,transparent)')
+    expect(settings).toContain('color:var(--dsw-alias-state-business-primary')
+    expect(settings).not.toContain('--dsw-alias-brand-primary')
   })
 
   it('右对齐由**外壳**负责，不是按钮自己', () => {
@@ -829,8 +832,8 @@ describe('面板表格不会被长文案撑开（issue #34）', () => {
 
   it('「积分」列定宽，且超长时截断而不是画到浮层外', () => {
     const cells = rulesMentioning('dsm-qoder-composer-panel-num').join(';')
-    // 96px：数字本身 64px 就够，多出来的是「组成」那一行（2026-12-04）。
-    expect(cells).toContain('width:96px')
+    // 两列总额形态没有「组成」常驻行，积分列回到 64px 定宽。
+    expect(cells).toContain('width:64px')
     // 兜底：真出现十位数余额时截断成省略号，别溢出去。
     expect(cells).toContain('overflow:hidden')
     expect(cells).toContain('text-overflow:ellipsis')
@@ -848,23 +851,27 @@ describe('面板表格不会被长文案撑开（issue #34）', () => {
     expect(rule, '表头没有独立指名 th 的右对齐规则').toBeDefined()
   })
 
-  it('专属积分那一列有定宽与截断兜底（issue #38，与「积分」列同一套判据）', () => {
-    // 加列这件事本身会把 issue #34 的修复重新打开一次：`table-layout:fixed` 之后
-    // 列宽只认声明，新加的那一列如果没写宽度，它会与账号列平分剩下的像素 ——
-    // 一个永远只有四位数的数字换掉半格账号名。
-    const cells = rulesMentioning('dsm-qoder-composer-panel-dedicated').join(';')
-    expect(cells, '专属列没定宽').toContain('width:72px')
-    // 表头是上游的话（「QBot 专属积分」7 个字），11px 下 56px 放不住 —— 2026-12-04
-    // 用户实拍截成「QBot 专…」。所以表头比正文小一档：72px + 10px 才装得下。
-    expect(cells, '表头没降字号').toContain('font-size:10px')
-    // 它没有单独再写 overflow/ellipsis：那三条由面板数字格那条规则统一给
-    // （两个类名总在同一格子上），重复声明只会让两处宽度打架。
-    const num = rulesMentioning('dsm-qoder-composer-panel-num').join(';')
-    expect(num).toContain('overflow:hidden')
-    expect(num).toContain('text-overflow:ellipsis')
-    // 浮层加宽那一条必须存在，否则多一列时账号名被压扁（72px 正好是这一列的预算）。
-    const wide = rulesMentioning('dsm-qoder-composer-panel-wide').join(';')
-    expect(wide, '没有加宽浮层').toContain('352px')
+  it('两列总额形态：不再有专属列/组成行/加宽浮层样式；面板有高度上限与焦点令牌', () => {
+    // 旧的专属积分列、组成行、加宽浮层都是被本地最终口径移除的 UI，样式表里也不该留。
+    expect(QODER_COMPOSER_CSS).not.toContain('dsm-qoder-composer-panel-dedicated')
+    expect(QODER_COMPOSER_CSS).not.toContain('dsm-qoder-composer-panel-composition')
+    expect(QODER_COMPOSER_CSS).not.toContain('dsm-qoder-composer-panel-wide')
+    // 面板宽度回到两列的 260px，且账号多时能滚、有视口高度上限（避免整块被推出视口）。
+    const panel = rulesMentioning('dsm-qoder-composer-panel')
+      .find(body => body.includes('position:fixed')) ?? ''
+    expect(panel).toContain('width:min(260px,calc(100vw - 24px))')
+    expect(panel).toContain('max-height:calc(100dvh - 12px - max(12px,var(--dsh-frame-overlay-top,12px)))')
+    expect(panel).toContain('overflow-y:auto')
+    // 触发器的内层文本 span 负责省略号（max-width 132px 在 trigger 上）。
+    const trigger = rulesMentioning('dsm-qoder-composer-credits-trigger').join(';')
+    expect(trigger).toContain('max-width:132px')
+    const text = rulesMentioning('dsm-qoder-composer-credits-text').join(';')
+    expect(text).toContain('text-overflow:ellipsis')
+    expect(text).toContain('overflow:hidden')
+    // 焦点环走宿主令牌，强调色走 state-business-primary（不是已变墨色的 brand-primary）。
+    expect(QODER_COMPOSER_CSS).toContain('var(--dsw-focus-ring-width,2px)')
+    expect(QODER_COMPOSER_CSS).toContain('var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe))')
+    expect(QODER_COMPOSER_CSS).not.toContain('--dsw-alias-brand-primary')
   })
 
   it('状态文案可以折行 —— 它继承的 nowrap 正是根因', () => {

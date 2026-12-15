@@ -578,19 +578,19 @@ describe('Qoder shim pool failover', () => {
     expect(calls.length).toBe(1)
   })
 
-  it('says the same thing only once across an agent round (hasAnnouncedFailover)', async () => {
+  it('says the same thing only once across an agent round (shouldAnnounceFailoverOnce)', async () => {
     const seen = new Map<string, number>()
     const shim = await poolShim({
       upstream: stubUpstream({ 'pt-a': 'quota-exhausted' }),
       failoverAccount: async tried => (tried.includes('acc-b') ? undefined : accountB),
       failoverNotice: (from, _to, kind) =>
         failoverNoticeText({ accountName: from.accountName, accountId: from.accountId }, kind),
-      // 与 src/index.ts 的 shouldAnnounceFailoverOnce 同一语义：第一次允许，之后同键拒绝。
-      hasAnnouncedFailover: (from, to, kind) => {
+      // 与 src/index.ts 的 shouldAnnounceFailoverOnce 同一语义：正向真值，第一次允许并登记，之后同键拒绝。
+      shouldAnnounceFailoverOnce: (from: { accountId: string }, to: { accountId: string }, kind: string) => {
         const key = `${from.accountId}|${to.accountId}|${kind}`
-        if (seen.has(key)) return true
+        if (seen.has(key)) return false
         seen.set(key, 0)
-        return false
+        return true
       },
     })
     const countNotices = async (): Promise<number> => {
@@ -645,7 +645,7 @@ describe('Qoder shim pool failover', () => {
       },
       failoverNotice: (from, _to, kind) =>
         failoverNoticeText({ accountName: from.accountName, accountId: from.accountId }, kind),
-      // 刻意**不提供** hasAnnouncedFailover：本用例只钉「不同的换号事实仍会播报」，
+    // 刻意**不提供** shouldAnnounceFailoverOnce：本用例只钉「不同的换号事实仍会播报」，
       // 去重逻辑本身由 src/index.ts 的 shouldAnnounceFailoverOnce 单测覆盖。
     })
     const first = await (await chat(shim, {})).text()

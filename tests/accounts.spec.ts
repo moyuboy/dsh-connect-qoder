@@ -12,7 +12,7 @@
  * credentialFor() 按 id 取 PAT 且不改选中、以及 0600 文件权限。
  */
 
-import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -99,6 +99,64 @@ describe('vaultAccounts', () => {
     const accounts = await store().vaultAccounts()
     expect(accounts).toHaveLength(1)
     expect(accounts[0]?.accountName).toBe('Alpha')
+  })
+})
+
+describe('write-path strict read (must never overwrite an unreadable vault)', () => {
+  it('initializes a missing vault (ENOENT is the only "empty" answer)', async () => {
+    const added = await store().add('pt-demo-aaaa', 'Alpha')
+    expect(added.id).toBe(qoderAccountId('pt-demo-aaaa'))
+    expect(await store().vaultAccounts()).toHaveLength(1)
+  })
+
+  it('refuses to rewrite a corrupt JSON vault and leaves every byte untouched', async () => {
+    const path = qoderAccountsPath('cn')
+    const original = '{ not json'
+    await writeFile(path, original, 'utf8')
+    await expect(store().add('pt-demo-bbbb', 'Beta')).rejects.toThrow(/not valid JSON/u)
+    expect(await readFile(path, 'utf8')).toBe(original)
+    // 宽松读路径不受影响：读仍返回空，不抛错。
+    expect(await store().vaultAccounts()).toEqual([])
+    // 错误文本不能带出 PAT 或文件正文。
+    const failure = await store().add('pt-demo-cccc', 'Gamma').then(
+      () => undefined,
+      (error: unknown) => String(error),
+    )
+    expect(failure).toBeDefined()
+    expect(failure).not.toContain('pt-demo-cccc')
+    expect(failure).not.toContain('{ not json')
+  })
+
+  it('refuses to rewrite a vault with an unknown format version', async () => {
+    const path = qoderAccountsPath('cn')
+    const original = JSON.stringify({ version: 99, accounts: [] })
+    await writeFile(path, original, 'utf8')
+    await expect(store().remove('pat-0123456789abcdef')).rejects.toThrow(/format version 99/u)
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+
+  it('refuses to rewrite a vault when accounts is not an array', async () => {
+    const path = qoderAccountsPath('cn')
+    const original = JSON.stringify({ version: 1, accounts: {} })
+    await writeFile(path, original, 'utf8')
+    await expect(store().rename('pat-0123456789abcdef', 'Renamed')).rejects.toThrow(/accounts array/u)
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+
+  it('refuses to rewrite when any stored entry is unusable (no silent row deletion)', async () => {
+    const path = qoderAccountsPath('cn')
+    const original = JSON.stringify({
+      version: 1,
+      accounts: [
+        { id: 'pat-0123456789abcdef', pat: 'pt-demo-dddd', accountName: 'Alpha', addedAtMs: 1 },
+        { id: '', pat: 'pt-demo-eeee', accountName: 'Broken', addedAtMs: 1 },
+      ],
+    })
+    await writeFile(path, original, 'utf8')
+    await expect(store().add('pt-demo-ffff', 'Beta')).rejects.toThrow(/unusable account entry/u)
+    expect(await readFile(path, 'utf8')).toBe(original)
+    // 读路径仍按宽松语义丢弃坏行、保留好行。
+    expect(await store().vaultAccounts()).toHaveLength(1)
   })
 })
 

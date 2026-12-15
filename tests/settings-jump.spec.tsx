@@ -104,6 +104,42 @@ describe('openQoderSettingsSection', () => {
     expect(harness.rowClicks).toBe(1)
   })
 
+  it('同形按钮不止一颗时，用 aria-keyshortcuts 收窄到设置触发器', () => {
+    const doc = document.implementation.createHTMLDocument('shell')
+    let decoyClicks = 0
+    let triggerClicks = 0
+    let rowClicks = 0
+    const panel = doc.createElement('div')
+    panel.setAttribute('data-shortcut-modal', 'settings')
+    const row = doc.createElement('button')
+    row.textContent = 'Qoder'
+    row.addEventListener('click', () => { rowClicks += 1 })
+    panel.append(row)
+
+    const decoy = doc.createElement('button')
+    decoy.setAttribute('aria-haspopup', 'dialog')
+    decoy.setAttribute('aria-expanded', 'false')
+    decoy.addEventListener('click', () => { decoyClicks += 1 })
+    doc.body.append(decoy)
+
+    const trigger = doc.createElement('button')
+    trigger.setAttribute('aria-haspopup', 'dialog')
+    trigger.setAttribute('aria-expanded', 'false')
+    trigger.setAttribute('aria-keyshortcuts', 'Control+,')
+    trigger.addEventListener('click', () => {
+      triggerClicks += 1
+      doc.body.append(panel)
+      trigger.setAttribute('aria-expanded', 'true')
+    })
+    doc.body.append(trigger)
+
+    const ok = openQoderSettingsSection({ doc, label: () => 'Qoder', schedule: immediate })
+    expect(ok).toBe(true)
+    expect(decoyClicks).toBe(0)
+    expect(triggerClicks).toBe(1)
+    expect(rowClicks).toBe(1)
+  })
+
   it('导航行晚一帧渲染时重试能接上（不是一次失手就放弃）', () => {
     const harness = mountShell({})
     let frame = 0

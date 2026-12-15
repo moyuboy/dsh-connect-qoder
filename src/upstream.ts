@@ -387,7 +387,8 @@ export interface QoderUpstreamModel {
  *  - 它有 `remaining` / `total`，能直接填读数；
  *  - 它有 `status`，`QUOTA_DETAIL_STATUS_ACTIVE` 以外的不该算。
  *
- * ⚠️ 国内版实测 `qoderUsage` 里**没有**这个键，所以这一整块天然只在国际版出现。
+ * 2026-12-13 实测 CN 也会下发这个键（例如 `Qoder Bot 专属积分`、`Qwen 专属积分`），
+ * 不再只出现在国际版；缺席仍表示这个账号没有（或这次上游没给）。
  */
 export interface QoderDedicatedPackage {
   /** 上游的包 id（同一次报文内唯一；界面用它做 React key）。 */
@@ -414,12 +415,22 @@ export interface QoderDedicatedPackage {
 export interface QoderUsage {
   userType?: string | undefined
   expiresAt?: number | undefined
+  /**
+   * 「这一周期什么时候刷新」，与 {@link QoderUsage.expiresAt} 同级。
+   *
+   * 实测（2026-12-13，CN，`personal_standard`）：两者相等且可能是
+   * `253402214400000`（9999-12-31 的哨兵，等于没有到期）。`userQuota` 自身
+   * 没有有效期字段，基础积分随套餐周期走，`baseCreditExpiresAtMs` 取
+   * `expiresAt` → `refreshAt`；哨兵/非正/非有限值由上层过滤。
+   */
+  refreshAt?: number | undefined
   upgradeUrl?: string | undefined
-  userQuota?: { total?: number | undefined; used?: number | undefined; remaining?: number | undefined; percentage?: number | undefined } | undefined
-  addOnQuota?: { total?: number | undefined; used?: number | undefined; remaining?: number | undefined; percentage?: number | undefined; detailUrl?: string | undefined } | undefined
+  userQuota?: { total?: number | undefined; used?: number | undefined; remaining?: number | undefined; percentage?: number | undefined; unit?: string | undefined } | undefined
+  addOnQuota?: { total?: number | undefined; used?: number | undefined; remaining?: number | undefined; percentage?: number | undefined; detailUrl?: string | undefined; unit?: string | undefined } | undefined
   orgResourcePackage?: { used?: number | undefined; cap?: number | undefined; remaining?: number | undefined; percentage?: number | undefined; available?: boolean | undefined } | undefined
   /**
-   * 专属积分包（issue #38）。**只有国际版下发**；国内版实测没有这个键。
+   * 专属积分包（issue #38）。2026-12-13 实测 CN 也会下发（`Qoder Bot 专属积分`、
+   * `Qwen 专属积分`等）；缺席 = 这个账号没有（或上游这次没给）。
    *
    * 缺席 = 这个账号没有（或上游这次没给），不是「读失败」——两者的处理不同：
    * 前者界面不画那一列，后者与「积分读不出来」同路。
@@ -1459,11 +1470,16 @@ export function parseUsage(data: Record<string, unknown>): QoderUsage | undefine
   const qoderUsage = data.qoderUsage as Record<string, unknown> | undefined
   const source = qoderUsage ?? data
   const userQuota = readBucket(source.userQuota)
-  const addOn = source.addOnQuota as Record<string, unknown> | undefined
-  const org = source.orgResourcePackage as Record<string, unknown> | undefined
+  const addOn = source.addOnQuota !== null && typeof source.addOnQuota === 'object'
+    ? source.addOnQuota as Record<string, unknown>
+    : undefined
+  const org = source.orgResourcePackage !== null && typeof source.orgResourcePackage === 'object'
+    ? source.orgResourcePackage as Record<string, unknown>
+    : undefined
   const out: QoderUsage = {
     userType: typeof source.userType === 'string' ? source.userType : undefined,
-    expiresAt: typeof source.expiresAt === 'number' ? source.expiresAt : undefined,
+    expiresAt: finiteNumber(source.expiresAt),
+    refreshAt: finiteNumber(source.refreshAt),
     upgradeUrl: typeof source.upgradeUrl === 'string' ? source.upgradeUrl : undefined,
     isQuotaExceeded: source.isQuotaExceeded === true,
   }
@@ -1475,9 +1491,13 @@ export function parseUsage(data: Record<string, unknown>): QoderUsage | undefine
     }
   }
   if (org) {
+    // `available` 保留布尔三态：缺席不写键，消费端按 `available !== false`
+    // 展示（与 readDedicatedPackages 的"字段缺席不构成停用证据"同一约定）。
+    const available = org.available === true ? true : (org.available === false ? false : undefined)
     out.orgResourcePackage = {
-      used: num(org.used), cap: num(org.cap), remaining: num(org.remaining),
-      percentage: num(org.percentage), available: org.available === true,
+      used: finiteNumber(org.used), cap: finiteNumber(org.cap), remaining: finiteNumber(org.remaining),
+      percentage: finiteNumber(org.percentage),
+      ...(available === undefined ? {} : { available }),
     }
   }
   const dedicated = readDedicatedPackages(source.dedicatedResourcePackages)
@@ -1580,12 +1600,22 @@ function textOf(value: unknown): string | undefined {
   return trimmed === '' ? undefined : trimmed
 }
 
-function readBucket(value: unknown): { total?: number | undefined; used?: number | undefined; remaining?: number | undefined; percentage?: number | undefined } | undefined {
+function readBucket(value: unknown): { total?: number | undefined; used?: number | undefined; remaining?: number | undefined; percentage?: number | undefined; unit?: string | undefined } | undefined {
   if (!value || typeof value !== 'object') return undefined
   const v = value as Record<string, unknown>
+  const unit = textOf(v['unit'])
   return {
-    total: num(v.total), used: num(v.used), remaining: num(v.remaining), percentage: num(v.percentage),
+    total: finiteNumber(v['total']), used: finiteNumber(v['used']), remaining: finiteNumber(v['remaining']), percentage: finiteNumber(v['percentage']),
+    ...(unit === undefined ? {} : { unit }),
   }
+}
+
+/**
+ * 只接受有限数字；`NaN` / `Infinity` / 其它类型一律视为缺席（不折成 0）。
+ * 哨兵（如 `253402214400000`）在此保留，交由 `creditsOf` 按领域规则过滤。
+ */
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 function num(v: unknown): number | undefined {

@@ -27,7 +27,7 @@ import z from '@deepseek-ai/schemastery'
 import type { AdapterRegistrationHandle, DirectoryRegistrationHandle } from '@deepseek-ai/dsh-llm'
 import { QoderUpstreamClient } from './upstream.ts'
 import { failoverNoticeText, queuedFailoverNoticeText, upstreamDownFailoverNoticeText } from './failover-notice.ts'
-import type { QoderUsage, QoderChatDelta, QoderRegion, QoderUpstreamError, UpstreamErrorKind, QoderCampaignFeed, QoderDedicatedPackage } from './upstream.ts'
+import type { QoderUsage, QoderChatDelta, QoderRegion, QoderUpstreamError, UpstreamErrorKind, QoderCampaignFeed } from './upstream.ts'
 import { isQoderUpstreamError } from './upstream.ts'
 import type { QoderModelInfo } from './catalog.ts'
 import { QoderCatalog, fallbackModelInfo, deriveCatalog, initialEnabledKeys, parseUpstreamModel, applyContextBudgets, modelDisplayName, withoutRouters, withoutAbstractModels, withoutForeignRegionModels, mapContextTier, mapContextTiers, migrateContextBudgets } from './catalog.ts'
@@ -38,7 +38,8 @@ import { imageDefaultFor } from './native-modality.ts'
 import { createQoderShim, type QoderShim, type QoderServingAccount } from './shim.ts'
 import { createQoderAdapter, type QoderAdapter, QODER_PROVIDERS, QODER_PROVIDER_DISPLAY_NAMES, regionOfProvider } from './adapter.ts'
 import type { RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
-import { probeModel, probeUserMessage, redactUpstreamText, type QoderProbeClient, type QoderProbeError } from './probe.ts'
+import { mergePoolProbesInto, probeModel, probeUserMessage, recoveriesOf, redactUpstreamText, type QoderProbeClient, type QoderProbeError } from './probe.ts'
+import { creditsOf } from './credit-rules.ts'
 import {
   registerQoderWebRoutes,
   QoderNoCredentialError,
@@ -63,7 +64,6 @@ import {
   type QoderWebPoolTestRow,
   type QoderWebPoolCheckinRow,
   type QoderWebCredits,
-  type QoderWebCreditPackage,
   type QoderWebAccountCredit,
   type QoderWebDedicatedPackage,
   type QoderWebRecovery,
@@ -114,6 +114,7 @@ import {
 
 export { QODER_CONNECT_VERSION }
 export { QODER_GITHUB_URL }
+export { creditsOf } from './credit-rules.ts'
 
 // ---------------------------------------------------------------------------
 // 标识与注入
@@ -849,130 +850,16 @@ function configuredModels(
 }
 
 /**
- * 把一次用量解析成卡片可渲染的积分包。
+ * 专属积分列表（新形状，`remain` / `size` / `counted`）。
  *
- * ⚠️ **上游那个 `expiresAt` 不是积分包的到期**（issue #31 的主问题）：它是
- * `qoderUsage` 的同级字段，等于 `userId`（UUIDv7）前 48 bit + 14 天 ——
- * **账号级套餐 / 试用**的到期。`userQuota` / `addOnQuota` 自己都不带到期字段。
- * 此前它被挂到 `addon` 包上，于是「试用期到期」被显示成「积分包到期」，池排序
- * 也拿它当积分紧急度。现在它单独出 `planExpiresAtMs`，与积分彻底分开。
+ * 口径与 `credit-rules.ts` 的 `creditsOf` 完全一致：Qwen 系专属积分计入合计、
+ * 其余只展示（`counted: false`）；不再像旧版那样把 QBot 包整个从列表里隐藏 ——
+ * 它在界面里单独一行并标「不计入合计」，而不是从读数里消失。
  *
- * 积分本身的到期只可能来自**签到批次**（上游 `validity.days` 只在活动里给过），
- * 那一路见 `credit-expiry.ts`。
- */
-export function creditsOf(usage: QoderUsage): QoderWebCredits {
-  const packages: QoderWebCreditPackage[] = []
-  let total = 0
-
-  const add = (packageName: string, remaining: number, size: number): void => {
-    if (size <= 0) return
-    total += remaining
-    packages.push({ packageName, remain: remaining, size })
-  }
-
-  const userQuota = usage.userQuota
-  if (userQuota !== undefined && typeof userQuota.total === 'number') {
-    add('base', Math.max(userQuota.total - (userQuota.used ?? 0), 0), userQuota.total)
-  }
-  const addOnQuota = usage.addOnQuota
-  if (addOnQuota !== undefined && typeof addOnQuota.total === 'number') {
-    add('addon', Math.max(addOnQuota.total - (addOnQuota.used ?? 0), 0), addOnQuota.total)
-  }
-  const org = usage.orgResourcePackage
-  if (org !== undefined && typeof org.cap === 'number') {
-    add('org', Math.max(org.cap - (org.used ?? 0), 0), org.cap)
-  }
-
-  return {
-    total,
-    packages,
-    // 上游的 usage 报文不带「哪批积分何时过期」，所以这两项在这里恒为「不知道」，
-    // 由读了签到批次的调用方覆盖（`creditsWithExpiry`）。
-    expiringSoon: 0,
-    ...(usage.expiresAt === undefined ? {} : { planExpiresAtMs: usage.expiresAt }),
-  }
-}
-
-/**
- * 把专属积分包映射进面板那一列的 DTO（issue #38）。
- *
- * **不并进 `total`。** 这是这一条最容易做错的地方：专属包是「选了某个模型才
- * 优先抵扣」的一笔钱（上游原文：在模型选择器中选择 Sonus 模型时优先抵扣该
- * 积分），与「普通积分」是**两个池子**。把它们相加会让胶囊显示一个用户花不掉
- * 的数字 —— 不选那只模型，这笔钱一分都动不了。所以它单独一列，普通积分那一列
- * 一个字都不变。
- *
- * 只留 `remaining > 0` 的（issue #38 的原话：「且 remaining > 0 时才多出这一
- * 列」）：一个用光的专属包留在读数里，用户会以为那笔钱还在。`remaining` 缺席
- * 的行**保留**（那是「上游没报」，不是「用完了」），界面画成「—」。
+ * 保留这个导出名只为兼容既有调用方；新代码直接读 `creditsOf(usage).dedicatedPackages`。
  */
 export function dedicatedPackagesOf(usage: QoderUsage): QoderWebDedicatedPackage[] {
-  const out: QoderWebDedicatedPackage[] = []
-  for (const [index, entry] of (usage.dedicatedResourcePackages ?? []).entries()) {
-    if (entry.remaining !== undefined && entry.remaining <= 0) continue
-    // QBot 活动包不上面板（2026-12-04 用户口径：「QBot 部分积分没必要显示」）。
-    // 这一批（1000 点 / 账号，2026-12-02–12-17）**本客户端一分都花不出去**：官方口径
-    // 是只抵 QBot 在云端执行的任务，任务委派回 Qoder 客户端时改扣普通积分。挂在
-    // 「专属积分」那一列只会让人把它当成可花的余额，而这笔钱在这里永远花不掉。
-    if (isQbotOnlyPackage(entry)) continue
-    // 上游实测恒有 id；缺席时退回位置索引，只为让 React key 在同一份报文内稳定。
-    out.push({
-      id: entry.id === '' ? `dedicated-${index}` : entry.id,
-      ...entry.title === undefined ? {} : { title: prunedLabel(entry.title) },
-      ...entry.description === undefined ? {} : { description: prunedLabel(entry.description) },
-      ...entry.remaining === undefined ? {} : { remaining: entry.remaining },
-      ...entry.total === undefined ? {} : { total: entry.total },
-      ...entry.expiresAtMs === undefined ? {} : { expiresAtMs: entry.expiresAtMs },
-    })
-  }
-  return out
-}
-
-/**
- * 这笔专属积分是不是「只抵 QBot 云端任务」的那一批 —— 是就整个不上界面。
- *
- * 判据只用**上游自己给的文案**（标题与说明，两种语言都看），不认包 id / name：
- * 活动包的形状（`act-20261201-362`）是上游实现细节，换一期活动就变；而「QBot」
- * 这个词才是契约 —— 将来 QBot 积分变成常态发放，这条规则照样成立。
- *
- * 为什么值得一条单独的规则而不是「所有专属积分都不显示」：SOTA / Sonus 那类包
- * 是**在本客户端里**选到对应模型就会抵扣的真钱，不看它才是丢信息（issue #38）。
- *
- * 2026-12-14：上游把文案从「QBot 专属积分」改成「Qoder Bot 专属积分」。只比对
- * 连写的 `/qbot/i` 会漏掉后者（`Qoder Bot` 中间有空格），那一列于是又冒出来。
- * 所以先把标签压成「小写 + 只留字母数字」再比对：`Qoder Bot` / `QoderBot` /
- * `Qoder-Bot` 压完都是 `qoderbot`，空格的写法上游怎么换都不影响。
- */
-function isQbotOnlyPackage(entry: QoderDedicatedPackage): boolean {
-  const labels = [entry.title?.zh, entry.title?.en, entry.description?.zh, entry.description?.en]
-  return labels.some(label => label !== undefined && QBOT_LABEL.test(normalizedLabel(label)))
-}
-
-/** 标签压成「小写、只留 ASCII 字母数字」：连写匹配的前提，见 `isQbotOnlyPackage`。 */
-function normalizedLabel(label: string): string {
-  return label.toLowerCase().replace(/[^a-z0-9]/g, '')
-}
-
-/** 上游对这批包用过的两种写法。只认这两个词，其他专属包（SOTA / Qwen / Sonus）不受影响。 */
-const QBOT_LABEL = /qoderbot|qbot/
-
-/** 去掉空字符串那一侧，只留下真正有文案的语言。 */
-function prunedLabel(label: { zh?: string | undefined, en?: string | undefined }): { zh?: string, en?: string } {
-  return {
-    ...label.zh === undefined ? {} : { zh: label.zh },
-    ...label.en === undefined ? {} : { en: label.en },
-  }
-}
-
-/**
- * 只在**真有专属包**时才往 DTO 上挂 `dedicated`。
- *
- * 空数组不是「没有专属包」的另一种写法，而是一个会让面板多画一列空列的坑：
- * 国内版恒缺席这个字段，若这里写 `dedicated: []`，那一列的判据就得从
- * 「字段在不在」变成「数组长不长」，两条判据迟早分叉。缺席就是缺席。
- */
-function withDedicated(packages: QoderWebDedicatedPackage[]): { dedicated?: QoderWebDedicatedPackage[] } {
-  return packages.length === 0 ? {} : { dedicated: packages }
+  return [...(creditsOf(usage).dedicatedPackages ?? [])]
 }
 
 /**
@@ -1051,6 +938,11 @@ export function apply(ctx: Context, config: Config): void {
      * `refreshError` 覆盖层，卡片据此说「刷新失败了，显示的是上次数据」。
      */
     staleError?: string
+    /** 这份读数归属于哪个账号与哪一组选择身份。 */
+    accountId: string
+    selectionId: string
+    sourcesKey: string
+    generation: number
   }>> = {}
   const registration: Record<QoderRegion, { adapter?: AdapterRegistrationHandle, directory?: DirectoryRegistrationHandle }> = { cn: {}, global: {} }
   /**
@@ -1106,21 +998,41 @@ export function apply(ctx: Context, config: Config): void {
    * 两个动作共用一把锁，所以不需要区分并发；批次结束即清空——完整结果本来就在
    * 响应里，这个槽位只服务「在飞期间」。
    */
-  const poolBatches: Partial<Record<QoderRegion, { action: 'checkin' | 'test', done: Array<{ atMs: number, row: QoderWebPoolTestRow | QoderWebPoolCheckinRow }> }>> = {}
+  const poolBatches: Partial<Record<QoderRegion, {
+    id: string
+    action: 'checkin' | 'test'
+    done: Array<{ atMs: number, row: QoderWebPoolTestRow | QoderWebPoolCheckinRow }>
+  }>> = {}
+  let poolBatchSeq = 0
 
-  function beginPoolBatch(region: QoderRegion, action: 'checkin' | 'test'): void {
-    poolBatches[region] = { action, done: [] }
+  /**
+   * 开一批，返回它的 id。
+   *
+   * 此前 `endPoolBatch(region)` 是裸 `delete`，而单账号测试不 `begin` 却照样在
+   * `finally` 里调它 —— 一次行内测试就能把并行的批量测试、或后台签到正在累积的
+   * 进度清掉；反过来，批量收尾也会清掉签到的那一槽。
+   */
+  function beginPoolBatch(region: QoderRegion, action: 'checkin' | 'test'): string {
+    const id = `${action}-${++poolBatchSeq}`
+    poolBatches[region] = { id, action, done: [] }
+    return id
   }
 
-  function recordPoolBatchRow(region: QoderRegion, row: QoderWebPoolTestRow | QoderWebPoolCheckinRow): void {
+  /** 只有还占着这一槽的那一批才能追加一行；别的批次（或空槽）是 no-op。 */
+  function recordPoolBatchRow(
+    region: QoderRegion,
+    batchId: string,
+    row: QoderWebPoolTestRow | QoderWebPoolCheckinRow,
+  ): void {
     const batch = poolBatches[region]
-    // 行级测试（只测一个号）不进槽位：它没有「批量在飞」这回事，卡片也只为批量
-    // 动作轮询进度——给它开槽位只会让下一次批量读到上一批的残行。
-    if (batch === undefined) return
+    if (batch === undefined || batch.id !== batchId) return
     batch.done.push({ atMs: Date.now(), row })
   }
 
-  function endPoolBatch(region: QoderRegion): void {
+  /** 结束**自己的**那一批；结束别人那批（或已经结束的）是 no-op。 */
+  function endPoolBatch(region: QoderRegion, batchId: string): void {
+    const batch = poolBatches[region]
+    if (batch === undefined || batch.id !== batchId) return
     delete poolBatches[region]
   }
 
@@ -1209,12 +1121,52 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
 
   let invalidateCatalog = (): void => {}
 
+  /**
+   * 一个区域此刻的探针运行态 —— **唯一真源**（`stacks[region].poolRuntime`）。
+   *
+   * 此前这里有两份引用：`apply` 里的闭包变量与 `stacks[region].poolRuntime`。
+   * 实时失败写闭包，手动测试却整体替换 stack 上那一份，替换之后两者指向不同
+   * 对象：刚被上游拒掉的账号仍在排名里，已经恢复的账号又被旧记录挡住。现在
+   * 只保留 stack 上那一个，读写一律经过这两个函数。
+   */
+  function poolProbesOf(region: QoderRegion): Record<string, QoderPoolProbe> {
+    const stack = stacks[region]
+    return stack === undefined ? {} : stack.poolRuntime
+  }
+
+  /**
+   * 把一批探针合并进该区域的运行态，返回**真正被采纳**的那部分。
+   * 合并规则见 `mergePoolProbesInto`（观测时间不倒退）；原地改对象。
+   */
+  function mergePoolProbes(
+    region: QoderRegion,
+    patch: Readonly<Record<string, QoderPoolProbe | undefined>>,
+  ): Record<string, QoderPoolProbe> {
+    const stack = stacks[region]
+    if (stack === undefined) return {}
+    const current = stack.poolRuntime
+    const previous: Record<string, QoderPoolProbe | undefined> = {}
+    for (const accountId of Object.keys(patch)) previous[accountId] = current[accountId]
+    const applied = mergePoolProbesInto(current, patch)
+    /**
+     * 一次真实的**恢复**（被排除 → 可用）要清掉该账号的播报登记，下一次再以
+     * 同样原因失败时还能再说一次。目标模型取自保存的那一个（不调 `poolTargetOf`，
+     * 它会为了补档位触发一次目录重拉）；用户没手选模型时传 undefined。
+     */
+    try {
+      const modelId = poolPreferencesOf(config, region).targetModelId || undefined
+      for (const accountId of recoveriesOf(previous, applied, Date.now(), modelId)) {
+        clearAnnouncedFailoversFrom(stack.announcedFailovers, accountId)
+      }
+    } catch { /* 恢复清理不该影响探针落地 */ }
+    return applied
+  }
+
   // 每个区域：上游客户端 + 回环 shim + vault store + 池运行期。
   for (const region of QODER_REGIONS) {
     const upstream = new QoderUpstreamClient(region, { logger: log })
     const catalog = new QoderCatalog(QODER_FALLBACK_MODELS.map(fallbackModelInfo))
     const store = new QoderAccountStore(region)
-    let poolRuntime: Record<string, QoderPoolProbe> = {}
     // 开屏的磁盘读数**合并**进已有的运行期记录，而不是整个替换：`probeThrough`
     // 等在 `apply` 期间就已经在跑，它们写的探针若被这次替换覆盖，等于上线后
     // 一分钟内的失败判定被悄悄忘掉（磁盘那次读可能更旧）。
@@ -1224,15 +1176,15 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     // 只活在进程内时，一次重启就把它们清零 —— 而它们描述的其实都是**已经
     // 发生过的事实**，与进程活多久无关。
     void readPoolDocument(region).then((document) => {
-      poolRuntime = { ...document.probes, ...poolRuntime }
-      const stack = stacks[region]
-      if (stack !== undefined) stack.poolRuntime = poolRuntime
+      mergePoolProbes(region, document.probes ?? {})
       // 内存里已经有的（本次进程刚签过）优先，磁盘的只补空缺。
       creditBatches[region] = { ...document.credits, ...creditBatches[region] }
       persistedWindows[region] = { ...document.windows, ...persistedWindows[region] }
     })
     // 换号播报去重：与 `poolRuntime` 同生命周期、每区域一份。
     const announcedFailovers = new Map<string, number>()
+    /** 上一轮判定里这个账号是否被排除 —— 只有 true→false 的翻转才清播报记录。 */
+    const excludedAccounts = new Map<string, boolean>()
 
     const shim = createQoderShim({
       upstream,
@@ -1275,26 +1227,36 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
           ...quotaRefreshOfStored(checkinSnapshots[region], persistedWindows[region], accountId),
         })
         if (probe === undefined || accountId === '') return
-        poolRuntime[accountId] = probe
+        /**
+         * 落进运行态要过「观测时间不倒退」这一关：同一毫秒里已经有一条更新的
+         * 测量时，以那条为准，也不把它再写成「刚被实时请求标记过」。
+         */
+        const applied = mergePoolProbes(region, { [accountId]: probe })
+        if (applied[accountId] === undefined) return
         // 持久化仍只写「池开着 + 是成员」的账号：见 `shouldRecordPoolFailure`
         // 的两条守卫，那是写盘承诺，不该被内存记账顺手扩大。
         if (shouldRecordPoolFailure(poolPreferencesOf(config, region), accountId)) {
-          void writePoolProbes(region, { [accountId]: probe })
+          void writePoolProbes(region, applied)
           log(`pool ${region}: ${maskPat(accountId)} marked ${probe.outcome} by live request`)
         }
       },
       // 已知被排除（例如当日用尽、次日才恢复）的换号候选不再重试：过去这里会
       // 先睡 2 秒、再拿同一个请求撞一次必然失败的上游。
       isAccountExcluded: (accountId) => {
-        const probe = poolRuntime[accountId]
+        const probe = poolProbesOf(region)[accountId]
         if (probe === undefined) return false
         const targetModelId = poolTargetOf(region).modelId
-        // 上游恢复后必须能重新播报：记录只在仍然被排除时才有意义。
-        if (exclusionOf(probe, Date.now(), targetModelId) === undefined) {
+        const excluded = exclusionOf(probe, Date.now(), targetModelId) !== undefined
+        /**
+         * 只有「从被排除回到可用」这一次**翻转**才清播报记录。此前对每个未排除
+         * 的账号都清一次：正常候选的每次判定都会把上一轮登记抹掉，于是同一条
+         * 事实在同一回合里被反复当成新事实。
+         */
+        if (!excluded && excludedAccounts.get(accountId) === true) {
           clearAnnouncedFailoversFrom(announcedFailovers, accountId)
-          return false
         }
-        return true
+        excludedAccounts.set(accountId, excluded)
+        return excluded
       },
       // 换号后把「哪个账号、因为什么」告诉用户。
       //
@@ -1316,7 +1278,8 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       },
       // 同一个事实只说一次：一次 Agent 回合有十几轮调用，每轮都以同样的方式
       // 换号时，用户不该读到十几条一模一样的引用条。
-      hasAnnouncedFailover: (from, to, kind) =>
+      /** 正向语义：`true` = 这次应当播报，并在这一刻登记。 */
+      shouldAnnounceFailoverOnce: (from, to, kind) =>
         shouldAnnounceFailoverOnce(announcedFailovers, {
           fromAccountId: from.accountId,
           toAccountId: to.accountId,
@@ -1325,7 +1288,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     })
 
     stacks[region] = {
-      upstream, catalog, shim, store, probeClient: buildProbeClient(region), poolRuntime,
+      upstream, catalog, shim, store, probeClient: buildProbeClient(region), poolRuntime: {},
       announcedFailovers,
     }
   }
@@ -1362,7 +1325,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     const prefs = poolPreferencesOf(config, region)
     if (!poolAllowsFailover(prefs)) return undefined
     const memberIds = prefs.memberAccountIds
-    const probes = stacks[region].poolRuntime
+    const probes = poolProbesOf(region)
     const now = Date.now()
     // 请求路径不能上网，积分取卡片路由写入的快照（workbuddy 的 creditsSnapshot
     // 同规）：新鲜时用真实余额参与排名，过期则退回「只有探针」的排名。
@@ -1667,7 +1630,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     const prefs = poolPreferencesOf(config, region)
     const client = stacks[region].upstream
     const rows: QoderWebPoolCheckinRow[] = []
-    beginPoolBatch(region, 'checkin')
+    const batchId = beginPoolBatch(region, 'checkin')
     try {
       const scope: readonly { accountId: string, accountName?: string }[] = only ?? prefs.memberAccountIds.map(accountId => ({ accountId }))
       let first = true
@@ -1708,10 +1671,10 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         await applyCheckinRow(region, row)
         // 同时交给进度槽位：卡片的活动日志据此**逐条**落行（用户实拍：六条日志
         // 全压在同一秒，因为原先等整批响应回来才一次性写）。
-        recordPoolBatchRow(region, row)
+        recordPoolBatchRow(region, batchId, row)
       }
     } finally {
-      endPoolBatch(region)
+      endPoolBatch(region, batchId)
     }
     // 签到会改变积分余额：必须**重新拉一次**，否则这个区域的积分会一直停在签到
     // 前的数字，直到某个**与签到无关**的动作（改配置 / 点「从 Qoder 刷新」）
@@ -1735,7 +1698,37 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     return rows
   }
 
-  /** Cached usage read for one region. */
+  /**
+   * 「这一拍该读哪个账号」的**同步**期望值。
+   *
+   * 积分缓存此前只按区域分桶，于是切号之后卡上仍是上一个账号的余额，旧账号的
+   * 凭据被拒也会被当成新账号的结论。判据只用同步可得的两项：显式选择与
+   * settings/env 两个来源的派生身份（`pat-<16hex>`，原始 PAT 不进键）。
+   */
+  function usageIdentityOf(region: QoderRegion): { selectionId: string, sourcesKey: string } {
+    const sources = sourcesOf(region)
+    const settingsId = sources.settingsPat === undefined ? '' : qoderAccountId(sources.settingsPat)
+    const envId = sources.envPat === undefined ? '' : qoderAccountId(sources.envPat)
+    return {
+      selectionId: selectedAccountId(config, region) ?? '',
+      sourcesKey: `${settingsId}|${envId}`,
+    }
+  }
+
+  /** 缓存条目是否仍属于「此刻该读的那个账号」。 */
+  function usageEntryMatches(
+    entry: { selectionId: string, sourcesKey: string },
+    identity: { selectionId: string, sourcesKey: string },
+  ): boolean {
+    return entry.selectionId === identity.selectionId && entry.sourcesKey === identity.sourcesKey
+  }
+
+  /**
+   * Cached usage read for one region —— 只在它的归属仍然成立时才算数。
+   *
+   * 归属不一致返回 `undefined`（而不是沿用上一次的读数）：宁可这一拍没有数字，
+   * 也不能把 A 的余额挂在 B 名下。
+   */
   function usageEntryOf(region: QoderRegion): {
     usage?: { credits: QoderWebCredits, atMs: number }
     error?: string
@@ -1743,14 +1736,8 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   } | undefined {
     const entry = usageCache[region]
     if (entry === undefined) return undefined
+    if (!usageEntryMatches(entry, usageIdentityOf(region))) return undefined
     return {
-      // 积分到期（`expiringSoon` / `nearestExpiryMs`）**不在这里合并批次**：
-      // 这份 usage 文档是**区域级**的（一个正在服务的账号），而批次是**按账号**
-      // 的事实。区域级文档里塞一个人的批次，换号之后就会张冠李戴。
-      // 逐账号的那一份在池表格里（`poolMemberCredits`），两处读的是同一个
-      // `creditsWithExpiry`，只是各取各的账号。
-      // 套餐到期（`planExpiresAtMs`）倒是账号级的，但它随 usage 一起下来，
-      // `creditsOf` 已经带上了。
       ...(entry.usage === undefined ? {} : { usage: { credits: creditsOf(entry.usage), atMs: entry.atMs } }),
       ...(entry.error === undefined ? {} : { error: entry.error }),
       ...(entry.staleError === undefined ? {} : { staleError: entry.staleError }),
@@ -1758,76 +1745,115 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   }
 
   /**
-   * 在飞的积分刷新（区域 → promise）。
+   * 在飞的积分刷新（区域 → { accountId, generation, promise }）。
    *
-   * `/usage` 现在每次请求都要现场刷一次积分，而这个路由的调用方不止一个：卡片
-   * 卡片轮询、composer 轮询（同一条 `pollMinutes` 节奏）、面板打开、手动刷新。它们可能几乎同时打到同一
-   * 区域 —— 没有合流的话，一次面板打开会连带触发好几条上游读。
-   *
-   * **所有**积分读都必须经过这里，包括那些 fire-and-forget 的后台补读（签到后
-   * 补读、目录刷新完补读、写配置后全区补读）。此前它们直接调 `refreshUsage`，
-   * 于是同一次操作能打出两次上游读 —— 上游一慢就稳定复现。合流只有在「一个入口」
-   * 的前提下才是真的。
+   * 合流的键从「区域」换成「区域 + 解析出来的账号 + 身份期望」：用户在 A 的读
+   * 还没回来时切到 B，B 不能 join A 那次在飞请求，否则拿到的其实是 A 的余额。
+   * 合流只在同一个账号（且身份没变）内成立；所有积分读都必须经过这里。
    */
-  const usageRefreshInFlight: Partial<Record<QoderRegion, Promise<void>>> = {}
+  const usageRefreshInFlight: Partial<Record<QoderRegion, {
+    accountId: string
+    selectionId: string
+    sourcesKey: string
+    generation: number
+    promise: Promise<void>
+  }>> = {}
+  /** 每次积分读的代号：只有最新一代的答复允许落地。 */
+  let usageReadGeneration = 0
 
-  /** One upstream credits read per region at a time; late callers join it. */
+  /** One upstream credits read per **account**, not per region; late callers join it. */
   const refreshUsageCoalesced = (region: QoderRegion): Promise<void> => {
-    const running = usageRefreshInFlight[region]
-    if (running !== undefined) return running
-    const next = refreshUsage(region).finally(() => {
-      if (usageRefreshInFlight[region] === next) delete usageRefreshInFlight[region]
+    let resolving: ReturnType<typeof resolveServing>
+    try {
+      resolving = resolveServing(region)
+    } catch (error: unknown) {
+      log(`usage refresh for ${region} could not resolve a credential: ${String((error as Error)?.message ?? error)}`)
+      return Promise.resolve()
+    }
+    return Promise.resolve(resolving).then((serving) => {
+      if (serving === undefined) return
+      const identity = usageIdentityOf(region)
+      const running = usageRefreshInFlight[region]
+      if (running !== undefined
+        && running.accountId === serving.id
+        && running.selectionId === identity.selectionId
+        && running.sourcesKey === identity.sourcesKey) {
+        return running.promise
+      }
+      const generation = ++usageReadGeneration
+      const record = {
+        accountId: serving.id,
+        selectionId: identity.selectionId,
+        sourcesKey: identity.sourcesKey,
+        generation,
+        promise: undefined as unknown as Promise<void>,
+      }
+      record.promise = refreshUsage(region, serving, identity, generation).finally(() => {
+        if (usageRefreshInFlight[region] === record) delete usageRefreshInFlight[region]
+      })
+      usageRefreshInFlight[region] = record
+      return record.promise
+    }).catch((error: unknown) => {
+      log(`usage refresh for ${region} failed before reaching upstream: ${String((error as Error)?.message ?? error)}`)
     })
-    usageRefreshInFlight[region] = next
-    return next
   }
 
-  const refreshUsage = async (region: QoderRegion): Promise<void> => {
-    const serving = await resolveServing(region)
-    if (!serving) return
+  /**
+   * 读一次上游积分，并把结果落到它**自己的账号**名下。
+   *
+   * 三条纪律：落地前确认代次没变（更新的一次已发起就丢弃本次答复）；「保留旧值」
+   * 的降级只在同一身份内成立；`staleError` 只在真的沿用了旧读数、或这一区此前
+   * 本来就没有数时才写，不把「没有数」说成「旧数」。
+   */
+  const refreshUsage = async (
+    region: QoderRegion,
+    serving: { id: string, pat: string },
+    identity: { selectionId: string, sourcesKey: string },
+    generation: number,
+  ): Promise<void> => {
+    const isCurrent = (): boolean => usageReadGeneration === generation
     const prior = usageCache[region]
+    const priorUsable = prior !== undefined && prior.accountId === serving.id && usageEntryMatches(prior, identity)
     try {
-      // 超时兜底：这个读现在发生在**每次** /usage 请求上（卡片与 composer 的
-      // 自动刷新轮询都打到这里），上游挂住不能把路由一起挂住。
-      //
-      // 为什么是整体 race 而不是只传 signal：`fetchUsage` 先 `ensureSession()`、
-      // 再带着 signal 打 sash —— signal 只管得住后半段。会话过期时前半段要去做
-      // jobToken 交换，它挂住的话 signal 还没生效，路由就无限期吊着（卡片每 60s
-      // 再打一次，会一层层堆上去）。超时后走下面的保旧值路径。
       const usage = await withHardTimeout(
         stacks[region].upstream.fetchUsage(serving.pat, AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS)),
         USAGE_FETCH_TIMEOUT_MS,
       )
+      if (!isCurrent()) return
       if (usage === undefined) {
-        // 「这次没读到」（超时 / 5xx / 网关抖动），不是「凭据坏了」。旧写法把
-        // undefined 直接写进缓存，面板于是从「数字旧」变成「没数字」——以前这条
-        // 只在四个时机被触发所以少见，改成每请求一刷之后会被放大成常态。
-        // 所以保留上一次的好快照与它的读取时刻（atMs 不更新：它标的是**数据**何时
-        // 读到的，不是本次尝试的时刻），并把失败记成覆盖层 —— `refreshError` 这个
-        // 字段与卡片分支早就写在契约里，此前从没人赋值。
         usageCache[region] = {
-          usage: prior?.usage,
-          atMs: prior?.atMs ?? Date.now(),
-          ...prior?.error === undefined ? {} : { error: prior.error },
-          staleError: prior?.staleError ?? 'credits read returned no data (timeout / transient upstream failure)',
+          accountId: serving.id,
+          selectionId: identity.selectionId,
+          sourcesKey: identity.sourcesKey,
+          generation,
+          usage: priorUsable ? prior.usage : undefined,
+          atMs: priorUsable && prior.atMs !== undefined ? prior.atMs : Date.now(),
+          ...priorUsable && prior.error !== undefined ? { error: prior.error } : {},
+          staleError: priorUsable && prior.staleError !== undefined
+            ? prior.staleError
+            : 'credits read returned no data (timeout / transient upstream failure)',
         }
         return
       }
-      usageCache[region] = { usage, atMs: Date.now() }
+      usageCache[region] = {
+        accountId: serving.id,
+        selectionId: identity.selectionId,
+        sourcesKey: identity.sourcesKey,
+        generation,
+        usage,
+        atMs: Date.now(),
+      }
     } catch (error: unknown) {
-      // `auth` 必须记为 `credential-rejected`，不能塞一个笼统的 kind 字符串：
-      // 卡片只认这三个字来渲染「凭据被拒」区块（以及切换到可用账号的按钮）。
-      // 过期 PAT 此前既没有积分、也没有任何提示，就是这一步把错误吞成了
-      // 「无数据」。其他 kind 原样保留，卡片按普通错误行显示上游原文。
-      //
-      // 但「凭据被拒」也得有凭据（issue #6）：只是 HTTP 403 兜底猜出来的 auth
-      //（上游把排队/用量限流也装在 403 里）不能这么写 —— 卡片会让用户去换一个
-      // 根本没坏的 PAT。没确认过的降级成 `unavailable`（普通错误行）。
+      if (!isCurrent()) return
       const kind = isQoderUpstreamError(error) ? error.kind : undefined
       const context = isQoderUpstreamError(error)
         ? { status: error.status, code: error.code }
         : undefined
       usageCache[region] = {
+        accountId: serving.id,
+        selectionId: identity.selectionId,
+        sourcesKey: identity.sourcesKey,
+        generation,
         usage: undefined,
         atMs: Date.now(),
         error: kind === 'auth' ? credentialOutcomeOf(context) : (kind ?? 'unknown'),
@@ -1866,7 +1892,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     return resolvePoolTarget({
       catalog: poolModelsOf(region),
       preferredId: poolPreferencesOf(config, region).targetModelId,
-      probes: stacks[region].poolRuntime,
+      probes: poolProbesOf(region),
       nowMs: Date.now(),
     })
   }
@@ -2054,7 +2080,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    * 带走，比没有这个功能更糟。
    */
   async function autoCheckinTick(region: QoderRegion): Promise<void> {
-    if (autoCheckinRunning[region] === true) return
+    if (stopped || autoCheckinRunning[region] === true) return
     autoCheckinRunning[region] = true
     try {
       // 每一拍都重读开关，而不是在 `apply` 时读一次：关掉必须在下一拍就停，
@@ -2063,10 +2089,12 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       const nowMs = Date.now()
       const window = checkinWindowNow(region, nowMs)
       const stored = autoCheckinState[region] ?? await readAutoCheckinState(region)
+      if (stopped) return
       // 换窗即整份重置 —— 这是「翻页了，重新看一眼」的唯一入口。
       const state = stateForWindow(stored, window)
       autoCheckinState[region] = state
       const targets = pendingTargets(await checkinTargetsOf(region), state)
+      if (stopped) return
       if (!isDue(state, targets.length, nowMs)) {
         // 此刻不欠任何事。重新挂上，**不发**任何请求 —— 就是这一支让空闲的一天
         // 零成本。
@@ -2074,15 +2102,18 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         return
       }
       const rows = await runCheckinBatch(region, targets)
+      if (stopped) return
       // 分母 = 这一拍的面 + 这一窗已经落定的那些：即使中途改过成员资格，这才是
       // 「N / M」诚实的那个 M。
       const folded = foldAttempt(state, rows, nowMs, targets.length + state.doneAccountIds.length)
       autoCheckinState[region] = folded
       await writeAutoCheckinState(region, folded)
+      if (stopped) return
       // 折完之后重新算一遍窗口：这一拍很可能刚刚拿到上游的 `endAt`，而那个时刻
       // 比开拍前按边界算出来的准得多 —— 用它决定下一次醒来是什么时候。
       const after = checkinWindowNow(region, Date.now())
       const pending = pendingTargets(await checkinTargetsOf(region), folded).length
+      if (stopped) return
       const delay = nextDelayMs(folded, pending) ?? idleDelayMs(after, Date.now())
       scheduleAutoCheckin(region, delay)
     } catch (error: unknown) {
@@ -2097,6 +2128,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
 
   /** 挂上下一拍，替换掉还挂着的那一个。 */
   function scheduleAutoCheckin(region: QoderRegion, delayMs: number): void {
+    if (stopped) return
     const existing = autoCheckinTimers[region]
     if (existing !== undefined) clearTimeout(existing)
     const timer = setTimeout(() => { void autoCheckinTick(region) }, delayMs)
@@ -2113,6 +2145,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    * 撤掉是**清定时器**而不是等它自己发现：关掉必须立刻停，不能等到下一拍。
    */
   function syncAutoCheckin(): void {
+    if (stopped) return
     for (const region of autoCheckinRegions()) {
       if (autoCheckinEnabled(region)) {
         if (autoCheckinTimers[region] === undefined) scheduleAutoCheckin(region, 0)
@@ -2128,6 +2161,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
 
   /** 撤掉所有定时器；卸载时调用。 */
   function stopAutoCheckin(): void {
+    stopped = true
     for (const region of autoCheckinRegions()) {
       const timer = autoCheckinTimers[region]
       if (timer !== undefined) clearTimeout(timer)
@@ -2167,7 +2201,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     const store = stacks[region].store
     return {
       preferences: reg => poolPreferencesOf(config, reg),
-      poolProbes: reg => stacks[reg].poolRuntime,
+      poolProbes: reg => poolProbesOf(reg),
       credentialFor: (reg, accountId) => store.credentialFor(accountId, sourcesOf(reg)),
       probeOne: (reg, credit, modelId) => probeThrough(reg, credit, modelId),
       // 两个区域**都有**每日签到（sash 的 campaigns 活动，已实测）。
@@ -2207,24 +2241,25 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         // 一池六个号就是几分钟，界面据此逐行翻新状态（卡片在飞期间会重读快照）。
         // 等整批结束才一次性写，用户在那几分钟里看到的就是一张不动的表 ——
         // 那种「没有进度」和「卡死」在界面上分不出来，用户把它当成卡住过。
+        /**
+         * 只有**整批**才占进度槽；行内「测试」从来不是一批（结果直接回给按钮），
+         * 所以它连槽都不碰。`batchId` 同时是所有权凭证：不是自己那一批就不能写/清。
+         */
+        const batchId = onlyAccountId === undefined ? beginPoolBatch(reg, 'test') : undefined
         const rows = await (async (): Promise<QoderWebPoolTestRow[]> => {
-          const batch = onlyAccountId === undefined
-          if (batch) beginPoolBatch(reg, 'test')
           try {
-            return batch
-              ? await testAllAccounts(targets, modelIdOfTarget, deps, row => {
-                  // 先记进度，再落探针：进度槽位装的是「这一行的结论已出」，即使
-                  // 这条结果解析不出探针（`poolProbeFromResult` 返回 undefined），
-                  // 活动日志也该照实写一行——否则用户点完什么都没看到。
-                  recordPoolBatchRow(reg, row)
+            return batchId === undefined
+              ? await Promise.all(targets.map(target => testOne(target, modelIdOfTarget, deps)))
+              : await testAllAccounts(targets, modelIdOfTarget, deps, row => {
+                  recordPoolBatchRow(reg, batchId, row)
                   const probe = poolProbeFromResult(row.result)
                   if (probe === undefined) return
-                  stacks[reg].poolRuntime = { ...stacks[reg].poolRuntime, [row.accountId]: probe }
-                  void writePoolProbes(reg, { [row.accountId]: probe })
+                  const applied = mergePoolProbes(reg, { [row.accountId]: probe })
+                  if (applied[row.accountId] === undefined) return
+                  void writePoolProbes(reg, applied)
                 })
-              : await Promise.all(targets.map(target => testOne(target, modelIdOfTarget, deps)))
           } finally {
-            endPoolBatch(reg)
+            if (batchId !== undefined) endPoolBatch(reg, batchId)
           }
         })()
         const probes: Record<string, QoderPoolProbe> = {}
@@ -2232,13 +2267,16 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
           const p = poolProbeFromResult(row.result)
           if (p) probes[row.accountId] = p
         }
-        stacks[reg].poolRuntime = { ...stacks[reg].poolRuntime, ...probes }
-        void writePoolProbes(reg, probes)
+        /**
+         * 收尾这一发同样要过合并关：`rows` 是测试途中逐个产生的，期间同一账号
+         * 可能已经被一次真实请求记成更新的失败，那条不能被这里的旧值写回去。
+         * 落盘只写被采纳的部分，免得重启后旧观测又变「新」。
+         */
+        void writePoolProbes(reg, mergePoolProbes(reg, probes))
         return rows
       },
       applyProbes: async (reg, probes) => {
-        stacks[reg].poolRuntime = { ...stacks[reg].poolRuntime, ...probes }
-        void writePoolProbes(reg, probes)
+        void writePoolProbes(reg, mergePoolProbes(reg, probes))
       },
       updateMembership: (reg, memberAccountIds, enabled) => {
         const next = { ...poolPreferencesOf(config, reg), memberAccountIds, ...(enabled === undefined ? {} : { enabled }) }
@@ -2253,7 +2291,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       // 注意这里**没有** `catalog`：池的模型目录只有一份，就是交给卡片的
       // `deps.catalogs`（`displayModels`，完整目录）。issue #33 的教训见
       // `QoderPoolDeps` 里那段注释 —— 有第二份就一定会分叉。
-      poolProbes: region => stacks[region].poolRuntime,
+      poolProbes: region => poolProbesOf(region),
       batchProgress: region => poolBatches[region],
       memberCredits: (region, accountIds) => poolMemberCredits(region, accountIds),
       cachedMemberCredits: (region, accountIds) => cachedMemberCredits(region, accountIds),
@@ -2329,7 +2367,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
 
   const pluginRow = (): SettingsRow | undefined => {
     if (settingsService === undefined) return undefined
-    return settingsService.describe().find(row => String(row.ns).includes('dsh-connect-qoder'))
+    return settingsService.describe().find(row => String(row.ns) === settingsNs)
   }
 
   /**
@@ -2383,7 +2421,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     const store = stacks[region].store
     const accounts = await store.accounts(sourcesOf(region))
     const prefs = poolPreferencesOf(config, region)
-    const probes = stacks[region].poolRuntime
+    const probes = poolProbesOf(region)
     const now = Date.now()
     const targetModelId = poolTargetOf(region).modelId
     const selectedId = selectedAccountId(config, region)
@@ -2430,6 +2468,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       const probe = probes[account.id]
       const excludedBy = exclusionOf(probe, now, targetModelId)
       const selected = account.id === selectedId || (account.source !== 'vault' && selectedId === undefined)
+      const credits = usage === undefined ? undefined : creditsOf(usage)
       out.push({
         id: account.id,
         accountName: account.accountName || account.source,
@@ -2449,14 +2488,15 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         ...probe?.retryAtMs === undefined ? {} : { retryAtMs: probe.retryAtMs },
         // 这个时刻是谁给的（issue #32）：上游申报 vs 签到快照推的，卡片要分开说。
         ...probe?.retrySource === undefined ? {} : { retrySource: probe.retrySource },
-        ...usage === undefined ? {} : { credits: creditsOf(usage).total },
+        ...credits === undefined ? {} : { credits: credits.total },
         // 组成（2026-12-04）：同一个 `creditsOf` 的拆包结果，免费带下来。只有真读到
         // usage 的行才有 —— 缺席表示「这个号这次没读成」，界面就不画组成行。
-        ...usage === undefined ? {} : { creditPackages: creditsOf(usage).packages },
+        ...credits === undefined ? {} : { creditPackages: credits.packages },
         // 专属积分包（issue #38）：**逐号各读自己那一份**。这张表本来就为每个号
         // 付了一次 usage 读数，所以多带这一个字段不增加任何上游调用 —— 而把它
         // 挂在区域级文档上就只能显示「读那份文档的那个号」的包，别的行全是错的。
-        ...usage === undefined ? {} : withDedicated(dedicatedPackagesOf(usage)),
+        ...credits === undefined ? {} : credits.baseExpiresAtMs === undefined ? {} : { baseExpiresAtMs: credits.baseExpiresAtMs },
+        ...credits === undefined ? {} : credits.dedicatedPackages === undefined ? {} : { dedicatedPackages: credits.dedicatedPackages },
       })
     }
     return out

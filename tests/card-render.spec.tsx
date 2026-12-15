@@ -862,10 +862,12 @@ describe('积分读数席位控件', () => {
       expect(prefs).not.toBeNull()
 
       // 落在「能力」那一栏里，而不是账号栏。
-      const panel = container.querySelector('#dsm-qoder-panel-capabilities')
+      const panel = Array.from(container.querySelectorAll<HTMLElement>('.dsm-qoder-panel'))
+        .find(element => element.id.startsWith('dsm-qoder-panel-') && element.id.endsWith('-capabilities'))
       expect(panel, '没有 #dsm-qoder-panel-capabilities').not.toBeNull()
       expect(panel!.contains(prefs!), '开关没在能力栏里').toBe(true)
-      expect(container.querySelector('#dsm-qoder-panel-accounts')!.contains(prefs!),
+      expect(Array.from(container.querySelectorAll<HTMLElement>('.dsm-qoder-panel'))
+        .find(element => element.id.startsWith('dsm-qoder-panel-') && element.id.endsWith('-accounts'))!.contains(prefs!),
         '开关还留在账号栏里').toBe(false)
 
       // 仍然只有一份（搬动不能变成复制）。
@@ -885,21 +887,30 @@ describe('积分读数席位控件', () => {
       const tabs = Array.from(container.querySelectorAll('.dsm-qoder-panels [role="tab"]'))
       // 顺序：能力在诊断**之前**（用户要求）。诊断是「贴进 issue 的那份事实」，
       // 是这一页最不常用的部分，压到最后。
-      expect(tabs.map(tab => tab.id)).toEqual([
-        'dsm-qoder-tab-accounts',
-        'dsm-qoder-tab-models',
-        'dsm-qoder-tab-capabilities',
-        'dsm-qoder-tab-diag',
+      expect(tabs.map(tab => tab.id.replace(/^dsm-qoder-tab-.+-/, ''))).toEqual([
+        'accounts',
+        'models',
+        'capabilities',
+        'diag',
       ])
+      expect(tabs.map(tab => tab.id)).toEqual(expect.arrayContaining([
+        expect.stringMatching(/^dsm-qoder-tab-.+-accounts$/),
+        expect.stringMatching(/^dsm-qoder-tab-.+-models$/),
+        expect.stringMatching(/^dsm-qoder-tab-.+-capabilities$/),
+        expect.stringMatching(/^dsm-qoder-tab-.+-diag$/),
+      ]))
       // 默认不显示：能力栏不是落地点。
-      const panel = container.querySelector<HTMLElement>('#dsm-qoder-panel-capabilities')!
+      const panel = Array.from(container.querySelectorAll<HTMLElement>('.dsm-qoder-panel'))
+        .find(element => element.id.startsWith('dsm-qoder-panel-') && element.id.endsWith('-capabilities'))!
       expect(panel.hidden).toBe(true)
       // 点第三个 tab 才翻到它，且账号栏随之隐藏。
       await act(async () => {
-        (container.querySelector('#dsm-qoder-tab-capabilities') as HTMLButtonElement).click()
+        ;(Array.from(container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-panels [role="tab"]'))
+          .find(element => element.id.endsWith('-capabilities')) as HTMLButtonElement).click()
       })
       expect(panel.hidden).toBe(false)
-      expect(container.querySelector<HTMLElement>('#dsm-qoder-panel-accounts')!.hidden).toBe(true)
+      expect(Array.from(container.querySelectorAll<HTMLElement>('.dsm-qoder-panel'))
+        .find(element => element.id.startsWith('dsm-qoder-panel-') && element.id.endsWith('-accounts'))!.hidden).toBe(true)
     } finally {
       await unmount()
     }

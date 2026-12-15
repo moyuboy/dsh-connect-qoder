@@ -502,6 +502,14 @@ export interface QoderWebCreditPackage {
   packageName: string
   remain: number
   size: number
+  /**
+   * `false` = 这一类只展示、不计入 {@link QoderWebCredits.total}（目前是
+   * `org` 团队资源包）。缺席等同于 `true`。
+   *
+   * 合计口径：`userQuota`（基础）+ `addOnQuota`（加量）+ 标题命中 `/qwen/iu`
+   * 的专属积分（见 {@link QoderWebDedicatedPackage.counted}）。
+   */
+  counted?: boolean
 }
 
 /** Aggregated credit answer rendered by the plugin card. */
@@ -530,6 +538,21 @@ export interface QoderWebCredits {
    * `expiringSoon`，也不进 `nearestExpiryMs`，更不参与池排序。
    */
   planExpiresAtMs?: number
+  /**
+   * 基础积分（`userQuota`）的到期时刻（ms）。
+   *
+   * `userQuota` 自身没有有效期字段；基础积分随套餐周期走，边界来自同级
+   * `qoderUsage.expiresAt` → `refreshAt`。只有真的存在 `base` 包时才带该字段；
+   * 哨兵（>= 9000 年）/ 非正 / 非有限值一律视为缺席（界面显示未知），绝不拿
+   * 加量 / 团队 / 专属积分的时刻顶替。
+   */
+  baseExpiresAtMs?: number
+  /**
+   * 专属积分包（一个包一行，不合并）。计入合计的那些（`counted === true`，
+   * 标题含 Qwen）会并进 {@link QoderWebCredits.total}；其余只展示。
+   * 缺席 = 没有专属积分或这次没读到，界面不画这一块。
+   */
+  dedicatedPackages?: readonly QoderWebDedicatedPackage[]
 }
 
 /**
@@ -757,6 +780,10 @@ export interface QoderWebAccountCredit {
    * 是同一份报文里的东西（与 `dedicated` 同一条理由）。
    */
   creditPackages?: readonly QoderWebCreditPackage[]
+  /** 这一行账号的基础积分到期时刻（ms）；语义同 {@link QoderWebCredits.baseExpiresAtMs}。 */
+  baseExpiresAtMs?: number
+  /** 这一行账号的专属积分（一个包一行）；语义同 {@link QoderWebCredits.dedicatedPackages}。 */
+  dedicatedPackages?: readonly QoderWebDedicatedPackage[]
   /**
    * Why this account cannot serve right now, or absent when nothing is wrong
    * (or nothing has been measured yet). The composer panel marks the row with
@@ -807,6 +834,7 @@ export interface QoderWebAccountCredit {
    *
    * 缺席 = 这个号没有专属包（国内版恒缺席：上游实测不给这个键），不是读失败。
    */
+  /** @deprecated 旧的专属积分字段；新宿主写 {@link QoderWebAccountCredit.dedicatedPackages}。 */
   dedicated?: readonly QoderWebDedicatedPackage[]
 }
 
@@ -831,10 +859,21 @@ export interface QoderWebDedicatedPackage {
   /** 上游自己的双语说明（「在模型选择器中选择 Sonus 时优先抵扣该积分」）。 */
   description?: { zh?: string, en?: string }
   /** 剩余额度；缺席 = 上游这一行没报（**不是 0**）。 */
-  remaining?: number
-  total?: number
-  /** 这一包的到期时刻（ms）。 */
+  remain?: number
+  /** 总额；缺席理由同上。 */
+  size?: number
+  /** 这一包的到期时刻（ms）；哨兵 / 非正 / 非有限值已被过滤为缺席。 */
   expiresAtMs?: number
+  /**
+   * 是否已计入 {@link QoderWebCredits.total}：标题（中英任一）命中 `/qwen/iu`
+   * 的专属积分计入（Qwen 系列是本插件提供的模型），其余（如只在 Qoder Bot
+   * 界面抵扣的）只展示、不计入。界面据此决定是否标「不计入合计」。
+   */
+  counted: boolean
+  /** @deprecated 旧字段名；新宿主写 {@link QoderWebDedicatedPackage.remain}。 */
+  remaining?: number
+  /** @deprecated 旧字段名；新宿主写 {@link QoderWebDedicatedPackage.size}。 */
+  total?: number
 }
 
 // ---------------------------------------------------------------------------
