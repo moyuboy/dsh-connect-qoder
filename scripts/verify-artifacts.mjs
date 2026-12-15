@@ -3,9 +3,10 @@
  * dsh-connect-qoder 产物级校验。
  *
  * 为什么需要这个脚本：本仓库**只发布构建产物**（lib/client.js、lib/index.js、
- * lib/host-heartbeat-<hash>.js、lib/transfer-<hash>.js、lib/bin.js、lib/index.d.ts），仓库里没有 src/、
- * tests/、tsconfig.json；package.json 里的 build / test / typecheck 指向的东西并不存在，
- * 等于没有任何校验。于是"改产物漏字段""locale 只加了一种语言""版本号忘了同步"
+ * lib/host-heartbeat-<hash>.js、lib/transfer-<hash>.js、lib/bin.js、lib/index.d.ts、
+ * lib/credit-rules.js），仓库里没有 src/、tests/、tsconfig.json；package.json 里的
+ * build / typecheck 指向的东西并不存在（test 现由 node --test 的积分回归测试承接），
+ * 等于没有完整的构建校验。于是"改产物漏字段""locale 只加了一种语言""版本号忘了同步"
  * 这类问题只能等用户装上之后才发现。本脚本用零依赖的方式把 10 条断言固化成一条命令：
  *
  *   node scripts/verify-artifacts.mjs
@@ -97,6 +98,7 @@ const FILES = {
   client: path.join(LIB_DIR, "client.js"),
   index: path.join(LIB_DIR, "index.js"),
   heartbeat: HEARTBEAT.path,
+  creditRules: path.join(LIB_DIR, "credit-rules.js"),
   pkg: path.join(REPO_ROOT, "package.json"),
 };
 
@@ -314,8 +316,9 @@ function extractConstLiteral(src, name) {
  * 本机 Node 24 + package.json type:module，--check 按 ESM 解析。
  *
  * 覆盖范围（本轮补齐）：除 client.js / index.js 两个入口外，运行时还会加载
- * bin.js（CLI；首行是 `#!/usr/bin/env node`，node --check 会剥掉 shebang，实测 exit 0）
- * 以及两份带构建哈希的分块 host-heartbeat-<hash>.js / transfer-<hash>.js。
+ * bin.js（CLI；首行是 `#!/usr/bin/env node`，node --check 会剥掉 shebang，实测 exit 0）、
+ * 纯积分规则模块 credit-rules.js（index.js / bin.js 共用），以及两份带构建哈希的分块
+ * host-heartbeat-<hash>.js / transfer-<hash>.js。
  * 它们此前完全落在任何语法门槛之外，改坏一个字符同样只在用户装上后才暴露。
  */
 function checkEntrySyntax() {
@@ -323,6 +326,7 @@ function checkEntrySyntax() {
     ["lib/client.js", FILES.client],
     ["lib/index.js", FILES.index],
     ["lib/bin.js", path.join(LIB_DIR, "bin.js")],
+    ["lib/credit-rules.js", FILES.creditRules],
   ];
   const details = [];
   const failures = [];
@@ -412,11 +416,51 @@ function checkRequiredAndForbiddenStrings() {
 }
 
 /**
- * 3) 中英 locale key 对称
+ * 提取一段文案里的 `{name}` 占位符集合（去重、排序后返回数组，便于直接比较）。
+ * 只认 `{` + 字母数字下划线 + `}`；其它花括号写法不属于 locale 参数约定，不匹配。
+ */
+function placeholdersOf(text) {
+  const names = new Set();
+  // 模板字面量里的 `${...}` 是 JS 插值，不是 t() 的 `{name}` 占位符：先剔掉再匹配。
+  const cleaned = String(text).replace(/\$\{[^{}]*\}/g, "");
+  for (const match of cleaned.matchAll(/\{([A-Za-z0-9_]+)\}/g)) names.add(match[1]);
+  return [...names].sort();
+}
+
+/** 比较 zh / en 两条文案的占位符集合；一致返回 null，否则返回两侧集合。 */
+function placeholderMismatch(zhText, enText) {
+  const zhNames = placeholdersOf(zhText);
+  const enNames = placeholdersOf(enText);
+  const same = zhNames.length === enNames.length && zhNames.every((name, index) => name === enNames[index]);
+  return same ? null : { zh: zhNames, en: enNames };
+}
+
+/**
+ * 从 `scanObject` 给出的 key 项读出它对应的字符串字面量原文。
+ * 接受单/双引号字符串与模板字面量（locale 字典里 `row.title` 是模板字面量，含
+ * `${QODER_PACKAGE_NAME}` 插值）；拼接等其它表达式返回 ok:false，由调用方记成
+ * FAIL 而不是静默跳过，避免结构变化后占位符检查悄悄失效。
+ */
+function readLocaleStringValue(src, keyItem) {
+  const colon = skipSpaceFrom(src, keyItem.end);
+  if (src[colon] !== ":") return { ok: false, reason: "key 后缺少 ':'" };
+  const start = skipSpaceFrom(src, colon + 1);
+  const quote = src[start];
+  if (quote !== '"' && quote !== "'" && quote !== "`") return { ok: false, reason: "值不是字符串或模板字面量" };
+  const end = quote === "`" ? skipTemplate(src, start) : skipQuoted(src, start, quote);
+  if (end > src.length || end <= start + 1 || src[end - 1] !== quote) {
+    return { ok: false, reason: "字符串字面量未闭合" };
+  }
+  return { ok: true, value: src.slice(start + 1, end - 1) };
+}
+
+/**
+ * 3) 中英 locale key 对称 + 占位符对称
  * 为什么：locale 是 ctx.locale.register 的数据，少一个 key 不会崩，但界面会回退成
  * key 原文（或英文），而且只有切到对应语言的用户才看得到——最容易漏、最难被发现。
  * 做法：定位 `const qoderLocales = {`，花括号配对取整个对象，再取顶层 zh / en 两个
- * 子对象，各自收集**第一层** key 后比对两个集合。
+ * 子对象，各自收集**第一层** key 后比对两个集合；并逐个读取两侧字符串字面量，
+ * 比较 `{name}` 占位符集合是否一致（key 相同但占位符写错，`t()` 会静默少填/多留字段）。
  */
 function checkLocaleSymmetry() {
   const read = readText(FILES.client);
@@ -474,6 +518,44 @@ function checkLocaleSymmetry() {
   const failures = [];
   if (onlyZh.length) failures.push(`仅 zh 有 ${onlyZh.length} 个 key：${list(onlyZh)}`);
   if (onlyEn.length) failures.push(`仅 en 有 ${onlyEn.length} 个 key：${list(onlyEn)}`);
+
+  // 占位符对称：逐键读取两侧字符串字面量，比较 `{name}` 集合（排序去重后）。
+  const readValueMap = (obj) => {
+    const map = new Map();
+    const unparsed = [];
+    for (const item of obj.keys) {
+      const literal = readLocaleStringValue(src, item);
+      if (!literal.ok) {
+        unparsed.push(`${item.name}（${literal.reason}）`);
+        continue;
+      }
+      map.set(item.name, literal.value);
+    }
+    return { map, unparsed };
+  };
+  const zhValues = readValueMap(zh);
+  const enValues = readValueMap(en);
+  if (zhValues.unparsed.length) {
+    failures.push(`zh locale 有 ${zhValues.unparsed.length} 个值无法解析：${list(zhValues.unparsed)}`);
+  }
+  if (enValues.unparsed.length) {
+    failures.push(`en locale 有 ${enValues.unparsed.length} 个值无法解析：${list(enValues.unparsed)}`);
+  }
+
+  const formatPlaceholders = (names) => (names.length ? names.map((name) => `{${name}}`).join(", ") : "（无）");
+  const mismatchList = [];
+  let compared = 0;
+  for (const [name, zhText] of zhValues.map) {
+    if (!enValues.map.has(name)) continue;
+    compared += 1;
+    const diff = placeholderMismatch(zhText, enValues.map.get(name));
+    if (diff) mismatchList.push(`${name}（zh: ${formatPlaceholders(diff.zh)} / en: ${formatPlaceholders(diff.en)}）`);
+  }
+  details.push(`占位符检查：已比较 ${compared} 个键，${mismatchList.length ? `${mismatchList.length} 个不一致` : "全部一致"}`);
+  if (mismatchList.length) {
+    failures.push(`locale 占位符不一致 ${mismatchList.length} 个：${list(mismatchList)}`);
+    details.push(`占位符不一致：${list(mismatchList)}`);
+  }
 
   return failures.length
     ? { ok: false, reason: failures.join("; "), details }
@@ -1205,9 +1287,10 @@ function checkModuleFactoryBalance() {
 
 /**
  * 10) 校验器自检
- * 为什么：本脚本没有测试。如果上面两个判定函数被"顺手简化"成永远返回 ok，后续
+ * 为什么：本脚本没有测试。如果上述判定函数被"顺手简化"成永远返回 ok，后续
  * 所有版本都会得到假 PASS，而且没人会察觉。这里把已知好样本与已知坏样本作为
- * **字符串常量**喂给同一份判定函数，断言判定仍然分得清 —— 不读也不改 lib/。
+ * **字符串常量**喂给同一份判定函数（CSS 常量结构 / 模块工厂配平 / 占位符比较），
+ * 断言判定仍然分得清 —— 不读也不改 lib/。
  */
 function checkVerifierSelfTest() {
   const cssCases = [
@@ -1226,6 +1309,13 @@ function checkVerifierSelfTest() {
     ["多一层收尾（后面的代码没被吞）", false, 'window.__ModuleLoader__.load({\n  id: `x`\n});\n});\n'],
     ["少一层收尾（后面的代码被吞了）", false, 'window.__ModuleLoader__.load({\n  id: "x",\n  factory: () => { return 1; }\n'],
     ["前缀不对", false, 'window.OtherLoader.load({ id: "x" });\n'],
+  ];
+
+  const placeholderCases = [
+    ["占位符一致", true, "合计 {amount}", "Total {amount}"],
+    ["占位符不一致", false, "合计 {amount}", "Total {count}"],
+    ["缺占位符", false, "剩余 {amount} / 共 {total}", "{amount} left"],
+    ["重复占位符按集合比较", true, "{x} {x}", "{x}"],
   ];
 
   const details = [];
@@ -1259,6 +1349,18 @@ function checkVerifierSelfTest() {
     details.push(`工厂样本「${label}」× 判定与预期不符`);
   }
 
+  for (const [label, expected, zhSample, enSample] of placeholderCases) {
+    const matched = placeholderMismatch(zhSample, enSample) === null;
+    if (matched === expected) {
+      details.push(`占位符样本「${label}」→ ${expected ? "一致" : "检测到不一致"}（符合预期）`);
+      continue;
+    }
+    failures.push(
+      `占位符样本「${label}」判定失效：预期${expected ? "一致" : "不一致"}、实际${matched ? "一致" : "不一致"}`,
+    );
+    details.push(`占位符样本「${label}」× 判定与预期不符`);
+  }
+
   return failures.length
     ? { ok: false, reason: failures.join("; "), details }
     : { ok: true, details };
@@ -1267,7 +1369,7 @@ function checkVerifierSelfTest() {
 const CHECKS = [
   ["入口 ESM 解析（node --check）", checkEntrySyntax],
   ["必需/禁止字符串", checkRequiredAndForbiddenStrings],
-  ["中英 locale key 对称", checkLocaleSymmetry],
+  ["中英 locale key/占位符对称", checkLocaleSymmetry],
   ["版本一致（package.json ⇄ QODER_CONNECT_VERSION）", checkVersionConsistency],
   ["路由常量一致（usage / account-credits）", checkRouteConstants],
   ["清单兼容性（engines.dsh / client 清单 / peer 上界）", checkManifestCompat],

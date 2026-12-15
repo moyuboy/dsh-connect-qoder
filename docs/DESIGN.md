@@ -149,12 +149,21 @@ DSH PiAiAdapter（qoder / qoder-global 各一套）
 （可用性 → 临期积分 → 用户手排顺序 → 积分到期最近 → 积分高 → id）自动换账号。
 首字节之后绝不换账号（那会让用户看到两个人拼出来的回答）。
 
-> 「积分到期」与「套餐到期」是**两件事**（issue #31）：前者来自签到批次的
-> `validity.days`（`credit-expiry.ts`，悲观上界），进排序；后者是上游
-> `qoderUsage.expiresAt`（`planExpiresAtMs`，账号级试用/套餐），**不进排序** ——
-> 拿它当临期紧急度会让刚过试用期的号永远排在最前面，而它的分不会过期。
-> 签到批次与当日窗口时刻都落在同一个池文件里（`credits` / `windows` 两键），
-> 所以进程重启不会让「30 天后作废」与「约 N 小时后解禁」一起丢失（issue #32）。
+> **三层到期语义**：
+> 1. **签到批次到期**来自 `validity.days`（`credit-expiry.ts`，悲观上界），进入
+>    `expiringSoon` / `nearestExpiryMs`，继续作为 `rankPool` 的临期优先依据。
+> 2. **基础积分到期**随套餐周期，没有自己的有效期字段：取上游同级
+>    `qoderUsage.expiresAt`（结束）→ `refreshAt`（重置）为 `baseExpiresAtMs`
+>    （`planExpiresAtMs` 是其同源的账号级套餐到期，只认 `expiresAt`）；哨兵值
+>    （>= 9000 年，实测 `253402214400000`）/ 非正数 / 非有限数视为未知并被过滤。
+>    它不进 `expiringSoon` / `nearestExpiryMs`，也不参与池排序。
+> 3. **专属积分到期**来自 `dedicatedResourcePackages[].expiresAtMs`，每条各自展示，
+>    同样不进入签到批次的临期统计与排序；团队资源包与只展示的专属积分不计入合计。
+>
+> 账号池排序的分数 `scoreOf` 仍取合计 `total`（基础 + 加量 + 计入合计的专属积分）；
+> 签到批次的临期语义未变。签到批次与当日窗口时刻都落在同一个池文件里
+> （`credits` / `windows` 两键），所以进程重启不会让「30 天后作废」与
+> 「约 N 小时后解禁」一起丢失（issue #32）。
 
 **每日签到已接通**（CN 与国际版），所以池的批量动作是 `checkin` / `test` 两个，
 另有逐账号的 `remove`。签到**先查状态再领取**（幂等），且只在你点按钮时执行——

@@ -30,7 +30,9 @@ type UpstreamErrorKind = 'network' | 'auth' | 'rate-limited' | 'invalid-request'
  *  - 它有 `remaining` / `total`，能直接填读数；
  *  - 它有 `status`，`QUOTA_DETAIL_STATUS_ACTIVE` 以外的不该算。
  *
- * ⚠️ 国内版实测 `qoderUsage` 里**没有**这个键，所以这一整块天然只在国际版出现。
+ * ⚠️ 早期版本只在国际版见过这个键；2026-12-13 在 **CN** 也实测到
+ * `dedicatedResourcePackages`（例如「Qoder Bot 专属积分」「Qwen 专属积分」），
+ * 所以两个区域都可能下发，不能据此认为国内版永远为空。
  */
 interface QoderDedicatedPackage {
   /** 上游的包 id（同一次报文内唯一；界面用它做 React key）。 */
@@ -79,6 +81,7 @@ interface QoderUsage {
     used?: number | undefined;
     remaining?: number | undefined;
     percentage?: number | undefined;
+    unit?: string | undefined;
   } | undefined;
   addOnQuota?: {
     total?: number | undefined;
@@ -86,6 +89,7 @@ interface QoderUsage {
     remaining?: number | undefined;
     percentage?: number | undefined;
     detailUrl?: string | undefined;
+    unit?: string | undefined;
   } | undefined;
   orgResourcePackage?: {
     used?: number | undefined;
@@ -95,10 +99,14 @@ interface QoderUsage {
     available?: boolean | undefined;
   } | undefined;
   /**
-   * 专属积分包（issue #38）。**只有国际版下发**；国内版实测没有这个键。
+   * 专属积分包（issue #38），上游 `qoderUsage.dedicatedResourcePackages[]` 数组。
+   *
+   * 实测（2026-12-13，CN）**国内版也会返回**：例如「Qoder Bot 专属积分」与
+   * 「Qwen 专属积分」，每条带自己的标题、总额、剩余与到期。早期版本记的「只有
+   * 国际版下发」已作废。
    *
    * 缺席 = 这个账号没有（或上游这次没给），不是「读失败」——两者的处理不同：
-   * 前者界面不画那一列，后者与「积分读不出来」同路。
+   * 前者界面不画对应行，后者与「积分读不出来」同路。
    */
   dedicatedResourcePackages?: readonly QoderDedicatedPackage[] | undefined;
   isQuotaExceeded?: boolean;
@@ -289,9 +297,11 @@ interface QoderWebCreditPackage {
   /**
    * `false` = 这一类**只展示、不计入 {@link QoderWebCredits.total}**。
    *
-   * 目前只有 `org`（团队资源包）会是 `false`：合计的口径是「这个账号自己还能花
-   * 多少」，也就是 `userQuota` + `addOnQuota`；团队包是组织共享池，加进同一个数字
-   * 会让读数虚高。缺席等同于 `true`，所以老的缓存与老宿主的载荷读起来行为不变。
+   * 合计口径 = 基础积分（`userQuota`）+ 加量积分（`addOnQuota`）+ **计入合计的
+   * 专属积分**（标题中英任一含 Qwen 的专属积分，见
+   * {@link QoderWebDedicatedPackage.counted}）。团队资源包（`org`）是组织共享池，
+   * 不属于这个账号自己能花的额度，所以它是 `false`（只展示、标「不计入合计」）。
+   * 缺席等同于 `true`，所以老的缓存与老宿主的载荷读起来行为不变。
    */
   counted?: boolean;
 }
@@ -363,6 +373,12 @@ interface QoderWebCredits {
    * issue #31 的语义拆分：这个值此前伪装成 `packages[].expiresAtMs`，于是
    * 「14 天试用到期」被显示成「积分包到期」。它与积分紧急度是两件事，所以既不进
    * `expiringSoon`，也不进 `nearestExpiryMs`，更不参与池排序。
+   *
+   * **过滤规则与 {@link QoderWebCredits.baseExpiresAtMs} 相同**：哨兵值（>= 9000 年，
+   * 实测 `253402214400000`）、非正数、非有限数一律视为「没有可用时刻」→ 字段**缺席**，
+   * 不会再输出 9999 哨兵。它是 `baseExpiresAtMs` 的同源字段（同一个 `expiresAt`），
+   * 区别只在于 `baseExpiresAtMs` 多了 `refreshAt` 回退并且在无基础积分时不输出；
+   * `planExpiresAtMs` 只认 `expiresAt`。
    */
   planExpiresAtMs?: number;
 
@@ -423,9 +439,13 @@ interface QoderWebAccountCredit {
   retryAtMs?: number;
   /** `retryAtMs` 的来源（`upstream-reported` / `quota-refresh` / …）。 */
   retrySource?: string;
-  /** 普通积分总额；缺席 = 这次没读到（**不是 0**）。 */
+  /**
+   * 基础 + 加量 + **计入合计的专属积分**（Qwen 等计入的专属积分）的剩余总额；
+   * 不含团队资源包与只展示的专属积分（如 Qoder Bot 专属积分）。
+   * 缺席 = 这次没读到（**不是 0**）。
+   */
   credits?: number;
-  /** 普通积分的分批；缺席理由同 `credits`。 */
+  /** 基础 / 加量 / 团队积分包的分批；缺席理由同 `credits`。 */
   creditPackages?: readonly QoderWebCreditPackage[];
   /**
    * 这一行账号的基础积分到期时刻（ms）。
@@ -934,4 +954,4 @@ declare function quotaRefreshOfStored(snapshot: Readonly<Record<string, {
   quotaRefreshAtMs?: number;
 };
 //#endregion
-export { Config, PoolGate, QODER_CONNECT_VERSION, QODER_GITHUB_URL, QoderWebAccountCredit, apply, asVolatile, catalogSnapshotDeclaresEfforts, clearAnnouncedFailoversFrom, credentialOutcomeOf, creditsOf, creditsWithExpiry, failoverAnnounceKey, inject, liveQuotaExhaustion, liveRequestProbe, name, poolAllowsFailover, queueWaitMsOf, quotaRefreshOf, quotaRefreshOfAccount, quotaRefreshOfStored, regionEnabled, regionHasCredential, regionStateOf, retryPolicyOf, serveSavedCatalog, settingsNamespaceOf, shouldAnnounceFailoverOnce, shouldRecordPoolFailure, unwrapVolatile, withHardTimeout };
+export { Config, PoolGate, QODER_CONNECT_VERSION, QODER_GITHUB_URL, QoderWebAccountCredit, QoderWebDedicatedPackage, apply, asVolatile, catalogSnapshotDeclaresEfforts, clearAnnouncedFailoversFrom, credentialOutcomeOf, creditsOf, creditsWithExpiry, failoverAnnounceKey, inject, liveQuotaExhaustion, liveRequestProbe, name, poolAllowsFailover, queueWaitMsOf, quotaRefreshOf, quotaRefreshOfAccount, quotaRefreshOfStored, regionEnabled, regionHasCredential, regionStateOf, retryPolicyOf, serveSavedCatalog, settingsNamespaceOf, shouldAnnounceFailoverOnce, shouldRecordPoolFailure, unwrapVolatile, withHardTimeout };

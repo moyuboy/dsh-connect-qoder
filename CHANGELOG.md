@@ -2,6 +2,88 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.27.1-local.17 (2026-12-16)
+
+> **按全仓审查结论做的一轮升级：积分规则抽成单一实现、补齐边界防御、修复设置写入
+> 与自动签到生命周期、CLI 退出共用宿主锁、补上可长期运行的回归测试。**
+> 已确认口径不变：合计 = 基础 + 加量 + 计入合计的专属积分（Qwen 类计入，Qoder Bot 类
+> 不计入）；排序分值仍取合计；无到期/无数据的降级规则与哨兵过滤逻辑保持原样。
+
+### 修复（边界与兼容）
+
+- **只有专属积分的账号悬停整段消失**（`lib/client.js`）：`creditDetailOf` 原先在
+  `packages` 为空时直接返回 `undefined`，即使 `dedicatedPackages` 里有内容；回退合计
+  也漏算 `counted === true` 的专属积分。现在仅两者都空才返回 `undefined`，回退合计
+  包含计入的专属积分。
+- **团队积分在 `available` 缺席时被隐藏**（`lib/host-heartbeat-BrpIt64I.js`）：
+  `parseUsage` 原把 `available` 缺失归一成 `false`，而消费端按 `!== false` 判定展示。
+  改为保留三态（布尔原样、缺席不写键），与 `readDedicatedPackages` 的约定一致。
+- **非有限数值进入合计**：`readBucket`/`orgResourcePackage`/`creditsOf`/`creditsTotal`
+  改为只接受有限数，`NaN`/`Infinity`/`1e999` 等按缺席处理，不污染读数与排序。
+- **到期时间过滤覆盖不全**：`planExpiresAtMs` 与专属积分 `expiresAtMs` 也走
+  `usableCreditExpiryMs`（哨兵 `>= 9000 年`、`<= 0`、非有限/非数字省略字段）；
+  客户端对 `baseExpiresAtMs`/专属到期再做一次同样防御，非法值显示「未知」，
+  不再出现 1970 / 9999 / Invalid Date。`baseCreditExpiresAtMs` 行为保持不变。
+- **畸形输入防御**：`creditsOf`/`creditsTotal` 对非数组/非对象专属积分、`null`、
+  缺字段做防御，不抛错、不产生 `NaN/Infinity` 合计。
+
+### 结构
+
+- **新增 `lib/credit-rules.js`**：积分口径的唯一实现（纯 ESM、零外部依赖），提供
+  `creditsOf`、`creditsTotal`、`usableCreditExpiryMs`、`baseCreditExpiresAtMs`、
+  `dedicatedCountedInTotal`；`lib/index.js` 与 `lib/bin.js` 删除各自重复实现并改为
+  引用它，`index.js` 仍导出 `creditsOf`。空数据语义保持：`creditsOf({})` 返回 `total: 0`
+  空 packages，`creditsTotal({})` 返回 `undefined`。
+- **设置写入只保留一层槽位合并**（`lib/index.js`）：删除路由层多余的 `mergeSlotWise`
+  与无调用方的 `isRecord`；此前它可能把整份 config 当作 `regions` 补丁交给
+  `mutateField`，产生 `regions.regions` 等嵌套并可能找错 describe 行。现在路由直接透传
+  客户端 `{region: slot}`，由 `mutateField` 基于插件当前 `regions` 做槽位合并；
+  `submitRegionSettings` 路径不变。
+- **设置命名空间精确匹配**：`pluginRow()` 改为 `String(row.ns) === settingsNs`
+  （来源 `settingsNamespaceOf(ctx)`），不再 `includes` 模糊匹配。
+- **自动签到生命周期守卫**：`autoCheckinTick` 入口与每个 `await` 后、`scheduleAutoCheckin`、
+  `syncAutoCheckin` 均检查 `stopped`；`stopAutoCheckin` 先置 `stopped = true`，卸载后在途
+  tick 不得重新挂 timer，正常开关/调度语义不变。
+- **CLI `logout` 共用宿主文件锁**（`lib/bin.js`）：`removeDataFile` 在
+  `withFileLock(path, …)` 内执行 `stat`/`rm`，与宿主写入互斥；加锁本身失败也如实归入
+  `failed`（非零退出码），输出格式与 `cleared/absent/failed` 分类不变。
+- **CLI 与宿主共用积分规则**：`creditsTotal`/`baseCreditExpiresAtMs`/专属计入判据/到期
+  过滤均来自 `lib/credit-rules.js`；`status` 字段与文本保持不变。
+
+### 客户端与类型/文档
+
+- 积分桶标签从 `CREDIT_PACKAGE_LABELS` 硬编码迁到中英 locale 键
+  （`composer.packageBase` / `composer.packageAddon` / `composer.packageOrg` /
+  未知桶 `composer.packageOther`），中文界面不再裸显英文内部键；中英 key 与占位符均对称。
+- 更正客户端/模块/`lib/index.d.ts` 中过期注释与类型说明：合计口径包含计入的专属积分、
+  `QoderUsage.dedicatedResourcePackages` 在 CN 也可能返回、`userQuota`/`addOnQuota`
+  补 `unit?: string`、`planExpiresAtMs` 说明哨兵过滤、导出 `QoderWebDedicatedPackage`。
+- README / README.en / `docs/DESIGN.md` 同步当前口径：基础积分到期来自套餐周期
+  `expiresAt → refreshAt`（随套餐周期展示、不进排序）；tooltip 含团队与专属积分；
+  不再声称存在已删除的「套餐 {at} 到期」UI。`docs/DESIGN.md` 写明三层到期语义与
+  `scoreOf` 仍取合计。
+
+### 测试与校验
+
+- **新增 `scripts/credit-rules.test.mjs`**（Node 内置 `node:test`，**13 个用例**，无宿主 peer
+  依赖）：覆盖合计口径（4,333 示例）、Qwen/Bot 标题判据、团队包 `available` 三态、
+  无基础不带 `baseExpiresAtMs`、哨兵/0/负数/非有限过滤（base/plan/专属）、畸形输入防御、
+  空数据语义与 `creditsOf`/`creditsTotal` 一致。`package.json` 的 `test` 改为运行它；
+  `check` = `verify-artifacts` + 该测试。
+- **`scripts/verify-artifacts.mjs`**：语法 targets 扩为 **6 个**（纳入
+  `lib/credit-rules.js`）；locale 对称检查扩为 **key + `{占位符}` 集合** 双重校验并加入
+  4 个占位符自检样本；仍为 10 项检查，全部通过（locale 键 365 个，占位符全部一致）。
+- 本轮验证：6 个运行时 JS `node --check` 全过；`verify-artifacts` 10 passed, 0 failed；
+  `credit-rules.test.mjs` 13 passed, 0 failed。历史临时探针已清理（未入库）。
+
+### 需真机确认
+
+1. 重启后客户端设置页/积分悬停/CLI `status` 正常；只有专属积分或团队包 `available`
+   缺席的账号显示符合预期。
+2. 设置页保存模型/账号池后配置结构正常（无 `regions.regions` 嵌套），兄弟区域保留。
+3. 卸载/重载插件后自动签到不再重新挂定时任务；`logout` 在宿主运行中能正常清理。
+4. 无基础/无到期/哨兵/异常数值在界面显示「未知」而非 1970/9999/Invalid Date。
+
 ## 1.27.1-local.16 (2026-12-13)
 
 > **Qwen 专属积分改计入合计。** 上一版把专属积分整体排除在合计外，那个口径错了：
