@@ -1,7 +1,8 @@
 // Isolate the heartbeat path: point $DSH_HOME at a fresh temp dir BEFORE the
 // module under test (which reads it via resolveDshHome) is imported.
 import { mkdtempSync } from 'node:fs'
-import { join } from 'node:path'
+import { rm } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-connect-qoder-test-'))
@@ -9,11 +10,17 @@ process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-connect-qoder-test-'))
 import { describe, expect, it } from 'vitest'
 import {
   PROCESS_PROBE_OPTIONS,
+  clearHostHeartbeat,
   isHeartbeatProcessAlive,
   processStartProbe,
   processStartTimeMs,
+  qoderHostHeartbeatPath,
+  readHostHeartbeat,
   type QoderHostHeartbeat,
+  writeHostHeartbeat,
 } from '../src/host-heartbeat.ts'
+
+const currentProcessStartedAt = processStartTimeMs(process.pid) ?? Date.now()
 
 function heartbeat(overrides: Partial<QoderHostHeartbeat>): QoderHostHeartbeat {
   return {
@@ -22,6 +29,7 @@ function heartbeat(overrides: Partial<QoderHostHeartbeat>): QoderHostHeartbeat {
     pluginVersion: 'test',
     registeredAt: Date.now(),
     pid: process.pid,
+    processStartedAtMs: currentProcessStartedAt,
     ...overrides,
   }
 }
@@ -79,8 +87,33 @@ describe('processStartTimeMs', () => {
 describe('isHeartbeatProcessAlive', () => {
   it('reports a matching current-process heartbeat as alive', () => {
     const startedAt = processStartTimeMs(process.pid) ?? Date.now()
-    // Registered at process start (within the 60s skew allowance).
-    expect(isHeartbeatProcessAlive(heartbeat({ registeredAt: startedAt }))).toBe(true)
+    expect(isHeartbeatProcessAlive(heartbeat({ registeredAt: Date.now(), processStartedAtMs: startedAt }))).toBe(true)
+  })
+
+  it('reports alive when the host process started long before the plugin registered', () => {
+    const startedAt = processStartTimeMs(process.pid) ?? Date.now()
+    // The natural case for an installed/reloaded plugin: host uptime > 60s at registration.
+    expect(isHeartbeatProcessAlive(heartbeat({
+      registeredAt: startedAt + 120_000,
+      processStartedAtMs: startedAt,
+    }))).toBe(true)
+  })
+
+  it('reports stale when the recorded process start differs from the live process', () => {
+    const startedAt = processStartTimeMs(process.pid) ?? Date.now()
+    expect(isHeartbeatProcessAlive(heartbeat({ processStartedAtMs: startedAt + 120_000 }))).toBe(false)
+    expect(isHeartbeatProcessAlive(heartbeat({ processStartedAtMs: startedAt - 120_000 }))).toBe(false)
+    expect(isHeartbeatProcessAlive(heartbeat({ processStartedAtMs: Number.NaN }))).toBe(false)
+  })
+
+  it('falls back to registeredAt for legacy heartbeats without processStartedAtMs', () => {
+    const startedAt = processStartTimeMs(process.pid) ?? Date.now()
+    const legacyOn = heartbeat({ registeredAt: startedAt })
+    delete legacyOn.processStartedAtMs
+    expect(isHeartbeatProcessAlive(legacyOn)).toBe(true)
+    const legacyOff = heartbeat({ registeredAt: startedAt + 120_000 })
+    delete legacyOff.processStartedAtMs
+    expect(isHeartbeatProcessAlive(legacyOff)).toBe(false)
   })
 
   it('reports an absent pid as dead', () => {
@@ -90,5 +123,35 @@ describe('isHeartbeatProcessAlive', () => {
   it('rejects a pid that is not a positive integer', () => {
     expect(isHeartbeatProcessAlive(heartbeat({ pid: 0 }))).toBe(false)
     expect(isHeartbeatProcessAlive(heartbeat({ pid: Number.NaN }))).toBe(false)
+  })
+})
+
+describe('write / read / clear heartbeat', () => {
+  it('creates a missing DSH_HOME directory and records the process start time', async () => {
+    const previous = process.env['DSH_HOME']
+    const fresh = join(dirname(qoderHostHeartbeatPath()), 'fresh-home')
+    process.env['DSH_HOME'] = fresh
+    try {
+      await expect(writeHostHeartbeat()).resolves.toBeUndefined()
+      const written = await readHostHeartbeat()
+      expect(written?.pid).toBe(process.pid)
+      expect(typeof written?.processStartedAtMs).toBe('number')
+      expect(written?.processStartedAtMs).toBeGreaterThan(0)
+    } finally {
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+      await rm(fresh, { recursive: true, force: true })
+    }
+  })
+
+  it('clears a heartbeat when the home directory is already missing', async () => {
+    const previous = process.env['DSH_HOME']
+    process.env['DSH_HOME'] = join(dirname(qoderHostHeartbeatPath()), 'never-created-home')
+    try {
+      await expect(clearHostHeartbeat()).resolves.toBeUndefined()
+    } finally {
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+    }
   })
 })

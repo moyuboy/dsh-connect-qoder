@@ -66,7 +66,6 @@ function formatClock(atMs: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 import {
-  draftBaseFor,
   effectiveMemberIds,
   poolFailureText,
   usableMemberIds,
@@ -171,14 +170,20 @@ export interface AccountPoolProps {
 export function AccountPool(props: AccountPoolProps): ReactNode {
   const { t, region, pool, settingsScope, siblingBusy, canWrite, onChanged, onBusyChange, accountTools, onSelectAccount } = props
   const [nowMs, setNowMs] = useState(() => Date.now())
-  const [dirty, setDirty] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState<string | undefined>(undefined)
-  const [actionError, setActionError] = useState<string | undefined>(undefined)
+  /**
+   * 所有会受区域切换影响的编辑/忙碌/确认状态都按区域保存。
+   *
+   * `AccountPool` 在卡片里跨 tab 复用同一个实例（只换 `region` prop）：
+   * 全局单份的 dirty 会让 CN 的草稿在 Global 显示成未保存，在 Global 保存/
+   * 放弃还会把 CN 的 dirty 清掉；全局的批量锁/确认条也会把旧区域的忙碌状态
+   * 带到新区域。按区域键控后，切走的草稿留给原区域，切回来仍在。
+   */
+  const [draftByRegion, setDraftByRegion] = useState<Partial<Record<QoderWebRegion, { pool: PoolPreferences; dirty: boolean }>>>({})
+  const [savingByRegion, setSavingByRegion] = useState<Partial<Record<QoderWebRegion, boolean>>>({})
+  const [saveErrorByRegion, setSaveErrorByRegion] = useState<Partial<Record<QoderWebRegion, string | undefined>>>({})
+  const [actionErrorByRegion, setActionErrorByRegion] = useState<Partial<Record<QoderWebRegion, string | undefined>>>({})
   /** 正在跑的批量动作（'checkin' | 'test'），undefined = 空闲。两者互斥。 */
-  const [batchAction, setBatchAction] = useState<'checkin' | 'test' | undefined>(undefined)
-  /** 任一批量动作在跑。两个按钮共用同一把锁，避免签到与测试交错。 */
-  const batchBusy = batchAction !== undefined
+  const [batchActionByRegion, setBatchActionByRegion] = useState<Partial<Record<QoderWebRegion, 'checkin' | 'test' | undefined>>>({})
   /**
    * 正在跑「行内测试」的那一行账号 id；undefined = 空闲。
    *
@@ -192,15 +197,9 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
    *     line in the log」。workbuddy 用一个 id + 一个动作名，因为它行内还有
    *     remove；这里删除已经由 `removingId` 单独表达，所以只需要一个 id。
    */
-  const [rowTestingId, setRowTestingId] = useState<string | undefined>(undefined)
-  /**
-   * 行内测试在飞。**它不进遮罩**，但仍然是锁：表里的测试按钮彼此互斥，批量
-   * 按钮也要禁用——批量与单行交错会让两拨探针同时打向宿主，谁的结果是谁就
-   * 说不清了。
-   */
-  const rowTestBusy = rowTestingId !== undefined
+  const [rowTestingByRegion, setRowTestingByRegion] = useState<Partial<Record<QoderWebRegion, string | undefined>>>({})
   /** 正在删除的账号 id；undefined = 空闲。删除过程中锁住整张表。 */
-  const [removingId, setRemovingId] = useState<string | undefined>(undefined)
+  const [removingByRegion, setRemovingByRegion] = useState<Partial<Record<QoderWebRegion, string | undefined>>>({})
   /**
    * 等待二次确认的「删除账号」目标 id。
    *
@@ -212,7 +211,49 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
    * （workbuddy 的删除是「暂时隐藏」、可 rescan 找回，所以它不需要确认；这里
    * 没有第二来源可按，必须有）。
    */
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | undefined>(undefined)
+  const [confirmDeleteByRegion, setConfirmDeleteByRegion] = useState<Partial<Record<QoderWebRegion, string | undefined>>>({})
+  /** 当前区域的状态视图；异步 handler 闭包各自持有发起时的 region 与对应 setter。 */
+  const dirty = draftByRegion[region]?.dirty === true
+  const saving = savingByRegion[region] === true
+  const saveError = saveErrorByRegion[region]
+  const actionError = actionErrorByRegion[region]
+  const batchAction = batchActionByRegion[region]
+  const rowTestingId = rowTestingByRegion[region]
+  const removingId = removingByRegion[region]
+  const confirmDeleteId = confirmDeleteByRegion[region]
+  /** 任一批量动作在跑。两个按钮共用同一把锁，避免签到与测试交错。 */
+  const batchBusy = batchAction !== undefined
+  /**
+   * 行内测试在飞。**它不进遮罩**，但仍然是锁：表里的测试按钮彼此互斥，批量
+   * 按钮也要禁用——批量与单行交错会让两拨探针同时打向宿主，谁的结果是谁就
+   * 说不清了。
+   */
+  const rowTestBusy = rowTestingId !== undefined
+  const draftPool = draftByRegion[region]?.pool ?? null
+  const draftRegion: QoderWebRegion | undefined = draftByRegion[region] !== undefined ? region : undefined
+  const regionRef = useRef(region)
+  regionRef.current = region
+  const setSavingFor = (target: QoderWebRegion, next: boolean): void => {
+    setSavingByRegion(prev => ({ ...prev, [target]: next }))
+  }
+  const setSaveErrorFor = (target: QoderWebRegion, next: string | undefined): void => {
+    setSaveErrorByRegion(prev => ({ ...prev, [target]: next }))
+  }
+  const setActionErrorFor = (target: QoderWebRegion, next: string | undefined): void => {
+    setActionErrorByRegion(prev => ({ ...prev, [target]: next }))
+  }
+  const setBatchActionFor = (target: QoderWebRegion, next: 'checkin' | 'test' | undefined): void => {
+    setBatchActionByRegion(prev => ({ ...prev, [target]: next }))
+  }
+  const setRowTestingFor = (target: QoderWebRegion, next: string | undefined): void => {
+    setRowTestingByRegion(prev => ({ ...prev, [target]: next }))
+  }
+  const setRemovingFor = (target: QoderWebRegion, next: string | undefined): void => {
+    setRemovingByRegion(prev => ({ ...prev, [target]: next }))
+  }
+  const setConfirmDeleteFor = (target: QoderWebRegion, next: string | undefined): void => {
+    setConfirmDeleteByRegion(prev => ({ ...prev, [target]: next }))
+  }
   /**
    * 二次确认条要**接住键盘焦点**：点「删除」后原按钮从 DOM 消失，焦点会掉到
    * body；进入确认时把焦点放到「取消」（破坏性操作里更安全的那颗），Esc 与
@@ -228,7 +269,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
     cancelDeleteRef.current?.focus()
   }, [confirmDeleteId])
   const leaveDeleteConfirm = (accountId: string): void => {
-    setConfirmDeleteId(undefined)
+    setConfirmDeleteFor(region, undefined)
     const focusBack = (): void => { deleteButtonRefs.current.get(accountId)?.focus() }
     // jsdom 不一定有 rAF；没有就退回定时器，行为一致。
     if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(focusBack)
@@ -240,9 +281,9 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
   useEffect(() => {
     setLog(logStore.get(region) ?? [])
   }, [region])
-  const [draftRegion, setDraftRegion] = useState<string | undefined>(undefined)
-  const [draftPool, setDraftPool] = useState<PoolPreferences | null>(null)
   const mounted = useRef(true)
+  /** 每个区域的草稿编辑代次：保存完成时若用户已继续编辑，不能把新的 dirty 清掉。 */
+  const draftGenerations = useRef<Partial<Record<QoderWebRegion, number>>>({})
   /** 幽灵成员自愈的防重入标记（见 render 前的那个 effect）。 */
   const pruningRef = useRef(false)
   useEffect(() => {
@@ -334,13 +375,18 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
   })()
   /** 用户排过序吗？没排过时名次不算数，界面必须这么说。 */
   const orderIsManual = active.orderAccountIds.some(id => active.memberAccountIds.includes(id))
-  const effective = pool?.effectiveMemberAccountIds?.slice() ??
-    effectiveMemberIds({
-      savedEffective: pool?.effectiveMemberAccountIds ?? [],
-      draftMembers: active.memberAccountIds,
-      listedIds: listed,
-      dirty,
-    })
+  /**
+   * Host 恒定下发 `effectiveMemberAccountIds`（即使草稿已经改脏），所以不能
+   * 再写 `pool?.effectiveMemberAccountIds?.slice() ?? effectiveMemberIds(...)`：
+   * `??` 的右侧永远不会执行，脏草稿下「已选 N/M」与批量按钮读的还是保存值。
+   * 由 helper 按 `dirty` 选：干净时信 Host，脏时从草稿成员推导。
+   */
+  const effective = effectiveMemberIds({
+    savedEffective: pool?.effectiveMemberAccountIds ?? [],
+    draftMembers: active.memberAccountIds,
+    listedIds: listed,
+    dirty,
+  })
   const canEditPool = settingsScope !== undefined && canWrite && !siblingBusy
   /** 该区域是否提供每日签到（决定整列与批量按钮是否出现）。 */
   const checkinOn = pool?.checkinSupported === true
@@ -386,11 +432,14 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
           : pool.targetModelSource === 'none' ? t('row.poolTargetNone') : null
 
   const editDraft = useCallback((update: (prev: PoolPreferences) => PoolPreferences) => {
-    setDraftPool(update(draftBaseFor<PoolPreferences>(draftPool, draftRegion, region, saved)))
-    setDraftRegion(region)
-    setDirty(true)
-    setSaveError(undefined)
-  }, [draftPool, draftRegion, region, saved])
+    const target = region
+    draftGenerations.current[target] = (draftGenerations.current[target] ?? 0) + 1
+    setDraftByRegion(prev => ({
+      ...prev,
+      [target]: { pool: update(prev[target]?.pool ?? saved), dirty: true },
+    }))
+    setSaveErrorByRegion(prev => ({ ...prev, [target]: undefined }))
+  }, [region, saved])
 
   const toggleMember = (accountId: string, next: boolean) => {
     editDraft(prev => ({
@@ -426,20 +475,40 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
 
   const savePool = async (): Promise<void> => {
     if (settingsScope === undefined) return
-    setSaving(true)
-    setSaveError(undefined)
+    const target = region
+    const startGeneration = draftGenerations.current[target] ?? 0
+    const poolToSave = active
+    setSavingFor(target, true)
+    setSaveErrorFor(target, undefined)
     try {
-      await writePoolPreferences(settingsScope, region, active)
-      setDraftPool(active)
-      setDirty(false)
+      await writePoolPreferences(settingsScope, target, poolToSave)
+      // 保存期间若用户又改了该区域草稿，不清掉新的 dirty；切到别的区域
+      // 也不影响另一个区域的草稿。只在值仍是这一版时摘掉脏标记。
+      setDraftByRegion(prev => {
+        const current = prev[target]
+        if (current === undefined) return prev
+        const stillSame = (draftGenerations.current[target] ?? 0) === startGeneration
+        return { ...prev, [target]: { ...current, dirty: stillSame ? false : current.dirty } }
+      })
       try { await onChanged?.() } catch { /* reconciled on the next poll */ }
     } catch (error) {
-      setSaveError(isFileContentionWriteError(error)
+      setSaveErrorFor(target, isFileContentionWriteError(error)
         ? `${t('row.poolSaveFailed', { message: String((error as Error)?.message ?? error) })}${t('row.saveContentionHint')}`
         : t('row.poolSaveFailed', { message: String((error as Error)?.message ?? error) }))
     } finally {
-      if (mounted.current) setSaving(false)
+      if (mounted.current) setSavingFor(target, false)
     }
+  }
+  /** 放弃当前区域的草稿；另一个区域的草稿保持不动。 */
+  const discardPoolDraft = (): void => {
+    const target = region
+    draftGenerations.current[target] = (draftGenerations.current[target] ?? 0) + 1
+    setDraftByRegion(prev => {
+      const next = { ...prev }
+      delete next[target]
+      return next
+    })
+    setSaveErrorFor(target, undefined)
   }
 
   /**
@@ -450,17 +519,18 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
    * （失败原因）。「今天已领」是**正常**结果，不该显示成失败。
    */
   const runCheckinBatch = async (): Promise<void> => {
-    setActionError(undefined)
+    const target = region
+    setActionErrorFor(target, undefined)
     // 与测试同规：先开账本、当场写「开始」那一行，结果由进度轮询逐条补（签到
     // 也是串行的，一次一个账号、每两个之间还留了间隔；等整批回来才写，几行
     // 日志会共用同一秒的时间戳）。
-    loggedBatchIds.current = new Set()
+    loggedBatchIds.current[target] = new Set()
     appendLog({
       atMs: Date.now(),
       text: t('row.poolLogCheckinStart', { count: effective.length }),
       tone: 'info',
     })
-    setBatchAction('checkin')
+    setBatchActionFor(target, 'checkin')
     try {
       const response = await fetch(withQoderRouteAction(QODER_POOL_PATH, region, 'checkin'), {
         method: 'POST',
@@ -482,18 +552,18 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
       }
       try { await onChanged?.() } catch { /* reconciled on the next poll */ }
     } catch (error) {
-      if (mounted.current) setActionError(String((error as Error)?.message ?? error))
+      if (mounted.current) setActionErrorFor(target, String((error as Error)?.message ?? error))
     } finally {
-      if (mounted.current) setBatchAction(undefined)
+      if (mounted.current) setBatchActionFor(target, undefined)
     }
   }
 
   const appendLog = useCallback((entry: PoolLogEntry) => {
-    setLog(entries => {
-      const next = [entry, ...entries].slice(0, LOG_LIMIT)
-      logStore.set(region, next)
-      return next
-    })
+    const next = [entry, ...(logStore.get(region) ?? [])].slice(0, LOG_LIMIT)
+    logStore.set(region, next)
+    // 旧区域的异步回调可能在新区域渲染之后才落日志：只写它自己的 logStore，
+    // 不去覆盖当前正在显示的另一个区域的 log state。
+    if (regionRef.current === region) setLog(next)
   }, [region])
 
   /**
@@ -503,11 +573,12 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
    * 完整结果，是权威答案）。两边都调 `*RowOnce`，由这里去重；每批开始时清空，
    * 因为同一个账号的两**批**结果该各留一行。
    */
-  const loggedBatchIds = useRef<Set<string>>(new Set())
+  const loggedBatchIds = useRef<Partial<Record<QoderWebRegion, Set<string>>>>({})
 
   const logTestRowOnce = useCallback((row: QoderWebPoolTestRow, atMs: number): void => {
-    if (loggedBatchIds.current.has(row.accountId)) return
-    loggedBatchIds.current.add(row.accountId)
+    const ledger = loggedBatchIds.current[region] ?? (loggedBatchIds.current[region] = new Set())
+    if (ledger.has(row.accountId)) return
+    ledger.add(row.accountId)
     appendLog({
       atMs,
       // `probeLabelOf` 要的是「结论出在什么时刻」：读缓存里的旧测量与刚测出来
@@ -518,8 +589,9 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
   }, [appendLog, t])
 
   const logCheckinRowOnce = useCallback((row: QoderWebPoolCheckinRow, atMs: number): void => {
-    if (loggedBatchIds.current.has(row.accountId)) return
-    loggedBatchIds.current.add(row.accountId)
+    const ledger = loggedBatchIds.current[region] ?? (loggedBatchIds.current[region] = new Set())
+    if (ledger.has(row.accountId)) return
+    ledger.add(row.accountId)
     // 「今天已领」是正常结果，不该显示成失败——只有真的失败才用 warn。
     appendLog({ atMs, text: checkinLogText(t, row), tone: row.status === 'failed' ? 'warn' : 'ok' })
   }, [appendLog, t])
@@ -595,17 +667,18 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
    */
   const runTestBatch = async (onlyAccountId?: string): Promise<void> => {
     const inline = onlyAccountId !== undefined
+    const targetRegion = region
     // 连点保护：已有任何测试（行内或批量）在飞就不再叠第二拨探针。
     if (batchBusy || rowTestBusy) return
-    setActionError(undefined)
-    if (inline) setRowTestingId(onlyAccountId)
+    setActionErrorFor(targetRegion, undefined)
+    if (inline) setRowTestingFor(targetRegion, onlyAccountId)
     else {
       // 整批：先开账本，再**当场**写「开始」这一行。
       //
       // 「开始」不能等响应回来才写——那时结果可能已经逐条落过，开始句会排在
       // 它们下面（日志是新的在上），读起来像「测完了才开始」。当场写，时间也
       // 是用户按下按钮的时间。
-      loggedBatchIds.current = new Set()
+      loggedBatchIds.current[targetRegion] = new Set()
       appendLog({
         atMs: Date.now(),
         // 计数用卡片手里的成员数：宿主会跳过「凭据已不在」的幽灵成员，所以它
@@ -614,7 +687,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
         text: t('row.poolLogTestStart', { count: effective.length, model: pool?.targetModelId || t('row.modelUnknown') }),
         tone: 'info',
       })
-      setBatchAction('test')
+      setBatchActionFor(targetRegion, 'test')
     }
     try {
       const url = inline
@@ -682,7 +755,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
     } catch (error) {
       if (!mounted.current) return
       const message = String((error as Error)?.message ?? error)
-      setActionError(message)
+      setActionErrorFor(targetRegion, message)
       // 失败也要在日志里留一行。批量时遮罩会消失、横幅会被下一次动作清掉，行内
       // 时连遮罩都没有，而探针烧掉的额度不会——活动日志是事后唯一能查「那次为
       // 什么没结果」的地方（workbuddy 同规：它的 runRowTest 在 catch 里既
@@ -705,8 +778,8 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
       }
     } finally {
       if (!mounted.current) return
-      if (inline) setRowTestingId(undefined)
-      else setBatchAction(undefined)
+      if (inline) setRowTestingFor(targetRegion, undefined)
+      else setBatchActionFor(targetRegion, undefined)
     }
   }
 
@@ -719,9 +792,10 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
    * 现在两件事彻底分开：移出池 = 取消勾选并保存；删除 = 这里，且要二次确认。
    */
   const runDeleteAccount = async (accountId: string): Promise<void> => {
-    setActionError(undefined)
-    setRemovingId(accountId)
-    setConfirmDeleteId(undefined)
+    const targetRegion = region
+    setActionErrorFor(targetRegion, undefined)
+    setRemovingFor(targetRegion, accountId)
+    setConfirmDeleteFor(targetRegion, undefined)
     try {
       const url = `${withQoderRegionAndAction(QODER_POOL_PATH, region, 'remove')}&${QODER_POOL_ACCOUNT_PARAM}=${encodeURIComponent(accountId)}`
       const response = await fetch(url, {
@@ -740,15 +814,26 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
       appendLog({ atMs: Date.now(), text: t('row.poolRowRemoved', { accountName }), tone: 'ok' })
       // 硬删会连带把池名单与区域选择里的残骸收掉。草稿里若还留着这个 id，保存
       // 会把它写回去、复活成一个勾不上的幽灵——这里跟着一起摘掉。
-      if (draftPool !== null && draftRegion === region) {
-        setDraftPool({ ...draftPool, memberAccountIds: draftPool.memberAccountIds.filter(id => id !== accountId) })
-        if (draftPool.memberAccountIds.includes(accountId)) setDirty(true)
-      }
+      setDraftByRegion(prev => {
+        const draft = prev[targetRegion]
+        if (draft === undefined || !draft.pool.memberAccountIds.includes(accountId)) return prev
+        draftGenerations.current[targetRegion] = (draftGenerations.current[targetRegion] ?? 0) + 1
+        return {
+          ...prev,
+          [targetRegion]: {
+            pool: { ...draft.pool, memberAccountIds: draft.pool.memberAccountIds.filter(id => id !== accountId) },
+            dirty: true,
+          },
+        }
+      })
       try { await onChanged?.() } catch { /* reconciled on the next poll */ }
     } catch (error) {
-      if (mounted.current) setActionError(String((error as Error)?.message ?? error))
+      if (mounted.current) setActionErrorFor(targetRegion, String((error as Error)?.message ?? error))
     } finally {
-      if (mounted.current) { setRemovingId(undefined); setConfirmDeleteId(undefined) }
+      if (mounted.current) {
+        setRemovingFor(targetRegion, undefined)
+        setConfirmDeleteFor(targetRegion, undefined)
+      }
     }
   }
 
@@ -1038,7 +1123,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
               : <button
                   type="button"
                   className="dsm-btn dsm-btn-primary"
-                  disabled={!canEditPool || effective.length === 0 || batchBusy || rowTestBusy}
+                  disabled={!canEditPool || effective.length === 0 || batchBusy || rowTestBusy || dirty}
                   onClick={() => { void runCheckinBatch() }}
                 >
                   {batchAction === 'checkin' ? t('row.poolCheckingIn') : t('row.poolCheckinAll')}
@@ -1046,7 +1131,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
             <button
               type="button"
               className="dsm-btn dsm-btn-outline"
-              disabled={!canEditPool || effective.length === 0 || batchBusy || rowTestBusy || targetMisses}
+              disabled={!canEditPool || effective.length === 0 || batchBusy || rowTestBusy || targetMisses || dirty}
               title={pool?.targetModelSource === 'none'
                 ? t('row.poolTargetNone')
                 : pool?.targetModelSource === 'stale' ? t('row.poolTargetStale', { model: pool.staleTargetModelId ?? '' }) : undefined}
@@ -1062,10 +1147,15 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
             {batchAction === undefined
               ? null
               : <span className="dsm-qoder-pool-hint">{t('row.poolBusyHint')}</span>}
+            {/* 批量动作由宿主按**已保存**成员执行；草稿未保存时若放行，界面
+                的“已选 N 个”与实际会跑的成员不是同一组。明确禁用并就地说明。 */}
+            {dirty
+              ? <span className="dsm-qoder-pool-hint">{t('row.poolSaveBeforeBatch')}</span>
+              : null}
             {/* 两颗按钮为什么都不能点，就写在它们旁边。这句话原来是一块琥珀色
                 横幅挂在成员表下方——离它解释的按钮整整一屏，而且让页面上唯一
                 有颜色的东西成了一句话脚注，而不是一个错误。 */}
-            {batchAction === undefined && effective.length === 0
+            {!dirty && batchAction === undefined && effective.length === 0
               ? <span className="dsm-qoder-pool-hint">{t('row.poolNoneSelectedHint')}</span>
               : null}
           </div>
@@ -1292,7 +1382,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
                     className="dsm-btn dsm-btn-outline dsm-qoder-pool-small-btn"
                     title={rowTestingId === account.accountId ? t('row.poolTesting') : t('row.poolRowTest')}
                     aria-label={rowTestingId === account.accountId ? t('row.poolTesting') : t('row.poolRowTest')}
-                    disabled={!canEditPool || batchBusy || rowTestBusy || targetMisses}
+                    disabled={!canEditPool || batchBusy || rowTestBusy || targetMisses || dirty}
                     onClick={() => { void runTestBatch(account.accountId) }}
                   >
                     {rowTestingId === account.accountId ? t('row.poolTesting') : t('row.poolRowTest')}
@@ -1348,7 +1438,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
                           title={t('row.poolRowDeleteHint')}
                           aria-label={t('row.poolRowDeleteAria', { accountName: name })}
                           disabled={!canEditPool || removingId !== undefined}
-                          onClick={() => { setConfirmDeleteId(account.accountId) }}
+                    onClick={() => { setConfirmDeleteFor(region, account.accountId) }}
                         >
                           {removingId === account.accountId ? t('row.poolRowDeleting') : t('row.poolRowDelete')}
                         </button>
@@ -1406,7 +1496,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
         accountTools={accountTools}
         onEdit={editDraft}
         onSave={() => { void savePool() }}
-        onDiscard={() => { setDraftPool(saved); setDraftRegion(region); setDirty(false); setSaveError(undefined) }}
+        onDiscard={discardPoolDraft}
       />
 
       {/* 这里**不再**重复「国内版与国际版互相独立」那句话（用户实拍：「都重复
@@ -1552,7 +1642,7 @@ function RenderSettings(props: {
           <span className="dsm-qoder-usage-cheer-star" aria-hidden="true">★</span>
         </a>
         <div className="dsm-qoder-pool-save-buttons">
-          {saveError === undefined ? null : <span className="dsm-qoder-pool-pending">{saveError}</span>}
+        {saveError === undefined ? null : <span className="dsm-qoder-pool-pending" role="alert">{saveError}</span>}
           {/* 「放弃修改」恒在（未改动时禁用），与模型保存行一致——条件渲染会让
               这一行在改动/还原之间左右跳动。 */}
           <button type="button" className="dsm-btn dsm-btn-outline" disabled={!canEditPool || saving || !dirty} onClick={onDiscard}>{t('row.poolDiscard')}</button>

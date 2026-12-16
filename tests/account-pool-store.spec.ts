@@ -314,3 +314,71 @@ describe('issue #31/#32：签到批次与窗口时刻的落盘', () => {
     expect(raw).not.toMatch(/eyJ[A-Za-z0-9_-]+\./u)
   })
 })
+
+describe('strict write-path read + missing home', () => {
+  it('creates a missing DSH_HOME directory before locking', async () => {
+    process.env['DSH_HOME'] = join(home, 'fresh-home')
+    await expect(writePoolProbes('cn', { alpha: { outcome: 'ok', atMs: 1 } })).resolves.toBeUndefined()
+    expect((await readPoolProbes('cn'))['alpha']?.outcome).toBe('ok')
+  })
+
+  it('does not rewrite a corrupt JSON store (bytes stay identical)', async () => {
+    const path = qoderPoolStorePath('cn')
+    const original = '{ not json'
+    await writeFile(path, original, 'utf8')
+    await expect(writePoolProbes('cn', { alpha: { outcome: 'ok', atMs: 1 } })).resolves.toBeUndefined()
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+
+  it('refuses to downgrade a newer format version (version 2 stays intact)', async () => {
+    const path = qoderPoolStorePath('cn')
+    const original = JSON.stringify({
+      version: 2,
+      probes: { alpha: { outcome: 'ok', atMs: 1 } },
+      futureField: { keep: true },
+    }, null, 2)
+    await writeFile(path, original, 'utf8')
+    await expect(writePoolProbes('cn', { beta: { outcome: 'ok', atMs: 2 } })).resolves.toBeUndefined()
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+
+  it('refuses to rewrite when any probe entry is malformed (no silent row deletion)', async () => {
+    const path = qoderPoolStorePath('cn')
+    const original = JSON.stringify({
+      version: 1,
+      probes: {
+        good: { outcome: 'ok', atMs: 1 },
+        bad: { outcome: 'ok' },
+      },
+    }, null, 2)
+    await writeFile(path, original, 'utf8')
+    await expect(writePoolProbes('cn', { alpha: { outcome: 'ok', atMs: 1 } })).resolves.toBeUndefined()
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+
+  it('refuses to rewrite when a credits batch or window entry is malformed', async () => {
+    const path = qoderPoolStorePath('cn')
+    const badCredits = JSON.stringify({
+      version: 1,
+      probes: {},
+      credits: { alpha: [{ atMs: 1, validityDays: 0 }] },
+    })
+    await writeFile(path, badCredits, 'utf8')
+    await writePoolDocument('cn', { windows: { alpha: 1 } })
+    expect(await readFile(path, 'utf8')).toBe(badCredits)
+
+    const badWindow = JSON.stringify({ version: 1, probes: {}, windows: { alpha: 0 } })
+    await writeFile(path, badWindow, 'utf8')
+    await writePoolDocument('cn', { probes: { alpha: { outcome: 'ok', atMs: 1 } } })
+    expect(await readFile(path, 'utf8')).toBe(badWindow)
+  })
+
+  it('drops probes with non-finite atMs / retryAtMs on read (1e999 → Infinity)', async () => {
+    const path = qoderPoolStorePath('cn')
+    await writeFile(path, '{"version":1,"probes":{'
+      + '"infAt":{"outcome":"ok","atMs":1e999},'
+      + '"infRetry":{"outcome":"rate-limited","atMs":1,"retryAtMs":1e999},'
+      + '"good":{"outcome":"ok","atMs":2}}}', 'utf8')
+    expect(Object.keys(await readPoolProbes('cn'))).toEqual(['good'])
+  })
+})

@@ -236,6 +236,34 @@ describe('胶囊数字跟着计费号走', () => {
     expect(text).toContain('888')
     await unmount()
   })
+
+  it('servingUnavailable（所有 current=false）：胶囊显示 —，不把排除号宣称为当前计费', async () => {
+    const doc = takenOverDoc([
+        { accountId: 'ddd', accountName: 'ddd', current: false, credits: 888 },
+        { accountId: 'ding', accountName: 'acct-b', current: false, credits: 777 },
+      ])
+    ;(doc['pool'] as Record<string, unknown>)['servingUnavailable'] = true
+    stubFetch({ table: 'none', doc })
+    const { text, title, unmount } = await mountTrigger()
+    expect(text).toContain('—')
+    expect(text).not.toContain('888')
+    expect(title).toBeNull()
+    await unmount()
+  })
+
+  it('有 current 字段但全为 false（无 servingUnavailable 标记）：不回退选中号，显示 —', async () => {
+    const doc = takenOverDoc([
+      { accountId: 'ddd', accountName: 'ddd', current: false, credits: 888 },
+      { accountId: 'ding', accountName: 'acct-b', current: false, credits: 777 },
+    ])
+    ;(doc['pool'] as Record<string, unknown>)['servingUnavailable'] = false
+    stubFetch({ table: 'none', doc })
+    const { text, title, unmount } = await mountTrigger()
+    expect(text).toContain('—')
+    expect(text).not.toContain('888')
+    expect(title).toBeNull()
+    await unmount()
+  })
 })
 
 /**

@@ -2,6 +2,87 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.29.1 — 2026-12-16
+
+> **多轮审查后的修复与合并缺口补齐。** 两轮独立审查确认：1.29.0 的积分口径与大部分
+> local.17 移植到位，但几处合并遗漏、并发状态、存储覆盖、CLI 参数与隐私路径仍会出错。
+> 本轮逐项修复并补回归测试；确认的积分合计、哨兵/降级规则与 `scoreOf` 排序口径不变。
+
+### 宿主与 CLI
+- **跨区域刷新互相丢弃**：`usageReadGeneration` 改为按 `QoderRegion` 维护，cn/global
+  并发 `/usage` 刷新不再因另一方递增全局代次而丢失结果。
+- **删除账号设置清理竞态**：`submitRegionSettings`/`clearSelection`/`updateMembership`
+  返回并可 `await`；设置写入由 `mutateField` 串行队列在最 setting row 上合并（只提交
+  局部 region/pool 补丁，不再展开旧内存整槽），删除选中账号后 `accountId` 与
+  `memberAccountIds` 不会复活；`/accounts` 与 `/pool` 删除路由统一等待清理与
+  `refreshUsage`。缓存读取支持按解析出的 `accountId` 匹配，自动档删首账号后旧余额
+  不再挂到新账号。
+- **批量测试收尾时间戳**：探针在每行测量完成时保存 `atMs`，批次收尾复用同一批探针，
+  不再用收尾 `Date.now()` 重打时间戳击穿 `probeSupersedes`（观测时间不倒退）；过滤
+  无凭据传输失败行；导入逐条写入以 `written` 计数并报告已写/总数。
+- **探针 403 判据对齐**：`QoderProbeError` 增加可选 `code` 并由 Host 透传；
+  `outcomeOfFailure` 仅在 HTTP 401 或业务码 `105` 判 `credential-rejected`，
+  其余未确认 403/auth 降级 `unavailable` 冷却，不再永久踢出账号。
+- **路由来源与错误边界**：所有注册路由统一经过 `loopbackOrigin` 校验（无 Origin 的
+  本地调用仍放行）并包外层异常处理；`readBody` 超限返回 413 JSON 而不再先
+  `destroy` 连接；覆盖 settings/env 来源的行级测试存在性检查；池视图先按可解析凭据
+  过滤幽灵成员，避免伪造 failover/`priorityAccountId`；signed-in 分支补充
+  `selectionLost`。
+- **CLI 参数严格化**：支持 `--region=cn|global`；缺值、空值、非法区域、未知/拼错
+  flag、多余位置参数等在 `logout` 任何文件操作前以退出码 2 拒绝；`logout` 在父目录
+  不存在时将目标文件视作 `absent` 而非 `failed`；`regionArgOf` 改读实际参数；入口加
+  `isDirectRun` 守卫，import 不再执行 CLI。
+- **隐私脱敏**：jobToken 交换日志移除真实账号名与 uid；所有上游错误消息拼接前经共享
+  `redactSensitiveText` 脱敏（覆盖 `pt-`/`drt-`/`jt-`、JWT、`personal_token`/`token=`
+  键值、账号与邮箱等），CLI `safeMessage` 复用同一规则。
+
+### 存储、心跳与迁移
+- **写前严格读取**：池测量与自动签到状态写入改用严格读取（仅 `ENOENT` 视为空文档；
+  JSON 损坏、版本不符、结构/坏条目非法时拒绝覆盖并保留原文件；读路径保持宽松），
+  不再在写回时清空损坏/旧版本数据。
+- **目录创建**：写路径在获取文件锁前创建父目录（`accounts.mutate`、池/签到写入、
+  心跳写入），`DSH_HOME` 尚不存在时不再因锁文件 ENOENT 失败。
+- **有限数校验**：`isProbe` 的 `atMs`/`retryAtMs` 与 `isState.lastAttemptAtMs` 要求
+  `Number.isFinite`，`1e999`/Infinity 不会导致冷却永不解除或当窗不重试。
+- **心跳进程启动时刻**：心跳记录 `processStartedAtMs`（进程启动时间）并与活进程
+  启动时间比较，修复宿主运行超过 60 秒后加载/重载插件恒判 `stale`；旧文件缺该字段
+  时保留兼容逻辑。
+- **预览跨区标注**：`previewTransferFile` 透传 `domain`；客户端据此标注并默认取消
+  不属于当前区域的条目；类型补充 `domain?`。
+
+### 客户端
+- **账号池状态按区域**：`AccountPool` 的草稿/dirty/saving/saveError、批量/行测试/
+  删除锁与确认条全部按区域隔离；旧保存完成后不覆盖另一区域；脏草稿时已选计数与
+  批量按钮按草稿成员计算（批量操作在未保存草稿下禁用并提示先保存）；保存错误带
+  `role="alert"`。
+- **设置写入失败可见**：四个区域开关与切换账号/`renderRejected` 的 `writeAccountSlot`
+  补齐 `.catch`，按目标区域显示错误并 `role="alert"`；成功后刷新对应区域 usage；
+  模型保存错误同样 `role="alert"`。
+- **积分面板并发与焦点**：拆分 usage 读取时刻与账号表刷新，避免打开面板/测试刷新后
+  误报“未更新”；`runTestAll`/`switchTo` 使用区域+代次令牌，切区/卸载清理旧 interval，
+  旧批次不污染新区状态；`servingUnavailable` 或全行 `current=false` 时不再回退选中号
+  并挂“当前计费”标题（显示 `—`）；portal dialog 增加打开聚焦、Tab 循环、Escape/关闭
+  归还焦点（设置跳转不抢焦点）。
+- **样式 token 迁移补齐**：卡片 CSS 的旧 `--dsw-alias-brand-primary`（36 处）、
+  硬编码 `rgba(86,134,254,…)`（11 处）、旧 `outline:2px solid`（9 处）与亮色不可见
+  hover 底色迁移到 `--dsw-alias-state-business-primary` / `color-mix` /
+  `--dsw-focus-ring-width`/`--dsw-focus-ring-color`；模型保存条补 sticky/底色；
+  `styles.spec.ts` 增加守卫断言。
+- **账号转移**：导入成功后成功/跳过反馈可见（不再被关闭对话框清回 idle）；切区重置
+  对话框/选择/预览/导入勾选；无选择与数量不符文案中英本地化（新增对称键
+  `row.transferNoSelection`/`row.transferCountMismatch`/`row.transferOtherRegion`/
+  `row.poolSaveBeforeBatch`）。
+
+### 文档与验证
+- 更正 1.29.0 条目的描述与实际一致；新增本条。README/DESIGN 继续保持与行为一致。
+- 新增宿主/客户端/存储/CLI 回归测试：跨区 usage 刷新、设置清理 await、批次时间戳、
+  probe 403 判据、路由 Origin/413/异常 JSON、settings 行级测试、幽灵成员、池跨区草稿
+  与锁、Composer 竞态/焦点/stale、导入成功反馈/跨区标注、CLI 参数与退出码等。
+- 验证结果（本机，Windows）：`tsc -p tsconfig.json --noEmit` 与
+  `tsc -p tsconfig.client.json --noEmit` 通过；`vitest run` 构建前 1637 passed / 20 skipped，
+  构建后复跑 1639 passed / 18 skipped（74 files：72 passed / 2 skipped 文件）；构建与
+  `verify-entry-artifacts` 通过；`privacy.spec.ts` 与 `readme-parity.spec.ts` 通过。
+
 ## 1.29.0 — 2026-12-16
 
 > **统一合并：以 `moyuboy/main` 1.28.3 为基线，保留远端 1.28.x 的新能力与测试覆盖，

@@ -147,7 +147,7 @@ describe('QODER_CARD_CSS', () => {
     expect(panelTab).not.toContain('border-radius')
 
     expect(ruleOf(QODER_CARD_CSS, 'dsm-qoder-panel-tab-active'))
-      .toContain('border-bottom-color:var(--dsw-alias-brand-primary')
+      .toContain('border-bottom-color:var(--dsw-alias-state-business-primary')
 
     // 选中态挂在按钮自己身上（这是文档 tab 条，不是「一格一个卡片」）。
     expect(ruleOf(QODER_CARD_CSS, 'dsm-qoder-tab-cell')).toContain('border-radius')
@@ -215,6 +215,25 @@ describe('QODER_CARD_CSS', () => {
     expect(chip).not.toContain('text-overflow')
     // 名字会省略号截断，胶囊必须不被压缩。
     expect(chip).toContain('flex:none')
+  })
+
+  it('卡片样式已迁到宿主主题/焦点令牌，模型保存条与账号池保存条同形地钉底', () => {
+    // 0.3 把 brand-primary 指向近黑/近白；卡片段仍旧 token 会让选中态/链接/焦点
+    // 环与 composer 段不一致。这里守住整段，而不是只挑一条规则看。
+    expect(QODER_CARD_CSS).not.toContain('--dsw-alias-brand-primary')
+    expect(QODER_CARD_CSS).not.toContain('rgba(86,134,254')
+    expect(QODER_CARD_CSS).not.toContain('outline:2px solid')
+    expect(QODER_CARD_CSS).toContain('--dsw-alias-state-business-primary,#5686fe')
+    expect(QODER_CARD_CSS).toContain('var(--dsw-focus-ring-width,2px)')
+    expect(QODER_CARD_CSS).toContain('var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe))')
+    expect(QODER_CARD_CSS).toContain('var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.14))')
+
+    const modelBar = ruleOf(QODER_CARD_CSS, 'dsm-qoder-model-actions') ?? ''
+    expect(modelBar).toContain('position:sticky')
+    expect(modelBar).toContain('bottom:0')
+    expect(modelBar).toContain('z-index:2')
+    expect(modelBar).toContain('padding-bottom:8px')
+    expect(modelBar).toContain('background:var(--dsw-alias-bg-layer-3,#2a2c33)')
   })
 })
 

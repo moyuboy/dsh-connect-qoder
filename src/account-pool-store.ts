@@ -10,8 +10,8 @@
  * @module dsh-connect-qoder/account-pool-store
  */
 
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { QoderPoolProbe, QoderPoolProbeSource } from './account-pool.ts'
@@ -62,11 +62,12 @@ export interface QoderStoredCheckinBatch {
 
 /** Whether a parsed value looks like a stored probe. */
 function isProbe(value: unknown): value is QoderPoolProbe {
-  if (typeof value !== 'object' || value === null) return false
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const candidate = value as Record<string, unknown>
   return typeof candidate['outcome'] === 'string'
-    && typeof candidate['atMs'] === 'number'
-    && (candidate['retryAtMs'] === undefined || typeof candidate['retryAtMs'] === 'number')
+    && typeof candidate['atMs'] === 'number' && Number.isFinite(candidate['atMs'])
+    && (candidate['retryAtMs'] === undefined
+      || (typeof candidate['retryAtMs'] === 'number' && Number.isFinite(candidate['retryAtMs'])))
     && (candidate['message'] === undefined || typeof candidate['message'] === 'string')
     // A source this build does not recognise is DROPPED, not rejected.
     && (candidate['source'] === undefined || typeof candidate['source'] === 'string')
@@ -147,17 +148,7 @@ export async function readPoolDocument(region: QoderRegion): Promise<QoderPoolDo
   const probes: Record<string, QoderPoolProbe> = {}
   for (const [accountId, probe] of Object.entries(document.probes)) {
     if (accountId === '' || !isProbe(probe)) continue
-    probes[accountId] = {
-      outcome: probe.outcome,
-      atMs: probe.atMs,
-      ...knownProbeSource(probe.source) === undefined ? {} : { source: knownProbeSource(probe.source)! },
-      ...probe.retryAtMs === undefined ? {} : { retryAtMs: probe.retryAtMs },
-      ...knownRetrySource(probe.retrySource) === undefined ? {} : { retrySource: knownRetrySource(probe.retrySource)! },
-      // 排队信息（issue #26）：形状不对就整个丢掉，不猜。
-      ...knownQueue(probe.queue) === undefined ? {} : { queue: knownQueue(probe.queue)! },
-      ...probe.message === undefined ? {} : { message: probe.message },
-      ...probe.modelId === undefined || probe.modelId === '' ? {} : { modelId: probe.modelId },
-    }
+    probes[accountId] = normalizeProbe(probe)
   }
   const credits: Record<string, QoderStoredCheckinBatch[]> = {}
   if (typeof document.credits === 'object' && document.credits !== null) {
@@ -175,6 +166,132 @@ export async function readPoolDocument(region: QoderRegion): Promise<QoderPoolDo
     }
   }
   return { probes, credits, windows }
+}
+
+/** Keep only the fields of a probe this build understands (lenient read view). */
+function normalizeProbe(probe: QoderPoolProbe): QoderPoolProbe {
+  return {
+    outcome: probe.outcome,
+    atMs: probe.atMs,
+    ...knownProbeSource(probe.source) === undefined ? {} : { source: knownProbeSource(probe.source)! },
+    ...probe.retryAtMs === undefined ? {} : { retryAtMs: probe.retryAtMs },
+    ...knownRetrySource(probe.retrySource) === undefined ? {} : { retrySource: knownRetrySource(probe.retrySource)! },
+    // 排队信息（issue #26）：形状不对就整个丢掉，不猜。
+    ...knownQueue(probe.queue) === undefined ? {} : { queue: knownQueue(probe.queue)! },
+    ...probe.message === undefined ? {} : { message: probe.message },
+    ...probe.modelId === undefined || probe.modelId === '' ? {} : { modelId: probe.modelId },
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function ioErrorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const code = (error as Record<string, unknown>)['code']
+  return typeof code === 'string' && code !== '' ? code : undefined
+}
+
+function poolWriteRefused(path: string, reason: string): Error {
+  return new Error(`refusing to rewrite the Qoder pool store: ${path} ${reason}; the existing file was left untouched`)
+}
+
+/**
+ * 写路径专用的严格校验：只允许「文件不存在」被当作空文档。
+ *
+ * 宽松读（{@link readPoolDocument}）是给展示/排名用的——坏一条丢一条，总比
+ * 没有读数好。写路径却要拿读到的结果整体覆盖文件：若沿用宽松读，损坏 JSON、
+ * version 不符或坏条目都会变成「空/被过滤后的旧值」，下一次写 probe 或签到
+ * 就把其他账号的探测记录与积分到期凭据一起抹掉。所以这里**任何**会被宽松读
+ * 丢弃/改写的结构都拒绝写入，让原文件保持逐字节不变。
+ */
+async function readPoolDocumentForWrite(region: QoderRegion): Promise<QoderPoolDocument> {
+  const path = qoderPoolStorePath(region)
+  let raw: string
+  try {
+    raw = await readFile(path, 'utf8')
+  } catch (error) {
+    if (ioErrorCode(error) === 'ENOENT') return { probes: {}, credits: {}, windows: {} }
+    throw poolWriteRefused(path, `cannot be read (${ioErrorCode(error) ?? 'unknown error'})`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw poolWriteRefused(path, 'is not valid JSON')
+  }
+  if (!isPlainRecord(parsed)) throw poolWriteRefused(path, 'is not a JSON object')
+  if (parsed['version'] !== STORE_FORMAT_VERSION) {
+    throw poolWriteRefused(path, `has unusable format version (expected ${STORE_FORMAT_VERSION})`)
+  }
+  const rawProbes = parsed['probes']
+  if (!isPlainRecord(rawProbes)) throw poolWriteRefused(path, 'has unusable probes')
+  const probes: Record<string, QoderPoolProbe> = {}
+  for (const [accountId, probe] of Object.entries(rawProbes)) {
+    if (accountId === '' || !isStrictStoredProbe(probe)) {
+      throw poolWriteRefused(path, 'has an unusable probe entry')
+    }
+    // Keep the raw validated entry: an unknown future optional field/label must
+    // survive a rewrite rather than being normalized away.
+    probes[accountId] = probe
+  }
+  const rawCredits = parsed['credits']
+  const credits: Record<string, QoderStoredCheckinBatch[]> = {}
+  if (rawCredits !== undefined) {
+    if (!isPlainRecord(rawCredits)) throw poolWriteRefused(path, 'has unusable credits')
+    for (const [accountId, batches] of Object.entries(rawCredits)) {
+      if (accountId === '' || !Array.isArray(batches)) throw poolWriteRefused(path, 'has unusable credits')
+      const kept: QoderStoredCheckinBatch[] = []
+      for (const batch of batches) {
+        const known = knownBatch(batch)
+        if (known === undefined) throw poolWriteRefused(path, 'has an unusable credit batch')
+        const amount = (batch as Record<string, unknown>)['amount']
+        if (amount !== undefined && known.amount === undefined) {
+          throw poolWriteRefused(path, 'has an unusable credit batch amount')
+        }
+        kept.push(batch as QoderStoredCheckinBatch)
+      }
+      credits[accountId] = kept
+    }
+  }
+  const rawWindows = parsed['windows']
+  const windows: Record<string, number> = {}
+  if (rawWindows !== undefined) {
+    if (!isPlainRecord(rawWindows)) throw poolWriteRefused(path, 'has unusable windows')
+    for (const [accountId, atMs] of Object.entries(rawWindows)) {
+      if (accountId === '' || typeof atMs !== 'number' || !Number.isFinite(atMs) || atMs <= 0) {
+        throw poolWriteRefused(path, 'has an unusable window entry')
+      }
+      windows[accountId] = atMs
+    }
+  }
+  return { probes, credits, windows }
+}
+
+/**
+ * Strict probe shape for writes: besides the basic `isProbe` fields, every
+ * optional field that the lenient reader would otherwise strip (unknown
+ * source/retrySource labels, invalid queue, non-string modelId) must already
+ * be valid. That avoids silently normalizing away information while merging.
+ */
+function isStrictStoredProbe(value: unknown): value is QoderPoolProbe {
+  if (!isProbe(value)) return false
+  const candidate = value as unknown as Record<string, unknown>
+  // Unknown source/retrySource labels are forward-compatible strings; they are
+  // kept verbatim (not dropped) because the raw entry is preserved above.
+  if (candidate['retrySource'] !== undefined && typeof candidate['retrySource'] !== 'string') return false
+  if (candidate['modelId'] !== undefined && typeof candidate['modelId'] !== 'string') return false
+  if (candidate['queue'] !== undefined) {
+    const queue = candidate['queue']
+    if (!isPlainRecord(queue)) return false
+    const count = queue['queueCount']
+    const type = queue['queueType']
+    if (count !== undefined && (typeof count !== 'number' || !Number.isFinite(count) || count < 0)) return false
+    if (type !== undefined && (typeof type !== 'string' || type === '')) return false
+    if (knownQueue(queue) === undefined) return false
+  }
+  return true
 }
 
 /**
@@ -250,8 +367,15 @@ export async function writePoolDocument(
     && Object.keys(windows).length === 0) return
   const path = qoderPoolStorePath(region)
   try {
+    // `withFileLock` creates `<path>.lock` with `wx` and requires the parent
+    // directory to exist; `writeFileAtomic` would create it, but only after
+    // the lock is already held. Create it first on the write path only.
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await withFileLock(path, async () => {
-      const existing = await readPoolDocument(region)
+      // Strict read: a corrupt/version-mismatched/bad-entry store must not be
+      // rewritten from a lenient (empty or filtered) view; the refusal is
+      // caught below and leaves the existing file byte-for-byte untouched.
+      const existing = await readPoolDocumentForWrite(region)
       // 只读数组在合并处展开成可变副本（`widen`）：写进文档的形状必须是普通
       // 数组，否则下一次读回来时 `Array.isArray` 之外的类型假设会不成立。
       const mergedCredits: Record<string, QoderStoredCheckinBatch[]> = { ...existing.credits }

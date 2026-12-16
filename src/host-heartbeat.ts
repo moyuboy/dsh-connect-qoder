@@ -15,8 +15,8 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { QODER_CONNECT_VERSION } from './version.ts'
 
@@ -35,6 +35,15 @@ export interface QoderHostHeartbeat {
   registeredAt: number
   /** Host process PID, to distinguish a stale heartbeat after a crash. */
   pid: number
+  /**
+   * Epoch milliseconds when the host process started (from the OS process
+   * table), not when this plugin registered. A PID can be reused after a
+   * crash, so liveness compares the live process's start time with this field.
+   *
+   * Optional for backward compatibility with heartbeat files written before
+   * this field existed.
+   */
+  processStartedAtMs?: number
 }
 
 /** Absolute path of the host heartbeat file. */
@@ -132,7 +141,16 @@ export function isHeartbeatProcessAlive(heartbeat: QoderHostHeartbeat): boolean 
   }
   const startedAt = processStartTimeMs(heartbeat.pid)
   if (startedAt === undefined) return true
-  // Allow one second of clock skew between the ps timestamp and Date.now().
+  if (heartbeat.processStartedAtMs !== undefined) {
+    if (!Number.isFinite(heartbeat.processStartedAtMs)) return false
+    // Compare two observations of the SAME process's start time: clock skew is
+    // small, whereas registeredAt is arbitrary (the host may have been running
+    // for hours before this plugin registered or reloaded).
+    return Math.abs(startedAt - heartbeat.processStartedAtMs) < 60_000
+  }
+  // Legacy heartbeat (no processStartedAtMs): retain the previous check against
+  // registeredAt. It can falsely report stale for a host that registered late,
+  // which is exactly why new files record the process start time instead.
   return Math.abs(startedAt - heartbeat.registeredAt) < 60_000
 }
 
@@ -147,12 +165,17 @@ export async function readHostHeartbeat(): Promise<QoderHostHeartbeat | undefine
     const pid = document['pid']
     const registeredAt = document['registeredAt']
     if (typeof pid !== 'number' || typeof registeredAt !== 'number') return undefined
+    const processStartedAtMs = typeof document['processStartedAtMs'] === 'number'
+      && Number.isFinite(document['processStartedAtMs'])
+      ? document['processStartedAtMs']
+      : undefined
     return {
       version: HEARTBEAT_FORMAT_VERSION,
       package: 'dsh-connect-qoder',
       pluginVersion: typeof document['pluginVersion'] === 'string' ? document['pluginVersion'] : QODER_CONNECT_VERSION,
       registeredAt,
       pid,
+      ...processStartedAtMs === undefined ? {} : { processStartedAtMs },
     }
   } catch {
     return undefined
@@ -161,14 +184,19 @@ export async function readHostHeartbeat(): Promise<QoderHostHeartbeat | undefine
 
 /** Write the heartbeat for the current process. */
 export async function writeHostHeartbeat(): Promise<void> {
+  const path = qoderHostHeartbeatPath()
+  // Ensure the directory exists before writeFile (fresh/custom DSH_HOME).
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const processStartedAtMs = processStartTimeMs(process.pid)
   const heartbeat: QoderHostHeartbeat = {
     version: HEARTBEAT_FORMAT_VERSION,
     package: 'dsh-connect-qoder',
     pluginVersion: QODER_CONNECT_VERSION,
     registeredAt: Date.now(),
     pid: process.pid,
+    ...processStartedAtMs === undefined ? {} : { processStartedAtMs },
   }
-  await writeFile(qoderHostHeartbeatPath(), `${JSON.stringify(heartbeat, null, 2)}\n`, { mode: 0o600 })
+  await writeFile(path, `${JSON.stringify(heartbeat, null, 2)}\n`, { mode: 0o600 })
 }
 
 /** Remove the heartbeat; called when the plugin is disposed. */

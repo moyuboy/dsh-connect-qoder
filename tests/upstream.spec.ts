@@ -16,6 +16,7 @@ import {
   isQoderUpstreamError,
   upstreamUnavailableOf,
   contentAdmissionOf,
+  redactSensitiveText,
   QoderUpstreamError,
   QoderUpstreamClient,
   QODER_REGIONS,
@@ -1820,5 +1821,105 @@ describe('chatStream 的 session_id 稳定性（issue #42）', () => {
     expect(bodies).toHaveLength(1)
     expect(typeof bodies[0]!.session_id).toBe('string')
     expect((bodies[0]!.session_id as string).length).toBeGreaterThan(0)
+  })
+})
+
+describe('privacy: upstream logs and error messages redact account data', () => {
+  it('redactSensitiveText removes tokens, JWT, email and account identity while keeping codes', () => {
+    const raw = [
+      'HTTP 403 {"code":"110","message":"blocked","access_token":"pt-example-secret","refresh_token":"drt-example-secret",',
+      '"email":"account-a@example.com","uid":"uid-example","name":"acct-example","jwt":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.sig-example"}',
+      'personal_token=pt-example-secret token=abc123 subCode=RESOURCE_LIMIT code=110',
+      'Authorization: Bearer jt-example-secret link https://example.test/path?token=pt-example-secret&code=10605',
+    ].join(' ')
+    const safe = redactSensitiveText(raw)
+    expect(safe).not.toMatch(/pt-example-secret|drt-example-secret|abc123|jt-example-secret|account-a@example\.com|uid-example|acct-example|eyJhbGciOiJIUzI1NiJ9/)
+    expect(safe).toContain('HTTP 403')
+    expect(safe).toContain('"code":"110"')
+    expect(safe).toContain('code=110')
+    expect(safe).toContain('subCode=RESOURCE_LIMIT')
+    expect(safe).toContain('code=10605')
+    expect(safe).toContain('[redacted]')
+  })
+
+  it('成功交换日志不泄露真实账号名、uid 或任何 token', async () => {
+    const logs: string[] = []
+    const fetchImpl = (async (url: string | URL) => {
+      const u = String(url)
+      if (u.includes('/api/v1/jobToken/exchange')) {
+        return new Response(JSON.stringify({ token: 'sash-example-secret', expires_at: '2027-01-01T00:00:00Z' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (u.includes('jobToken')) {
+        return new Response(JSON.stringify({
+          id: 'uid-example-real',
+          name: 'acct-example-name',
+          expireTime: Date.now() + 1e6,
+          securityOauthToken: 'jt-example-secret',
+          refreshToken: 'jrt-example-secret',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`unexpected fetch ${u}`)
+    }) as unknown as typeof fetch
+    const client = new QoderUpstreamClient('cn', { fetch: fetchImpl, logger: message => logs.push(message) })
+    await client.exchangeJobToken('pt-example-pat-token')
+    const text = logs.join('\n')
+    expect(text).toContain('jobToken 已交换')
+    expect(text).not.toMatch(/acct-example-name|uid-example-real|pt-example-pat-token|jt-example-secret|jrt-example-secret|sash-example-secret/)
+  })
+
+  it('sash 交换失败日志不打印上游响应正文（哪怕正文回显凭据/账号）', async () => {
+    const logs: string[] = []
+    const fetchImpl = (async (url: string | URL) => {
+      const u = String(url)
+      if (u.includes('/api/v1/jobToken/exchange')) {
+        return new Response('sash failure body pt-example-secret account-a@example.com uid-example', { status: 500 })
+      }
+      if (u.includes('jobToken')) {
+        return new Response(JSON.stringify({
+          id: 'uid-example-real',
+          name: 'acct-example-name',
+          expireTime: Date.now() + 1e6,
+          securityOauthToken: 'jt-example-secret',
+          refreshToken: 'jrt-example-secret',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`unexpected fetch ${u}`)
+    }) as unknown as typeof fetch
+    const client = new QoderUpstreamClient('cn', { fetch: fetchImpl, logger: message => logs.push(message) })
+    await client.exchangeJobToken('pt-example-pat-token')
+    const text = logs.join('\n')
+    expect(text).toContain('sash 令牌交换失败')
+    expect(text).not.toMatch(/sash failure body|pt-example-secret|account-a@example\.com|uid-example/)
+  })
+
+  it('上游错误 message 对凭据/邮箱/uid 脱敏但仍保留 HTTP 状态与业务码', async () => {
+    const body = JSON.stringify({
+      code: '110',
+      message: 'blocked',
+      access_token: 'pt-example-secret',
+      refresh_token: 'drt-example-secret',
+      email: 'account-a@example.com',
+      uid: 'uid-example',
+      jwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.sig-example',
+    })
+    const fetchImpl = (async () => new Response(body, {
+      status: 400,
+      headers: { 'content-type': 'application/json' },
+    })) as unknown as typeof fetch
+    const client = new QoderUpstreamClient('cn', { fetch: fetchImpl })
+    let error: unknown
+    try {
+      await client.exchangeJobToken('pt-example-pat-token')
+    } catch (caught) {
+      error = caught
+    }
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    const message = (error as QoderUpstreamError).message
+    expect(message).toContain('HTTP 400')
+    expect(message).toContain('110')
+    expect(message).not.toMatch(/pt-example-secret|drt-example-secret|account-a@example\.com|uid-example|eyJhbGciOiJIUzI1NiJ9/)
   })
 })

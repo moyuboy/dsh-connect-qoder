@@ -435,6 +435,12 @@ export interface QoderTransferPreviewEntry {
   nickname: string
   email: string
   hasToken: boolean
+  /**
+   * The record's upstream login domain, as written in the file (empty when
+   * absent/unusable). The composer uses it to label/skip records belonging to
+   * the other region before the import call; older Hosts may omit it.
+   */
+  domain?: string
 }
 
 /** The preview answer: the desensitized listing plus the file's total count. */
@@ -1423,6 +1429,11 @@ export type QoderWebUsage =
     source?: 'settings' | 'env' | 'vault'
     /** A saved per-region choice is in effect (false = following the default). */
     selectionExplicit: boolean
+    /**
+     * The saved explicit selection no longer resolves to a credential and the
+     * Host fell back to another account. Same meaning as the signed-out field.
+     */
+    selectionLost?: boolean
     accounts: readonly QoderWebAccount[]
     models: readonly QoderWebModel[]
     enabledModelKeys: readonly string[]

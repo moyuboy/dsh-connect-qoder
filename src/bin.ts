@@ -15,7 +15,7 @@
  * @module dsh-connect-qoder/bin
  */
 
-import { QoderUpstreamClient, isQoderUpstreamError, QODER_REGIONS } from './upstream.ts'
+import { QoderUpstreamClient, isQoderUpstreamError, QODER_REGIONS, redactSensitiveText } from './upstream.ts'
 import type { QoderDedicatedPackage, QoderRegion } from './upstream.ts'
 import { deriveFingerprint } from './cosy.ts'
 import { QODER_PAT_ENV_VARS, patFromEnv } from './credentials.ts'
@@ -23,18 +23,23 @@ import { qoderAccountsPath, QoderAccountStore } from './accounts.ts'
 import { qoderPoolStorePath } from './account-pool-store.ts'
 import { piAiRuntimeInfo } from './pi-ai-runtime.ts'
 import { readHostHeartbeat, isHeartbeatProcessAlive, qoderHostHeartbeatPath } from './host-heartbeat.ts'
+import { existsSync, realpathSync } from 'node:fs'
 import { rm, stat } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { baseCreditExpiresAtMs, creditsTotal, dedicatedCountedInTotal, usableCreditExpiryMs } from './credit-rules.ts'
 
 const JSON_SCHEMA_VERSION = 2
 const REGION_KEYS: readonly QoderRegion[] = ['cn', 'global']
 
-/** Remove token-like strings from an unexpected diagnostic message. */
-function safeMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error))
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu, '[redacted token]')
-    .replace(/(\b(?:code|token|refresh_token|access_token)=)[^&\s]+/giu, '$1[redacted]')
+/**
+ * Remove token-like strings from an unexpected diagnostic message.
+ *
+ * 与 upstream.ts 的错误/日志共用同一份脱敏规则，避免 CLI 与宿主出现两种脱敏口径。
+ */
+export function safeMessage(error: unknown): string {
+  return redactSensitiveText(error instanceof Error ? error.message : String(error))
 }
 
 // 财务数值与到期判定统一来自共享的纯积分规则模块（宿主/CLI 同口径）。
@@ -67,27 +72,55 @@ export type RegionArg =
   | { kind: 'invalid'; reason: string }
 
 /**
- * 三态解析 `--region`（只看第一次出现）。
+ * 三态解析 `--region`，同时严格校验其余 CLI 参数。
  *
- * 以前缺值/拼错会安静地退回「全部区域」，而 `logout` 会删掉每个区域的 vault
- * 与池测量文件——一个输入错误被放大成不可撤销的删除。现在非法参数必须在
- * **任何文件操作之前**终止。
+ * 支持 `--region cn|global` 与 `--region=cn|global`（两者等价）。值缺失、空值、
+ * 以 `-` 开头、区域名非法、重复给 `--region`、未知 flag（如 `--regin`）以及
+ * 多余位置参数（如 `logout cn`）都返回 `invalid`：以前缺值/拼错会安静地退回
+ * 「全部区域」，而 `logout` 会删掉每个区域的 vault 与池测量文件——一个输入错误
+ * 被放大成不可撤销的删除。现在非法参数必须在**任何文件操作之前**终止。
+ *
  */
 export function regionArgOf(argv: readonly string[]): RegionArg {
-  const index = argv.indexOf('--region')
-  if (index === -1) return { kind: 'all', regions: REGION_KEYS }
-  const value = argv[index + 1]
-  if (value === undefined || value === '' || value.startsWith('-')) {
-    return { kind: 'invalid', reason: '--region requires a value' }
+  let region: Exclude<RegionArg, { kind: 'invalid' }> | undefined
+  let commandSeen = false
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index] as string
+    if (arg === '--json') continue
+    if (arg === '--region' || arg.startsWith('--region=')) {
+      if (region !== undefined) return { kind: 'invalid', reason: '--region may only be given once' }
+      let value: string | undefined
+      if (arg === '--region') {
+        value = argv[index + 1]
+        index += 1
+      } else {
+        value = arg.slice('--region='.length)
+      }
+      if (value === undefined || value === '' || value.startsWith('-')) {
+        return { kind: 'invalid', reason: '--region requires a value (cn or global)' }
+      }
+      if (!REGION_KEYS.includes(value as QoderRegion)) {
+        return { kind: 'invalid', reason: `--region ${JSON.stringify(value)} is not a known region (expected cn or global)` }
+      }
+      region = { kind: 'one', regions: [value as QoderRegion] }
+      continue
+    }
+    if (arg.startsWith('-')) {
+      return { kind: 'invalid', reason: `unknown option ${JSON.stringify(arg)}` }
+    }
+    if (arg !== 'doctor' && arg !== 'status' && arg !== 'logout') {
+      return { kind: 'invalid', reason: `unexpected argument ${JSON.stringify(arg)}` }
+    }
+    if (commandSeen) return { kind: 'invalid', reason: `unexpected argument ${JSON.stringify(arg)}` }
+    commandSeen = true
   }
-  if (!REGION_KEYS.includes(value as QoderRegion)) {
-    return { kind: 'invalid', reason: `--region ${JSON.stringify(value)} is not a known region` }
-  }
-  return { kind: 'one', regions: [value as QoderRegion] }
+  // 唯一允许的位置参数是命令词（由 commandArgOf 负责分发）；裸区域值、第二个命令或
+  // 多余的位置参数都已在上面拒绝（`logout --region cn cn` 不会把最后一个 cn 当空气）。
+  return region ?? { kind: 'all', regions: REGION_KEYS }
 }
 
 function regionArg(): RegionArg {
-  return regionArgOf(process.argv)
+  return regionArgOf(process.argv.slice(2))
 }
 
 /**
@@ -99,7 +132,11 @@ function regionArg(): RegionArg {
  */
 export function commandArgOf(argv: readonly string[]): string | undefined {
   return argv.filter(
-    arg => arg !== '--json' && arg !== '--region' && !REGION_KEYS.includes(arg as QoderRegion),
+    arg =>
+      arg !== '--json'
+      && arg !== '--region'
+      && !arg.startsWith('--region=')
+      && !REGION_KEYS.includes(arg as QoderRegion),
   )[0]
 }
 
@@ -319,6 +356,13 @@ function errorCodeOf(error: unknown): string | undefined {
  *   按 failed 报告，不吞成已删/未删。
  */
 async function removeDataFile(path: string): Promise<RemoveResult> {
+  /**
+   * `withFileLock` 在数据文件旁边创建 `.lock`，要求父目录已经存在；若 `$DSH_HOME`
+   * 目录本身还不存在，这个文件当然也不存在，应该报 `absent` 而不是拿不到锁的
+   * `failed`（也不会为了 logout 去凭空创建目录）。
+   */
+  const parent = dirname(path)
+  if (!existsSync(parent)) return { outcome: 'absent', path }
   try {
     return await withFileLock(path, async (): Promise<RemoveResult> => {
       try {
@@ -336,6 +380,7 @@ async function removeDataFile(path: string): Promise<RemoveResult> {
       }
     })
   } catch (error) {
+    if (errorCodeOf(error) === 'ENOENT' && !existsSync(parent)) return { outcome: 'absent', path }
     // 拿锁失败（或锁实现自身抛错）：无法证明文件状态，如实按失败报告。
     return { outcome: 'failed', path, error: safeMessage(error) }
   }
@@ -386,7 +431,15 @@ async function logout(): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const command = commandArgOf(process.argv.slice(2))
+  const argv = process.argv.slice(2)
+  const parsedRegion = regionArgOf(argv)
+  if (parsedRegion.kind === 'invalid') {
+    process.stderr.write(`dsh-connect-qoder: ${parsedRegion.reason}\n`)
+    process.stderr.write('Refusing to run. Usage: dsh-connect-qoder <doctor|status|logout> [--json] [--region cn|global]\n')
+    process.exitCode = 2
+    return
+  }
+  const command = commandArgOf(argv)
   if (command === 'doctor') {
     await doctor()
     return
@@ -403,4 +456,17 @@ async function main(): Promise<void> {
   process.exitCode = command === undefined ? 0 : 2
 }
 
-void main()
+/**
+ * 只在**直接执行**本入口时运行 `main()`；被测试/工具 import 时不得打印 Usage 或写
+ * `process.exitCode`。两边都先 `realpath`，覆盖符号链接与 Windows 路径分隔符差异。
+ */
+export function isDirectRun(moduleUrl: string, argv1: string | undefined): boolean {
+  if (argv1 === undefined) return false
+  try {
+    return realpathSync(fileURLToPath(moduleUrl)) === realpathSync(argv1)
+  } catch {
+    return false
+  }
+}
+
+if (isDirectRun(import.meta.url, process.argv[1])) void main()

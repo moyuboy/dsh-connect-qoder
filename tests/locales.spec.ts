@@ -197,3 +197,27 @@ describe('页头「刷新」控件的文案', () => {
     expect(zh['composer.refreshAccountsFailed']).toMatch(/账号/)
   })
 })
+
+describe('传输与账号池新增文案（中英成对）', () => {
+  it('传输错误与跨区域提示都有中英文，占位符能被真实渲染', () => {
+    for (const lang of ['zh', 'en'] as const) {
+      const dictionary = qoderLocales[lang]
+      expect(dictionary['row.transferNoSelection'].length).toBeGreaterThan(0)
+      expect(dictionary['row.transferOtherRegion'].length).toBeGreaterThan(0)
+      const mismatch = render(dictionary['row.transferCountMismatch'], { returned: '0', selected: '1' })
+      expect(mismatch).toContain('0')
+      expect(mismatch).toContain('1')
+      expect(mismatch).not.toContain('{')
+      expect(mismatch).not.toContain('row.transferCountMismatch')
+    }
+    expect(en['row.transferNoSelection']).toMatch(/no accounts/i)
+    expect(zh['row.transferNoSelection']).toContain('没有勾选')
+    expect(en['row.transferOtherRegion']).toMatch(/other region/i)
+    expect(zh['row.transferOtherRegion']).toContain('其他区域')
+  })
+
+  it('脏草稿禁用批量动作的提示两语都有', () => {
+    expect(en['row.poolSaveBeforeBatch']).toMatch(/save|discard/i)
+    expect(zh['row.poolSaveBeforeBatch']).toMatch(/保存|放弃/)
+  })
+})

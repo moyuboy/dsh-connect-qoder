@@ -203,6 +203,25 @@ function reqWithBody(method: string, url: string, payload: unknown, origin = 'ht
   }
 }
 
+/** A request double whose body is over the 1 MiB cap; tracks whether `destroy` was called. */
+function reqWithOversizeBody(method: string, url: string, origin = 'http://127.0.0.1:1') {
+  let destroyed = false
+  const oversized = Buffer.alloc(1024 * 1024 + 1, 0x61)
+  return {
+    request: {
+      method,
+      url,
+      headers: { origin },
+      on: (ev: string, cb: (c: Buffer) => void) => {
+        if (ev === 'data') cb(oversized)
+        if (ev === 'end') (cb as unknown as { (): void }).call(undefined)
+      },
+      destroy: () => { destroyed = true },
+    },
+    wasDestroyed: () => destroyed,
+  }
+}
+
 /** Response recorder: json() only needs writeHead + end. */
 function response(): {
   res: { writeHead: (status: number, headers?: Record<string, string>) => void, end: (payload?: string) => void }
@@ -292,6 +311,92 @@ describe('registerQoderWebRoutes registration', () => {
     const answer = body() as { models: readonly { key: string, creditMultiplier?: number }[] }
     expect(answer.models[0]!.key).toBe('qfmodel')
     expect(answer.models[0]!.creditMultiplier).toBe(0)
+  })
+})
+
+describe('route security and error boundaries', () => {
+  it('refuses a non-loopback origin on every mounted route without running its handler', async () => {
+    let touched = 0
+    const feed = {
+      campaigns: [{ campaignId: 'c1', actionType: 'CLAIM_BENEFIT', claimStatus: 'CLAIMED', amount: 100 }],
+      campaignUrl: 'https://openapi.qoder.com.cn/growth-page/activity-iframe',
+      showCampaign: true,
+      claimable: false,
+    }
+    const captured = await mountRoutes(deps({
+      accountCredits: async () => { touched += 1; return [] },
+      campaigns: async () => { touched += 1; return feed },
+      refreshModels: async () => { touched += 1; return [] },
+      probeModel: async () => { touched += 1; return { modelId: 'dfmodel', outcome: 'ok', status: 200 } },
+    }))
+    for (const entry of captured) {
+      const { res, status, body } = response()
+      await entry.handler(request('GET', 'https://evil.example', `${entry.path}?region=cn`), res)
+      expect(status(), entry.path).toBe(403)
+      expect(body()).toEqual({ error: 'forbidden' })
+    }
+    expect(touched).toBe(0)
+  })
+
+  it('still allows origin-less local/CLI calls', async () => {
+    const captured = await mountRoutes(deps({
+      probeModel: async () => ({ modelId: 'dfmodel', outcome: 'ok', status: 200 }),
+    }))
+    const handler = findHandler(captured, QODER_PROBE_PATH)
+    const { res, status } = response()
+    await handler(request('GET', undefined, `${QODER_PROBE_PATH}?region=cn&model=dfmodel`), res)
+    expect(status()).toBe(200)
+  })
+
+  it('answers 413 JSON for an oversized body without destroying the socket first', async () => {
+    let validated = 0
+    const captured = await mountRoutes(deps({
+      accountValidation: {
+        validateForRegion: async () => { validated += 1; return { name: 'Oversize' } },
+      },
+    }))
+    const handler = findHandler(captured, QODER_ACCOUNTS_PATH)
+    const { res, status, body } = response()
+    const { request: oversizeReq, wasDestroyed } = reqWithOversizeBody('POST', `${QODER_ACCOUNTS_PATH}?region=cn&action=add`)
+    await handler(oversizeReq, res)
+    expect(status()).toBe(413)
+    expect(body()).toMatchObject({ error: 'request body too large' })
+    expect(validated).toBe(0)
+    expect(wasDestroyed()).toBe(false)
+
+    // transfer 的 body 读取走同一条 readBody，也必须回 413 而不是连接重置。
+    const transferCaptured = await mountRoutes(deps({ transfer: transferDeps() }))
+    const transfer = findHandler(transferCaptured, QODER_TRANSFER_PATH)
+    const transferRes = response()
+    const oversizeTransfer = reqWithOversizeBody('POST', `${QODER_TRANSFER_PATH}?region=cn&action=export`)
+    await transfer(oversizeTransfer.request, transferRes.res)
+    expect(transferRes.status()).toBe(413)
+    expect(transferRes.body()).toMatchObject({ error: 'request body too large' })
+    expect(oversizeTransfer.wasDestroyed()).toBe(false)
+  })
+
+  it('turns an unhandled no-credential rejection into structured JSON 401', async () => {
+    const store: QoderAccountDeps = {
+      ...baseStore(),
+      accounts: async () => { throw new QoderNoCredentialError('未配置凭据') },
+    }
+    const captured = await mountRoutes(deps({ store: () => store }))
+    const handler = findHandler(captured, QODER_ACCOUNTS_REFRESH_PATH)
+    const { res, status, body } = response()
+    await handler(request('POST', undefined, `${QODER_ACCOUNTS_REFRESH_PATH}?region=cn`), res)
+    expect(status()).toBe(401)
+    expect(body()).toEqual({ reason: 'no-credential', error: '未配置凭据' })
+  })
+
+  it('turns an unhandled handler rejection into structured JSON 502', async () => {
+    const captured = await mountRoutes(deps({
+      transfer: transferDeps({ previewImport: async () => { throw new Error('transfer file is empty') } }),
+    }))
+    const handler = findHandler(captured, QODER_TRANSFER_PATH)
+    const { res, status, body } = response()
+    await handler(reqWithBody('POST', `${QODER_TRANSFER_PATH}?region=cn&action=preview`, { text: '' }), res)
+    expect(status()).toBe(502)
+    expect(body()).toEqual({ error: 'transfer file is empty' })
   })
 })
 
@@ -458,15 +563,14 @@ describe('campaigns route (活动面)', () => {
     expect(status()).toBe(405)
   })
 
-  it('读路由不设来源门（与 account-credits 同款：只读、同源策略由浏览器保证）', async () => {
-    // 与 account-credits 保持一致：只读 GET 不带 loopbackOrigin 检查，跨源请求由
-    // 浏览器 CORS / 同源策略挡住；这条钉住「不要给活动读单独加门」以免日后分叉。
+  it('refuses a non-loopback origin with 403', async () => {
+    // 有副作用的读取路由同样不能由任意跨站页面触发；无 Origin 的本地调用仍放行
+    // （由其他用例覆盖）。
     const captured = await mountRoutes(deps({ campaigns: async () => FEED }))
     const handler = findHandler(captured, QODER_CAMPAIGNS_PATH)
-    const { res, status, body } = response()
+    const { res, status } = response()
     await handler(request('GET', 'https://evil.example', `${QODER_CAMPAIGNS_PATH}?region=cn`), res)
-    expect(status()).toBe(200)
-    expect(body()).toEqual(FEED)
+    expect(status()).toBe(403)
   })
 })
 
@@ -527,6 +631,40 @@ describe('accounts route (add|remove)', () => {
     await handler(reqWithBody('POST', `${QODER_ACCOUNTS_PATH}?region=cn&action=remove`, { accountId: stored.id }), res)
     expect(status()).toBe(200)
     expect(body()).toMatchObject({ removed: true })
+  })
+
+  it('awaits selection/membership cleanup and usage refresh before answering remove', async () => {
+    const store = baseStore()
+    const stored = await store.add('pt-remove-me-value', 'ToRemove')
+    const events: string[] = []
+    const delay = async (event: string) => {
+      events.push(`${event}:start`)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      events.push(`${event}:done`)
+    }
+    const pool = poolDeps({
+      preferences: () => ({ enabled: true, targetModelId: '', probeInputTokens: 0, memberAccountIds: [stored.id, 'pat-settings'] }),
+      updateMembership: async (_region, ids) => {
+        expect(ids).toEqual(['pat-settings'])
+        await delay('update')
+      },
+    })
+    const captured = await mountRoutes(deps({
+      pool,
+      store: () => store,
+      selectedAccountId: () => stored.id,
+      clearSelection: async () => { await delay('clear') },
+      refreshUsage: async () => { await delay('refresh') },
+    }))
+    const handler = findHandler(captured, QODER_ACCOUNTS_PATH)
+    const { res, status } = response()
+    await handler(reqWithBody('POST', `${QODER_ACCOUNTS_PATH}?region=cn&action=remove`, { accountId: stored.id }), res)
+    expect(status()).toBe(200)
+    expect(events).toEqual([
+      'clear:start', 'clear:done',
+      'update:start', 'update:done',
+      'refresh:start', 'refresh:done',
+    ])
   })
 
   it('answers 400 when an invalid action is supplied', async () => {
@@ -777,8 +915,13 @@ describe('pool route (test|remove)', () => {
     })
     const captured = await mountRoutes(deps({
       pool,
-      // 行级路径会先确认这个号还在 vault 里（不在就回 409 而不是空数组）。
-      store: () => ({ ...baseStore(), vaultAccounts: async () => [{ id: 'pat-0123456789abcdef', pat: 'pt-x', accountName: '' }] }) as never,
+      // 行级路径会先确认这个号还能解析出凭据（不在就回 409 而不是空数组）。
+      store: () => ({
+        ...baseStore(),
+        credentialFor: async (id: string) => id === 'pat-0123456789abcdef'
+          ? { pat: 'pt-x', accountName: '', source: 'vault' as const }
+          : undefined,
+      }),
     }))
     const handler = findHandler(captured, QODER_POOL_PATH)
     const { res, status, body } = response()
@@ -789,6 +932,36 @@ describe('pool route (test|remove)', () => {
     const answer = body() as { action: string, accountId?: string, rows: readonly QoderWebPoolTestRow[] }
     expect(answer.accountId).toBe('pat-0123456789abcdef')
     expect(answer.rows).toHaveLength(1)
+  })
+
+  it('tests a settings- or env-sourced account by id, not only vault entries', async () => {
+    const settingsId = 'pat-0123456789abcdef'
+    const envId = 'pat-ffffffffffffffff'
+    const asked: Array<string | undefined> = []
+    const pool = poolDeps({
+      test: async (_region, onlyAccountId) => {
+        asked.push(onlyAccountId)
+        return [{ accountId: onlyAccountId ?? 'x', accountName: '', result: { modelId: 'dfmodel', outcome: 'ok', status: 200 } }]
+      },
+    })
+    const captured = await mountRoutes(deps({
+      pool,
+      store: () => ({
+        ...baseStore(),
+        credentialFor: async (accountId: string) => accountId === settingsId
+          ? { pat: 'pt-settings', accountName: '', source: 'settings' as const }
+          : accountId === envId
+            ? { pat: 'pt-env', accountName: '', source: 'env' as const }
+            : undefined,
+      }),
+    }))
+    const handler = findHandler(captured, QODER_POOL_PATH)
+    for (const accountId of [settingsId, envId]) {
+      const { res, status } = response()
+      await handler(request('POST', undefined, `${QODER_POOL_PATH}?region=cn&action=test&accountId=${accountId}`), res)
+      expect(status()).toBe(200)
+    }
+    expect(asked).toEqual([settingsId, envId])
   })
 
   it('still tests the whole pool when accountId is absent (toolbar button)', async () => {
@@ -818,7 +991,7 @@ describe('pool route (test|remove)', () => {
     // 回空数组会让卡片显示「测过了、没问题」，而真相是这个号已经不在 vault 里。
     let tested = false
     const pool = poolDeps({ test: async () => { tested = true; return [] } })
-    const captured = await mountRoutes(deps({ pool, store: () => ({ vaultAccounts: async () => [] }) as never }))
+    const captured = await mountRoutes(deps({ pool, store: () => baseStore() }))
     const handler = findHandler(captured, QODER_POOL_PATH)
     const { res, status } = response()
     await handler(request('POST', undefined, `${QODER_POOL_PATH}?region=cn&action=test&accountId=pat-0123456789abcdef`), res)
@@ -882,6 +1055,37 @@ describe('pool route (test|remove)', () => {
     // accountId 否则会让卡片一直说「所选账号已不存在」。
     expect(kept.at(-1)).toEqual(['pat-settings'])
     expect(cleared).toEqual(['cn'])
+  })
+
+  it('awaits async pool cleanup and usage refresh before answering remove', async () => {
+    const store = baseStore()
+    const stored = await store.add('pt-del-me', 'del-me')
+    const events: string[] = []
+    const delay = async (event: string) => {
+      events.push(`${event}:start`)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      events.push(`${event}:done`)
+    }
+    const pool = poolDeps({
+      preferences: () => ({ enabled: true, targetModelId: '', probeInputTokens: 0, memberAccountIds: [stored.id] }),
+      updateMembership: async () => { await delay('update') },
+    })
+    const captured = await mountRoutes(deps({
+      pool,
+      store: () => store,
+      selectedAccountId: () => stored.id,
+      clearSelection: async () => { await delay('clear') },
+      refreshUsage: async () => { await delay('refresh') },
+    }))
+    const handler = findHandler(captured, QODER_POOL_PATH)
+    const { res, status } = response()
+    await handler(request('POST', undefined, `${QODER_POOL_PATH}?region=cn&action=remove&accountId=${stored.id}`), res)
+    expect(status()).toBe(200)
+    expect(events).toEqual([
+      'clear:start', 'clear:done',
+      'update:start', 'update:done',
+      'refresh:start', 'refresh:done',
+    ])
   })
 
   it('leaves the selection alone when it points at some other account', async () => {
@@ -1302,6 +1506,63 @@ describe('buildWebUsage', () => {
     expect(usage.pool?.servingSource).toBe('selected')
   })
 
+  it('ignores ghost members when deciding failover candidates and effective membership', async () => {
+    // 配置里残留着已删除的 pat-ghost。真实请求路径 nextFailoverCredential 会因
+    // credentialFor 解析不到而跳过它；池视图若只按配置成员算，会伪造 failover 且
+    // 给出指向不存在行的 priorityAccountId，同时掩盖 servingUnavailable。
+    const d = deps({
+      store: () => ({
+        ...baseStore(),
+        accounts: async () => [{ id: 'pat-env', accountName: 'Env', source: 'env' }],
+        resolve: async () => ({ id: 'pat-env', pat: 'pt-env', accountName: 'Env', source: 'env' }),
+      }),
+      credentialSources: () => ({ envPat: 'pt-env' }),
+      pool: poolDeps({
+        preferences: () => ({ enabled: true, targetModelId: '', memberAccountIds: ['pat-ghost'] }),
+        poolProbes: () => ({ 'pat-env': { outcome: 'out-of-credit' as const, atMs: Date.now() - 1000 } }),
+        credentialFor: async (_region, accountId) => accountId === 'pat-ghost' ? undefined : { pat: 'pt-env', accountName: 'Env' },
+      }),
+    })
+    const usage = await buildWebUsage(d, 'cn')
+    if (usage.status !== 'signed-in') throw new Error('expected signed-in')
+    expect(usage.pool?.servingUnavailable).toBe(true)
+    expect(usage.pool?.servingSource).toBeUndefined()
+    expect(usage.pool?.priorityAccountId).toBeUndefined()
+    expect(usage.pool?.effectiveMemberAccountIds).toEqual([])
+    expect(usage.pool?.accounts.some(row => row.current)).toBe(false)
+  })
+
+  it('still lets a valid member take over when a ghost member is also configured', async () => {
+    const d = deps({
+      store: () => ({
+        ...baseStore(),
+        accounts: async () => [
+          { id: 'pat-env', accountName: 'Env', source: 'env' },
+          { id: 'pat-other', accountName: 'Other', source: 'vault' },
+        ],
+        resolve: async () => ({ id: 'pat-env', pat: 'pt-env', accountName: 'Env', source: 'env' }),
+        credentialFor: async (accountId: string, _sources: unknown) => accountId === 'pat-other'
+          ? { pat: 'pt-other', accountName: 'Other', source: 'vault' as const }
+          : undefined,
+      }),
+      credentialSources: () => ({ envPat: 'pt-env' }),
+      pool: poolDeps({
+        preferences: () => ({ enabled: true, targetModelId: '', memberAccountIds: ['pat-ghost', 'pat-other'] }),
+        poolProbes: () => ({ 'pat-env': { outcome: 'out-of-credit' as const, atMs: Date.now() - 1000 } }),
+        credentialFor: async (_region, accountId) => accountId === 'pat-other'
+          ? { pat: 'pt-other', accountName: 'Other' }
+          : undefined,
+      }),
+    })
+    const usage = await buildWebUsage(d, 'cn')
+    if (usage.status !== 'signed-in') throw new Error('expected signed-in')
+    expect(usage.pool?.servingUnavailable).toBeUndefined()
+    expect(usage.pool?.servingSource).toBe('failover')
+    expect(usage.pool?.priorityAccountId).toBe('pat-other')
+    expect(usage.pool?.effectiveMemberAccountIds).toEqual(['pat-other'])
+    expect(usage.pool?.accounts.filter(row => row.current).map(row => row.accountId)).toEqual(['pat-other'])
+  })
+
 
   it('pool rows carry member credits (total/expiringSoon/nearestExpiry), non-members stay unknown', async () => {
     // 成员表积分列的数据通路：memberCredits 按成员 id 读，读到的成员行得到
@@ -1386,6 +1647,30 @@ describe('buildWebUsage', () => {
     const usage = await buildWebUsage(d, 'cn')
     if (usage.status !== 'signed-in') throw new Error('expected signed-in')
     expect(usage.selectionExplicit).toBe(true)
+    expect((usage as { selectionLost?: boolean }).selectionLost).toBeUndefined()
+  })
+
+  it('flags selectionLost on a signed-in fallback and asks usage for the resolved serving id', async () => {
+    const usageCalls: Array<{ region: QoderRegion, accountId: string | undefined }> = []
+    const d = deps({
+      selectedAccountId: () => 'pat-ghost',
+      usage: (region, accountId) => {
+        usageCalls.push({ region, accountId })
+        return { usage: { credits: { total: 100, packages: [], expiringSoon: 0 }, atMs: Date.now() } }
+      },
+    })
+    const usage = await buildWebUsage(d, 'cn')
+    if (usage.status !== 'signed-in') throw new Error('expected signed-in')
+    // 显式选择已失效 → Store 回退到 settings 账号；必须明确标记，而不是假装选择还在。
+    expect(usage.accountId).toBe('pat-settings')
+    expect(usage.selectionExplicit).toBe(true)
+    expect((usage as { selectionLost?: boolean }).selectionLost).toBe(true)
+    expect(usageCalls).toEqual([{ region: 'cn', accountId: 'pat-settings' }])
+
+    // fast 首屏路径同样用解析出的 serving id 取账号缓存。
+    const fast = await buildWebUsage(d, 'cn', { detail: 'fast' })
+    expect(fast.status).toBe('signed-in')
+    expect(usageCalls.at(-1)).toEqual({ region: 'cn', accountId: 'pat-settings' })
   })
 })
 

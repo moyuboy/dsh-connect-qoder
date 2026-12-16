@@ -259,6 +259,14 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   const markModelError = (region: QoderWebRegion, message: string | undefined): void => {
     setModelErrors(prev => (prev[region] === message ? prev : { ...prev, [region]: message }))
   }
+  /**
+   * 账号切换（credential-rejected 的“换一个可用账号”与账号池的“使用哪个账号”）
+   * 的失败提示。与模型保存错误分开存：它出现在账号栏，点击处就能看到。
+   */
+  const [accountWriteErrors, setAccountWriteErrors] = useState<Partial<Record<QoderWebRegion, string | undefined>>>({})
+  const markAccountWriteError = (region: QoderWebRegion, message: string | undefined): void => {
+    setAccountWriteErrors(prev => (prev[region] === message ? prev : { ...prev, [region]: message }))
+  }
   // 账号池保存的 in-flight 信号（workbuddy 的 poolBusy 同规）：池与模型列表写
   // 同一个 region slot，两边必须互斥——池保存期间模型保存/区域开关/积分开关
   // 一律禁用，反之由 siblingBusy 覆盖。
@@ -828,6 +836,9 @@ export function QoderCard(props: QoderCardProps): ReactElement {
             {usage === undefined
               ? <p className="dsm-qoder-usage-text" role="status">{t('row.accountsLoading')}</p>
               : null}
+            {accountWriteErrors[activeRegion] === undefined
+              ? null
+              : <p className="dsm-qoder-usage-error" role="alert">{t('row.saveError', { message: accountWriteErrors[activeRegion] })}</p>}
             {renderPool()}
           </div>
 
@@ -968,18 +979,32 @@ export function QoderCard(props: QoderCardProps): ReactElement {
 
   function toggleRegion(region: QoderWebRegion, on: boolean): void {
     if (scope === undefined) return
+    const target = region
+    markModelError(target, undefined)
     setSiblingBusy(true)
-    void writeRegionEnabled(scope, region, on, slotWith(scope, region, { enabled: on })).finally(() => {
-      if (mounted.current) setSiblingBusy(false)
-    })
+    void writeRegionEnabled(scope, target, on, slotWith(scope, target, { enabled: on }))
+      .then(() => refresh(target, true))
+      .catch((error: unknown) => {
+        if (mounted.current) markModelError(target, String((error as Error)?.message ?? error))
+      })
+      .finally(() => {
+        if (mounted.current) setSiblingBusy(false)
+      })
   }
 
   function toggleCreditsShown(on: boolean): void {
     if (scope === undefined) return
+    const target = activeRegion
+    markModelError(target, undefined)
     setSiblingBusy(true)
-    void writeRegionCreditsShown(scope, activeRegion, on, slotWith(scope, activeRegion, { showCreditsInMainUi: on })).finally(() => {
-      if (mounted.current) setSiblingBusy(false)
-    })
+    void writeRegionCreditsShown(scope, target, on, slotWith(scope, target, { showCreditsInMainUi: on }))
+      .then(() => refresh(target, true))
+      .catch((error: unknown) => {
+        if (mounted.current) markModelError(target, String((error as Error)?.message ?? error))
+      })
+      .finally(() => {
+        if (mounted.current) setSiblingBusy(false)
+      })
   }
 
   /**
@@ -991,10 +1016,17 @@ export function QoderCard(props: QoderCardProps): ReactElement {
    */
   function toggleCampaignsShown(on: boolean): void {
     if (scope === undefined) return
+    const target = activeRegion
+    markModelError(target, undefined)
     setSiblingBusy(true)
-    void writeRegionCampaignsShown(scope, activeRegion, on, slotWith(scope, activeRegion, { showCampaigns: on })).finally(() => {
-      if (mounted.current) setSiblingBusy(false)
-    })
+    void writeRegionCampaignsShown(scope, target, on, slotWith(scope, target, { showCampaigns: on }))
+      .then(() => refresh(target, true))
+      .catch((error: unknown) => {
+        if (mounted.current) markModelError(target, String((error as Error)?.message ?? error))
+      })
+      .finally(() => {
+        if (mounted.current) setSiblingBusy(false)
+      })
   }
 
   /**
@@ -1006,10 +1038,17 @@ export function QoderCard(props: QoderCardProps): ReactElement {
    */
   function changeCreditPosition(position: QoderCreditPosition): void {
     if (scope === undefined) return
+    const target = activeRegion
+    markModelError(target, undefined)
     setSiblingBusy(true)
-    void writeRegionCreditPosition(scope, activeRegion, position, slotWith(scope, activeRegion, { creditPosition: position })).finally(() => {
-      if (mounted.current) setSiblingBusy(false)
-    })
+    void writeRegionCreditPosition(scope, target, position, slotWith(scope, target, { creditPosition: position }))
+      .then(() => refresh(target, true))
+      .catch((error: unknown) => {
+        if (mounted.current) markModelError(target, String((error as Error)?.message ?? error))
+      })
+      .finally(() => {
+        if (mounted.current) setSiblingBusy(false)
+      })
   }
 
   /**
@@ -1089,10 +1128,17 @@ export function QoderCard(props: QoderCardProps): ReactElement {
             disabled={!canWrite(scope) || siblingBusy}
             onClick={() => {
               if (scope === undefined) return
+              const target = activeRegion
+              markAccountWriteError(target, undefined)
               setSiblingBusy(true)
-              void writeAccountSlot(scope, activeRegion, recovery.usableAccount!.accountId).finally(() => {
-                if (mounted.current) { setSiblingBusy(false); void refresh(activeRegion, true) }
-              })
+              void writeAccountSlot(scope, target, recovery.usableAccount!.accountId)
+                .then(() => refresh(target, true))
+                .catch((error: unknown) => {
+                  if (mounted.current) markAccountWriteError(target, String((error as Error)?.message ?? error))
+                })
+                .finally(() => {
+                  if (mounted.current) setSiblingBusy(false)
+                })
             }}
           >
             {siblingBusy
@@ -1319,7 +1365,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
             <span className="dsm-qoder-usage-cheer-star" aria-hidden="true">★</span>
           </a>
           {saveError === undefined ? null
-            : <span className="dsm-qoder-model-save-error">{t('row.saveError', { message: saveError })}</span>}
+            : <span className="dsm-qoder-model-save-error" role="alert">{t('row.saveError', { message: saveError })}</span>}
           <div className="dsm-qoder-model-actions-buttons">
             <button type="button" className="dsm-btn dsm-btn-outline" disabled={!dirty || !canWrite(scope) || saving || poolBusy} onClick={discardModels}>
               {t('row.discard')}
@@ -1679,13 +1725,17 @@ export function QoderCard(props: QoderCardProps): ReactElement {
           // 一个没生效的值。写入期间置 siblingBusy，顺带把同卡片其它控件锁住，
           // 避免并发写同一个 slot。
           if (scope === undefined) return
+          const target = activeRegion
+          markAccountWriteError(target, undefined)
           setSiblingBusy(true)
-          void writeAccountSlot(scope, activeRegion, accountId).finally(() => {
-            if (mounted.current) {
-              setSiblingBusy(false)
-              void refresh(activeRegion, true)
-            }
-          })
+          void writeAccountSlot(scope, target, accountId)
+            .then(() => refresh(target, true))
+            .catch((error: unknown) => {
+              if (mounted.current) markAccountWriteError(target, String((error as Error)?.message ?? error))
+            })
+            .finally(() => {
+              if (mounted.current) setSiblingBusy(false)
+            })
         }}
       />
     )

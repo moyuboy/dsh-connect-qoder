@@ -26,8 +26,8 @@
  * @module dsh-connect-qoder/auto-checkin-store
  */
 
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { AutoCheckinState } from './auto-checkin.ts'
@@ -66,7 +66,8 @@ function isState(value: unknown): value is AutoCheckinState {
     && typeof candidate['failures'] === 'number'
     && Number.isFinite(candidate['failures'])
     && candidate['failures'] >= 0
-    && (candidate['lastAttemptAtMs'] === undefined || typeof candidate['lastAttemptAtMs'] === 'number')
+    && (candidate['lastAttemptAtMs'] === undefined
+      || (typeof candidate['lastAttemptAtMs'] === 'number' && Number.isFinite(candidate['lastAttemptAtMs'])))
     && (candidate['lastError'] === undefined || typeof candidate['lastError'] === 'string')
 }
 
@@ -95,8 +96,14 @@ export async function readAutoCheckinState(region: QoderRegion): Promise<AutoChe
 export async function writeAutoCheckinState(region: QoderRegion, state: AutoCheckinState): Promise<void> {
   const path = autoCheckinStorePath(region)
   try {
+    // The lock file is created with `wx` before `writeFileAtomic` gets a
+    // chance to create the directory; a fresh `$DSH_HOME` must not fail here.
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await withFileLock(path, async () => {
-      const existing = await readDocument(path)
+      // Strict read for the merge source: a corrupt/version-mismatched/bad-
+      // entry document must be preserved as-is, not rewritten as if it were
+      // empty. The refusal is caught below; the old file stays untouched.
+      const existing = await readDocumentForWrite(path)
       const document: AutoCheckinDocument = {
         version: STORE_FORMAT_VERSION,
         regions: { ...existing, [region]: state },
@@ -110,6 +117,66 @@ export async function writeAutoCheckinState(region: QoderRegion, state: AutoChec
     // 刻意吞掉：见模块说明。运行器退化成「从旧一点的记忆接着跑」，而不是
     // 「插件启动失败」。
   }
+}
+
+function autoCheckinWriteRefused(path: string, reason: string): Error {
+  return new Error(`refusing to rewrite Qoder auto-checkin state: ${path} ${reason}; the existing file was left untouched`)
+}
+
+function autoCheckinIoCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null) return undefined
+  const code = (error as Record<string, unknown>)['code']
+  return typeof code === 'string' && code !== '' ? code : undefined
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Strict read for the write path: only ENOENT means an empty document.
+ *
+ * The lenient {@link readDocument} treats a broken/older/newer file as "nothing
+ * happened in this window". That is right for display and for deciding whether
+ * to claim again, but wrong for a read-modify-write: it would make the next
+ * write silently replace every other region's memory (or downgrade a future
+ * format) with only the region being written. Refusing instead leaves the
+ * existing file byte-for-byte intact; the write wrapper swallows this refusal
+ * to keep the module's no-throw contract.
+ */
+async function readDocumentForWrite(path: string): Promise<Record<string, AutoCheckinState>> {
+  let raw: string
+  try {
+    raw = await readFile(path, 'utf8')
+  } catch (error) {
+    if (autoCheckinIoCode(error) === 'ENOENT') return {}
+    throw autoCheckinWriteRefused(path, `cannot be read (${autoCheckinIoCode(error) ?? 'unknown error'})`)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw autoCheckinWriteRefused(path, 'is not valid JSON')
+  }
+  if (!isPlainRecord(parsed)) throw autoCheckinWriteRefused(path, 'is not a JSON object')
+  const document = parsed as Partial<AutoCheckinDocument>
+  if (document.version !== STORE_FORMAT_VERSION) {
+    throw autoCheckinWriteRefused(path, `has unusable format version (expected ${STORE_FORMAT_VERSION})`)
+  }
+  if (!isPlainRecord(document.regions)) throw autoCheckinWriteRefused(path, 'has unusable regions')
+  const clean: Record<string, AutoCheckinState> = {}
+  for (const [key, value] of Object.entries(document.regions as Record<string, unknown>)) {
+    if (key === '' || !isState(value)) throw autoCheckinWriteRefused(path, 'has an unusable region state entry')
+    clean[key] = {
+      window: value.window,
+      doneAccountIds: [...value.doneAccountIds],
+      scopeSize: value.scopeSize,
+      failures: value.failures,
+      ...value.lastAttemptAtMs === undefined ? {} : { lastAttemptAtMs: value.lastAttemptAtMs },
+      ...value.lastError === undefined ? {} : { lastError: value.lastError },
+    }
+  }
+  return clean
 }
 
 /**

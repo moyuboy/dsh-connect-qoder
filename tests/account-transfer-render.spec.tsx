@@ -113,7 +113,113 @@ describe('AccountTransfer 导出', () => {
     expect(downloadClick).not.toHaveBeenCalled()
     const error = el.querySelector('.dsm-qoder-bar-error')
     expect(error).not.toBeNull()
-    expect(error!.textContent).toContain('row.transferError')
-    expect(error!.textContent).toContain('host returned 0 of 1 selected accounts')
+    expect(error!.textContent).toContain('row.transferCountMismatch')
+    expect(error!.textContent).toContain('returned=0')
+    expect(error!.textContent).toContain('selected=1')
+  })
+})
+
+describe('AccountTransfer 导入与跨区域', () => {
+  it('导入成功后关闭对话框并显示 imported/skipped 反馈', async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('action=preview')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accounts: [{ index: 0, uid: 'u1', nickname: 'A1', email: '', hasToken: true, domain: 'qoder.com.cn' }],
+            total: 1,
+          }),
+        } as Response
+      }
+      if (url.includes('action=import')) {
+        return { ok: true, status: 200, json: async () => ({ imported: 1, skipped: 1 }) } as Response
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const importButton = Array.from(el.querySelectorAll<HTMLButtonElement>('.dsm-qoder-bar-actions button'))[1]!
+    await act(async () => { importButton.click() })
+    const dialog = el.querySelector<HTMLElement>('.dsm-qoder-transfer-dialog')!
+    expect(dialog).not.toBeNull()
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(input, 'files', {
+      configurable: true,
+      value: [{ name: 'accounts.json', text: async () => '[]' }],
+    })
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+    await act(async () => { await Promise.resolve() })
+    const confirm = dialog.querySelector<HTMLButtonElement>('.dsm-qoder-transfer-dialog-actions button:last-child')!
+    expect(confirm.disabled).toBe(false)
+    await act(async () => { confirm.click() })
+    await act(async () => { await Promise.resolve() })
+    // 对话框关闭，反馈留在外层状态行上（不是被 closeDialog 清回 idle）。
+    expect(el.querySelector('.dsm-qoder-transfer-dialog')).toBeNull()
+    const done = el.querySelector('.dsm-qoder-bar-ok')
+    expect(done).not.toBeNull()
+    expect(done!.textContent).toContain('row.transferImported')
+    expect(done!.textContent).toContain('imported=1')
+    expect(done!.textContent).toContain('skipped=1')
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('action=import'))).toBe(true)
+  })
+
+  it('预览按当前区域标注并默认取消不匹配的条目，匹配条目仍默认勾选', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        accounts: [
+          { index: 0, uid: 'u1', nickname: 'Local', email: '', hasToken: true, domain: 'qoder.com.cn' },
+          { index: 1, uid: 'u2', nickname: 'Foreign', email: '', hasToken: true, domain: 'qoder.sh' },
+        ],
+        total: 2,
+      }),
+    } as Response)
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const importButton = Array.from(el.querySelectorAll<HTMLButtonElement>('.dsm-qoder-bar-actions button'))[1]!
+    await act(async () => { importButton.click() })
+    const dialog = el.querySelector<HTMLElement>('.dsm-qoder-transfer-dialog')!
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    Object.defineProperty(input, 'files', {
+      configurable: true,
+      value: [{ name: 'accounts.json', text: async () => '[]' }],
+    })
+    await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+    await act(async () => { await Promise.resolve() })
+    const boxes = Array.from(dialog.querySelectorAll<HTMLInputElement>('.dsm-qoder-transfer-list input[type="checkbox"]'))
+    expect(boxes).toHaveLength(2)
+    expect(boxes[0]!.checked).toBe(true)
+    expect(boxes[0]!.disabled).toBe(false)
+    expect(boxes[1]!.checked).toBe(false)
+    expect(boxes[1]!.disabled).toBe(true)
+    expect(dialog.textContent).toContain('row.transferOtherRegion')
+  })
+
+  it('切换区域会关闭弹框并清空上一个区域的勾选', async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ accounts: [] }) } as Response)
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    try {
+      const dialog = await openExport(el)
+      const box = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+      await act(async () => { box.click() })
+      expect(box.checked).toBe(true)
+      // 模拟卡片换 tab：同一个组件实例只换 region prop。
+      await act(async () => {
+        root!.render(React.createElement(AccountTransfer as never, {
+          t,
+          region: 'global',
+          accounts: [{ id: 'g1', accountName: 'G1', source: 'vault' }],
+          onChanged: async () => {},
+        }))
+      })
+      expect(el.querySelector('.dsm-qoder-transfer-dialog')).toBeNull()
+      const reopened = await openExport(el)
+      const boxes = Array.from(reopened.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+      expect(boxes).toHaveLength(1)
+      expect(boxes[0]!.checked).toBe(false)
+    } finally {
+      // mounted by `mount`; afterEach unmounts
+    }
   })
 })

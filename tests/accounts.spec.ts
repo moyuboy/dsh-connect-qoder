@@ -102,6 +102,17 @@ describe('vaultAccounts', () => {
   })
 })
 
+describe('write path creates the DSH home directory before taking the lock', () => {
+  it('creates a missing home only on the write path; reads stay side-effect free', async () => {
+    const freshHome = join(home, 'fresh-home')
+    process.env['DSH_HOME'] = freshHome
+    await expect(store().vaultAccounts()).resolves.toEqual([])
+    await expect(stat(freshHome)).rejects.toThrow()
+    await store().add('pt-test-aaaaaaaa', 'Alpha')
+    expect(await store().vaultAccounts()).toHaveLength(1)
+  })
+})
+
 describe('write-path strict read (must never overwrite an unreadable vault)', () => {
   it('initializes a missing vault (ENOENT is the only "empty" answer)', async () => {
     const added = await store().add('pt-demo-aaaa', 'Alpha')

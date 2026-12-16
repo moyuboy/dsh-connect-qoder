@@ -1135,3 +1135,262 @@ describe('配额耗尽通知的时刻跟随读者语言', () => {
     ).toBe(false)
   })
 })
+
+describe('设置写入的失败处理与成功刷新（按区域）', () => {
+  const writableScope = (): {
+    getSnapshot: () => { status: 'ready', value: Record<string, unknown>, writable: boolean }
+    subscribe: () => () => void
+    set: () => Promise<boolean>
+  } => ({
+    getSnapshot: () => ({ status: 'ready', value: { regions: {} }, writable: true }),
+    subscribe: () => () => {},
+    set: async () => true,
+  })
+
+  async function flush(): Promise<void> {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  }
+
+  async function mountWithScope(scope: ReturnType<typeof writableScope>): Promise<{
+    container: HTMLDivElement
+    unmount: () => Promise<void>
+  }> {
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    await act(async () => {
+      root.render(React.createElement(QoderCard, { t, view: 'page', settingsScope: scope } as any))
+    })
+    await flush()
+    return {
+      container,
+      async unmount() {
+        await act(async () => { root.unmount() })
+        container.remove()
+      },
+    }
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    document.body.innerHTML = ''
+  })
+
+  it('四个区域设置开关失败时都进入区域错误条（role="alert"），不留下未处理拒绝', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/plugins/dsh-connect-qoder/usage')) {
+        const region = new URL(url, 'http://localhost').searchParams.get('region') ?? 'cn'
+        return { ok: true, status: 200, json: async () => usageDoc(region) } as Response
+      }
+      if (url.includes('/__save') || url.includes('/settings')) {
+        expect(init?.method).toBe('POST')
+        return { ok: false, status: 500, json: async () => ({ error: 'save-rejected' }) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    const { container, unmount } = await mountWithScope(writableScope())
+    try {
+      const errorSpan = (): Element | null => container.querySelector('.dsm-qoder-model-save-error')
+      // 能力栏的积分显示开关
+      await act(async () => { container.querySelector<HTMLInputElement>('.dsm-qoder-pref-check')!.click() })
+      await flush()
+      expect(errorSpan()).not.toBeNull()
+      expect(errorSpan()!.getAttribute('role')).toBe('alert')
+      expect(errorSpan()!.textContent).toContain('save-rejected')
+      // 活动区开关
+      await act(async () => { container.querySelector<HTMLInputElement>('.dsm-qoder-campaigns-check')!.click() })
+      await flush()
+      expect(errorSpan()!.textContent).toContain('save-rejected')
+      // 积分读数位置
+      const select = container.querySelector<HTMLSelectElement>('.dsm-qoder-credit-position')!
+      await act(async () => {
+        select.value = 'stats'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await flush()
+      expect(errorSpan()!.textContent).toContain('save-rejected')
+      // 另一个区域（Global）的 tab 开关：错误记到发起区域 Global，而不是当前活动的 CN。
+      const globalSwitch = container.querySelectorAll<HTMLInputElement>('.dsm-qoder-tab-switch input[type="checkbox"]')[1]!
+      await act(async () => { globalSwitch.click() })
+      await flush()
+      const tabButtons = container.querySelectorAll<HTMLButtonElement>('button.dsm-qoder-tab')
+      await act(async () => { tabButtons[1]!.click() })
+      await flush()
+      // 切到 Global 后模型栏的保存错误属于 Global；若写入失败没有上报，这里会为空。
+      expect(container.querySelector('button.dsm-qoder-tab-active')?.textContent).toContain('row.tabGlobal')
+      expect(container.querySelector('.dsm-qoder-model-save-error')?.textContent).toContain('save-rejected')
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('四个开关写成功后都刷新对应区域（非活动区域也刷新）并显示新值', async () => {
+    const docs: Record<'cn' | 'global', Record<string, unknown>> = {
+      cn: usageDoc('cn'),
+      global: usageDoc('global'),
+    }
+    const usageCalls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/plugins/dsh-connect-qoder/usage')) {
+        const region = (new URL(url, 'http://localhost').searchParams.get('region') ?? 'cn') as 'cn' | 'global'
+        usageCalls.push(region)
+        return { ok: true, status: 200, json: async () => docs[region] } as Response
+      }
+      if (url.includes('/__save') || url.includes('/settings')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { field?: string, value?: Record<string, Record<string, unknown>> }
+        if (body.field === 'regions' && body.value !== undefined) {
+          for (const region of ['cn', 'global'] as const) {
+            const slot = body.value[region]
+            if (slot !== undefined) Object.assign(docs[region], slot)
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    const { container, unmount } = await mountWithScope(writableScope())
+    try {
+      const countOf = (region: string): number => usageCalls.filter(r => r === region).length
+      // 先改席位（此时积分开关还开着，控件可用）
+      const beforePosition = countOf('cn')
+      const select = container.querySelector<HTMLSelectElement>('.dsm-qoder-credit-position')!
+      await act(async () => {
+        select.value = 'stats'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await flush()
+      expect(countOf('cn')).toBeGreaterThan(beforePosition)
+      expect(container.querySelector<HTMLSelectElement>('.dsm-qoder-credit-position')!.value).toBe('stats')
+
+      const beforeCredits = countOf('cn')
+      const creditsToggle = container.querySelector<HTMLInputElement>('.dsm-qoder-pref-check')!
+      expect(creditsToggle.checked).toBe(true)
+      await act(async () => { creditsToggle.click() })
+      await flush()
+      expect(countOf('cn')).toBeGreaterThan(beforeCredits)
+      expect(container.querySelector<HTMLInputElement>('.dsm-qoder-pref-check')!.checked).toBe(false)
+
+      const beforeCampaigns = countOf('cn')
+      await act(async () => { container.querySelector<HTMLInputElement>('.dsm-qoder-campaigns-check')!.click() })
+      await flush()
+      expect(countOf('cn')).toBeGreaterThan(beforeCampaigns)
+
+      // 当前活动区域仍是 CN；点 Global 的 tab 开关成功写后应刷新 Global（而不是 CN）。
+      const beforeGlobal = countOf('global')
+      const globalSwitch = container.querySelectorAll<HTMLInputElement>('.dsm-qoder-tab-switch input[type="checkbox"]')[1]!
+      await act(async () => { globalSwitch.click() })
+      await flush()
+      expect(countOf('global')).toBeGreaterThan(beforeGlobal)
+      expect(container.querySelectorAll<HTMLInputElement>('.dsm-qoder-tab-switch input[type="checkbox"]')[1]!.checked).toBe(false)
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('账号切换写入失败显示可见错误，成功时清错并刷新；两次写入都带目标 accountId', async () => {
+    let fail = true
+    const saves: Array<Record<string, unknown>> = []
+    const usageCalls: string[] = []
+    const doc = {
+      ...usageDoc('cn'),
+      pool: {
+        enabled: false,
+        targetModelId: 'qwen3-coder',
+        targetModelSource: 'preferred',
+        checkinSupported: false,
+        memberAccountIds: ['a1'],
+        effectiveMemberAccountIds: ['a1'],
+        orderAccountIds: [],
+        autoCheckin: false,
+        catalog: [],
+        accounts: [
+          { accountId: 'a1', accountName: 'A1', current: true, member: true, source: 'vault' },
+          { accountId: 'a2', accountName: 'A2', current: false, member: false, source: 'vault' },
+        ],
+      },
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/plugins/dsh-connect-qoder/usage')) {
+        usageCalls.push('cn')
+        return { ok: true, status: 200, json: async () => doc } as Response
+      }
+      if (url.includes('/__save') || url.includes('/settings')) {
+        saves.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return fail
+          ? { ok: false, status: 500, json: async () => ({ error: 'account-save-rejected' }) } as Response
+          : { ok: true, status: 200, json: async () => ({}) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    const { container, unmount } = await mountWithScope(writableScope())
+    try {
+      const picker = (): HTMLSelectElement => container.querySelector<HTMLSelectElement>('.dsm-qoder-pool-account-select')!
+      expect(picker()).not.toBeNull()
+      // 失败：错误出现在账号栏，role=alert，控件释放回可用。
+      await act(async () => {
+        picker().value = 'a2'
+        picker().dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await flush()
+      const alert = container.querySelector('.dsm-qoder-panel[role="tabpanel"]:not([hidden]) .dsm-qoder-usage-error[role="alert"]')
+      expect(alert).not.toBeNull()
+      expect(alert!.textContent).toContain('row.saveError')
+      expect(alert!.textContent).toContain('account-save-rejected')
+      expect(picker().disabled).toBe(false)
+      // 成功：清掉错误，并刷新当前区域 usage。
+      fail = false
+      const before = usageCalls.length
+      await act(async () => {
+        picker().value = 'a2'
+        picker().dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await flush()
+      expect(usageCalls.length).toBeGreaterThan(before)
+      expect(container.querySelector('.dsm-qoder-panel[role="tabpanel"]:not([hidden]) .dsm-qoder-usage-error[role="alert"]')).toBeNull()
+      expect(picker().disabled).toBe(false)
+      const regionWrites = saves
+        .filter(s => (s as { field?: unknown }).field === 'regions')
+        .map(s => (s as { value?: Record<string, Record<string, unknown>> }).value)
+        .filter((value): value is Record<string, Record<string, unknown>> => value !== undefined)
+      expect(regionWrites.length).toBeGreaterThanOrEqual(2)
+      expect(regionWrites.at(-1)?.cn?.['accountId']).toBe('a2')
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('凭据被拒提示里的“换一个可用账号”按钮写入失败也显示可见错误', async () => {
+    const doc = {
+      ...usageDoc('cn'),
+      credentialRejected: true,
+      recovery: { usableAccount: { accountId: 'a2', accountName: 'A2' } },
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/plugins/dsh-connect-qoder/usage')) {
+        return { ok: true, status: 200, json: async () => doc } as Response
+      }
+      if (url.includes('/__save') || url.includes('/settings')) {
+        return { ok: false, status: 500, json: async () => ({ error: 'switch-save-rejected' }) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    const { container, unmount } = await mountWithScope(writableScope())
+    try {
+      const switchButton = Array.from(container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-usage-error button'))
+        .find(button => button.textContent?.includes('row.credentialRejectedSwitchAction'))
+      expect(switchButton).not.toBeUndefined()
+      await act(async () => { switchButton!.click() })
+      await flush()
+      const alert = container.querySelector('.dsm-qoder-panel[role="tabpanel"]:not([hidden]) .dsm-qoder-usage-error[role="alert"]')
+      expect(alert).not.toBeNull()
+      expect(alert!.textContent).toContain('switch-save-rejected')
+      expect(switchButton!.disabled).toBe(false)
+    } finally {
+      await unmount()
+    }
+  })
+})

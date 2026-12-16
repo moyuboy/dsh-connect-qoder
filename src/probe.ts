@@ -199,6 +199,14 @@ export interface QoderProbeError {
   status: number
   message: string
   /**
+   * 上游申报的业务码（如 `'105'`）。
+   *
+   * 仅 HTTP 状态不足以判断「凭据真的被拒」：403 也承载配额/限流/排队。probe
+   * 与真实请求路径必须用同一判据——只有 `status === 401` 或业务码 `'105'` 才是
+   * `credential-rejected`，其余未确认的 auth 降级为 `unavailable`（冷却自愈）。
+   */
+  code?: string
+  /**
    * 上游申报的等待时长（毫秒），issue #26。
    *
    * 缺席 = 上游没申报。此前这一个字段在 `probeChat` 门口被丢掉，于是上游说
@@ -243,7 +251,15 @@ export function outcomeOfFailure(error: QoderProbeError): { outcome: QoderProbeO
     return { outcome: error.queue.serviceAvailable === false ? 'unavailable' : 'queued' }
   }
   switch (error.kind) {
-    case 'auth': return { outcome: 'credential-rejected' }
+    case 'auth':
+      /**
+       * 与 Host 的 `credentialOutcomeOf` 同判据（issue #6）：只有 401 或业务码
+       * 105 才是「凭据被拒」；403 兜底猜出的 auth（未知/字符串业务码）可能只是
+       * 配额/限流/排队，永久剔除会让账号不自愈地被踢出池。
+       */
+      return error.status === 401 || error.code === '105'
+        ? { outcome: 'credential-rejected' }
+        : { outcome: 'unavailable' }
     case 'rate-limited': return { outcome: 'rate-limited' }
     case 'quota-exhausted': return { outcome: 'out-of-credit' }
     case 'content-policy': return { outcome: 'policy-rejected' }

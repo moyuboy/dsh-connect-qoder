@@ -76,11 +76,18 @@ function hasToken(record: QoderTransferRecord): boolean {
  */
 export function previewTransferFile(text: string): QoderTransferPreview {
   const records = parseTransferFile(text)
-  const accounts: QoderTransferPreviewEntry[] = records.map((record, index) => ({
+  /**
+   * `domain` is included so the UI can mark records that belong to the other
+   * region before the user confirms an import. It is a display-only string,
+   * normalized exactly like the other preview fields (never token material).
+   */
+  type PreviewEntryWithDomain = QoderTransferPreviewEntry & { domain: string }
+  const accounts: PreviewEntryWithDomain[] = records.map((record, index) => ({
     index,
     uid: displayString(record['uid']),
     nickname: displayString(record['nickname']),
     email: displayString(record['email']),
+    domain: displayString(record['domain']),
     hasToken: hasToken(record),
   }))
   return { accounts, total: records.length }

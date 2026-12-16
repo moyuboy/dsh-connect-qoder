@@ -329,7 +329,15 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const [busy, setBusy] = useState(false)
   const [switchingId, setSwitchingId] = useState<string | undefined>(undefined)
   const [failed, setFailed] = useState(false)
-  const [lastRefresh, setLastRefresh] = useState<number | undefined>(undefined)
+  /**
+   * usage 文档最近一次成功读完的时刻（只由 `fetchUsage` 写）。
+   *
+   * 早先这个状态叫 `lastRefresh`，账号表（`fetchAccountCredits` / 点击刷新测试）
+   * 也会写它；打开面板或测试完成后它跳到当前时间，而 `creditsAtMs` 还是上一份
+   * usage 的真实读取时刻，于是页脚把好数据误报成「未更新」。账号表的读取时刻
+   * 与 usage 的陈旧判断是两件事，必须分开。
+   */
+  const [usageFetchedAt, setUsageFetchedAt] = useState<number | undefined>(undefined)
   const [open, setOpen] = useState(false)
   /** A pool batch (probe every member) is in flight. */
   const [testing, setTesting] = useState(false)
@@ -359,10 +367,27 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const mounted = useRef(true)
   const rootRef = useRef<HTMLSpanElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  /** 批量测试 / 切换账号的在途代次与计时器：旧区域的结果不能碰新区域的状态。 */
+  const testBatchRef = useRef(0)
+  const switchSeqRef = useRef(0)
+  const testTimerRef = useRef<number | undefined>(undefined)
+  /** 焦点管理：关闭时把焦点还给触发器，除非这次关闭是在跳转到设置页。 */
+  const wasOpenRef = useRef(false)
+  const skipRestoreFocusRef = useRef(false)
+  const focusedOnOpenRef = useRef(false)
 
   useEffect(() => {
     mounted.current = true
-    return () => { mounted.current = false }
+    return () => {
+      mounted.current = false
+      testBatchRef.current += 1
+      switchSeqRef.current += 1
+      if (testTimerRef.current !== undefined) {
+        window.clearInterval(testTimerRef.current)
+        testTimerRef.current = undefined
+      }
+    }
   }, [])
 
   const position = useAnchoredPosition({
@@ -410,7 +435,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       if (activeRegionRef.current !== region) return
       if (generation !== usageReadGeneration.current) return
       setUsage(value)
-      setLastRefresh(Date.now())
+      setUsageFetchedAt(Date.now())
       setFailed(false)
     } catch {
       if (
@@ -476,7 +501,6 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       if (activeRegionRef.current !== activeRegion) return true
       if (generation !== accountsReadGeneration.current) return true
       setAccountCredits(accounts)
-      setLastRefresh(Date.now())
       setAccountsError(undefined)
       return true
     } catch {
@@ -508,10 +532,16 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     accountsInFlight.current = 0
     /** 代号推高一格 = 在飞的那几发全部作废；按区域的占位表不用清（见 usageInFlight）。 */
     usageReadGeneration.current += 1
+    testBatchRef.current += 1
+    switchSeqRef.current += 1
+    if (testTimerRef.current !== undefined) {
+      window.clearInterval(testTimerRef.current)
+      testTimerRef.current = undefined
+    }
     setUsage(undefined)
     setAccountCredits(undefined)
     setFailed(false)
-    setLastRefresh(undefined)
+    setUsageFetchedAt(undefined)
     setAccountsError(undefined)
     setBusy(false)
     setSwitchingId(undefined)
@@ -555,36 +585,88 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     return () => { controller.abort() }
   }, [open, activeRegion, fetchAccountCredits])
 
-  // Escape closes the panel.
+  // Escape closes the panel; Tab stays inside the portaled dialog.
   useEffect(() => {
     if (!open) return undefined
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setOpen(false)
+      if (event.key === 'Escape') {
+        setOpen(false)
+        return
+      }
+      if (event.key !== 'Tab') return
+      const panel = panelRef.current
+      if (panel === null) return
+      const items = Array.from(panel.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ))
+      if (items.length === 0) {
+        event.preventDefault()
+        panel.focus()
+        return
+      }
+      const index = items.indexOf(document.activeElement as HTMLElement)
+      if (event.shiftKey) {
+        if (index <= 0) {
+          event.preventDefault()
+          items[items.length - 1]?.focus()
+        }
+      } else if (index === -1 || index === items.length - 1) {
+        event.preventDefault()
+        items[0]?.focus()
+      }
     }
     document.addEventListener('keydown', onKeyDown)
     return () => { document.removeEventListener('keydown', onKeyDown) }
   }, [open])
 
+  useEffect(() => {
+    if (open) {
+      wasOpenRef.current = true
+      return
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false
+      if (!skipRestoreFocusRef.current) triggerRef.current?.focus()
+      skipRestoreFocusRef.current = false
+    }
+  }, [open])
+
+  // Focus the dialog once its position is known (position starts null while hidden).
+  useEffect(() => {
+    if (!open) {
+      focusedOnOpenRef.current = false
+      return
+    }
+    if (position === null || focusedOnOpenRef.current) return
+    focusedOnOpenRef.current = true
+    panelRef.current?.focus()
+  }, [open, position])
+
   const switchTo = async (accountId: string): Promise<void> => {
     if (settingsScope === undefined) return
     if (activeRegion === undefined || switchingId !== undefined) return
+    const region = activeRegion
+    const token = ++switchSeqRef.current
+    const isCurrent = (): boolean =>
+      mounted.current && activeRegionRef.current === region && switchSeqRef.current === token
     const currentId = accountCredits?.find(account => account.selected)?.id
       ?? (usage?.status === 'signed-in' ? usage.accountId : undefined)
     if (accountId === currentId) return
     setSwitchingId(accountId)
     setFailed(false)
     try {
-      await writeAccountSlot(settingsScope, activeRegion, accountId)
+      await writeAccountSlot(settingsScope, region, accountId)
+      if (!isCurrent()) return
       /**
        * 先账号表、再文档，且串行。账号表这一发是 force：不因别的读在飞而让位。
        * 返回 `false` 只表示「这一发没读成」（区域已变 / 已中止），那时面板已不在
        * 这个区域上，也就不必再刷文档；`true`（读结束，成败不论）才接着刷。
        */
-      if (await fetchAccountCredits(undefined, true)) await fetchUsage()
+      if (await fetchAccountCredits(undefined, true) && isCurrent()) await fetchUsage()
     } catch {
-      if (mounted.current) setFailed(true)
+      if (isCurrent()) setFailed(true)
     } finally {
-      if (mounted.current) setSwitchingId(undefined)
+      if (isCurrent()) setSwitchingId(undefined)
     }
   }
 
@@ -607,16 +689,21 @@ export function ComposerCredits(props: ComposerCreditsProps) {
    */
   const runTestAll = async (): Promise<void> => {
     if (activeRegion === undefined || testing || busy || switchingId !== undefined) return
+    const region = activeRegion
+    const token = ++testBatchRef.current
+    const isCurrent = (): boolean =>
+      mounted.current && activeRegionRef.current === region && testBatchRef.current === token
     setTesting(true)
     setTestFailed(false)
     setFailed(false)
     let cursor = 0
     const pull = async (): Promise<void> => {
-      if (activeRegion === undefined) return
+      if (!isCurrent()) return
       try {
-        const response = await fetch(withQoderRegionAndAction(QODER_POOL_PATH, activeRegion, 'progress'), { credentials: 'same-origin' })
+        const response = await fetch(withQoderRegionAndAction(QODER_POOL_PATH, region, 'progress'), { credentials: 'same-origin' })
         if (!response.ok) return
         const raw = await response.json().catch(() => ({})) as Record<string, unknown>
+        if (!isCurrent()) return
         const batch = raw['batch']
         if (typeof batch !== 'object' || batch === null) return
         const entry = batch as Record<string, unknown>
@@ -629,26 +716,33 @@ export function ComposerCredits(props: ComposerCreditsProps) {
          * 只有「这一读真的结束」才推进游标：让位给按压触发的 force 读时游标不动，
          * 下一拍（1.5 秒后）再补 —— 既不抢读，也不漏掉这一段进度。
          */
+        if (!isCurrent()) return
         if (await fetchAccountCredits(undefined, false)) cursor = done.length
       } catch { /* 轮询失败不打扰用户：下一拍再试，整批响应仍是最终答案 */ }
     }
     let timer: number | undefined
     try {
       timer = window.setInterval(() => { void pull() }, 1_500)
-      const response = await fetch(withQoderRouteAction(QODER_POOL_PATH, activeRegion, 'test'), {
+      testTimerRef.current = timer
+      const response = await fetch(withQoderRouteAction(QODER_POOL_PATH, region, 'test'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
     } catch {
-      if (mounted.current) setTestFailed(true)
+      if (isCurrent()) setTestFailed(true)
     } finally {
-      if (timer !== undefined) window.clearInterval(timer)
+      if (timer !== undefined) {
+        window.clearInterval(timer)
+        if (testTimerRef.current === timer) testTimerRef.current = undefined
+      }
       // 成败都补一读：成功时把最后一行带进来；失败时探针可能已经落了一部分，
       // 至少别让表格停在测试前的旧账上。
-      await fetchAccountCredits(undefined, true)
-      if (mounted.current) setTesting(false)
+      if (isCurrent()) {
+        await fetchAccountCredits(undefined, true)
+        if (isCurrent()) setTesting(false)
+      }
     }
   }
 
@@ -671,13 +765,22 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   /**
    * 此刻**真正在计费**的账号 —— 与面板「当前选用」同一条判据（表格的 `current`
    * 来自 `accountCreditsOf`、池视图的 `current` 来自 `web-status`，两者都与
-   * `src/shim.ts` 的请求路径逐字同判）。两者都缺席（旧宿主 / 池关）时退回选中号：
-   * 没有接管机制时第一发确实是它。
+   * `src/shim.ts` 的请求路径逐字同判）。
+   *
+   * 只有旧宿主（行上完全没有 `current` 字段）/ 无池数据时才退回选中号：没有接管
+   * 机制时第一发确实是它。若 Host 明确说没人能服务（`servingUnavailable`）或所有行
+   * 的 `current` 都为 false，则显示「—」，不能把一个排除中的号宣称为「当前计费」。
    */
-  const billingId =
+  const currentFieldsSeen =
+    (accountCredits?.some(account => account.current !== undefined) ?? false)
+    || (signedIn?.pool?.accounts.some(account => account.current !== undefined) ?? false)
+  const currentOwnerId =
     accountCredits?.find(account => account.current === true)?.id
     ?? signedIn?.pool?.accounts.find(account => account.current === true)?.accountId
-    ?? selectedId
+  const servingUnavailable = signedIn?.pool?.servingUnavailable === true
+  const billingId = servingUnavailable || (currentFieldsSeen && currentOwnerId === undefined)
+    ? undefined
+    : currentOwnerId ?? selectedId
   const billingName =
     accountCredits?.find(account => account.id === billingId)?.accountName
     ?? signedIn?.pool?.accounts.find(account => account.accountId === billingId)?.accountName
@@ -695,7 +798,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const billingCredits =
     accountCredits?.find(account => account.id === billingId)?.credits
     ?? signedIn?.pool?.accounts.find(account => account.accountId === billingId)?.credits
-  const total = billingCredits ?? (billingId === signedIn?.accountId ? docTotal : undefined)
+  const total = billingCredits
+    ?? (billingId !== undefined && billingId === signedIn?.accountId ? docTotal : undefined)
   const valueText = total === undefined ? '—' : formatCredits(total)
   /** 悬停说清这个数字是谁的：接管发生时，光看「QD AI · 100」不知道 100 归谁。 */
   const billingTitle = billingName === undefined ? undefined : t('composer.billingAccount', { name: billingName })
@@ -750,15 +854,16 @@ export function ComposerCredits(props: ComposerCreditsProps) {
    * 此前只有后者，于是刷新失败时页脚时间照样往前走 —— 数字是旧的、时间显示
    * 刚刚，用户无从判断哪个能信（截图里的 800 正是这样看起来像「刚刷新的」）。
    */
-  const displayedAt = signedIn?.creditsAtMs ?? lastRefresh
+  const displayedAt = signedIn?.creditsAtMs ?? usageFetchedAt
   /** 显示的数字比最近一次 fetch 更老 = 这次没刷出新数据。 */
   const staleDisplay = signedIn?.creditsAtMs !== undefined
-    && lastRefresh !== undefined
-    && signedIn.creditsAtMs < lastRefresh - 5_000
+    && usageFetchedAt !== undefined
+    && signedIn.creditsAtMs < usageFetchedAt - 5_000
 
   return (
     <span ref={rootRef} className="dsm-qoder-composer-credits">
       <button
+        ref={triggerRef}
         type="button"
         className="dsm-qoder-composer-credits-trigger"
         aria-haspopup="dialog"
@@ -775,6 +880,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           style={position ?? { visibility: 'hidden', left: 0, top: 0 }}
           role="dialog"
           aria-label={t('composer.panelTitle')}
+          tabIndex={-1}
         >
           <div className="dsm-qoder-composer-panel-head">
             <span className="dsm-qoder-composer-panel-title">
@@ -845,6 +951,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                       className="dsm-qoder-composer-panel-settings"
                       title={t('composer.openSettingsHint')}
                       onClick={() => {
+                        // 设置页会接管焦点：这次关闭不要把焦点抢回触发器。
+                        skipRestoreFocusRef.current = true
                         setOpen(false)
                         openSettings()
                       }}

@@ -1471,6 +1471,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
             kind: error.kind,
             status: error.status,
             message: error.message,
+            ...error.code === undefined ? {} : { code: error.code },
             ...error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs },
             ...error.queue === undefined ? {} : { queue: error.queue },
           }
@@ -1729,7 +1730,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    * 归属不一致返回 `undefined`（而不是沿用上一次的读数）：宁可这一拍没有数字，
    * 也不能把 A 的余额挂在 B 名下。
    */
-  function usageEntryOf(region: QoderRegion): {
+  function usageEntryOf(region: QoderRegion, accountId?: string): {
     usage?: { credits: QoderWebCredits, atMs: number }
     error?: string
     staleError?: string
@@ -1737,6 +1738,11 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     const entry = usageCache[region]
     if (entry === undefined) return undefined
     if (!usageEntryMatches(entry, usageIdentityOf(region))) return undefined
+    // 自动档（没有显式选择、settings/env PAT）时，`selectionId` / `sourcesKey`
+    // 与具体 vault 账号无关：同一个区域里删掉首个 serving 账号后，缓存仍会
+    // 匹配而把旧账号的余额挂到新的 serving 账号名下。调用方拿到当前解析出的
+    // serving id 时把它带进来比对，归属不符宁可返回「没有读数」。
+    if (accountId !== undefined && entry.accountId !== accountId) return undefined
     return {
       ...(entry.usage === undefined ? {} : { usage: { credits: creditsOf(entry.usage), atMs: entry.atMs } }),
       ...(entry.error === undefined ? {} : { error: entry.error }),
@@ -1758,8 +1764,8 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     generation: number
     promise: Promise<void>
   }>> = {}
-  /** 每次积分读的代号：只有最新一代的答复允许落地。 */
-  let usageReadGeneration = 0
+  /** 每次积分读的代号（按区域独立）：只有同一区域最新一代的答复允许落地。 */
+  const usageReadGeneration: Record<QoderRegion, number> = { cn: 0, global: 0 }
 
   /** One upstream credits read per **account**, not per region; late callers join it. */
   const refreshUsageCoalesced = (region: QoderRegion): Promise<void> => {
@@ -1780,7 +1786,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         && running.sourcesKey === identity.sourcesKey) {
         return running.promise
       }
-      const generation = ++usageReadGeneration
+      const generation = ++usageReadGeneration[region]
       const record = {
         accountId: serving.id,
         selectionId: identity.selectionId,
@@ -1811,7 +1817,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     identity: { selectionId: string, sourcesKey: string },
     generation: number,
   ): Promise<void> => {
-    const isCurrent = (): boolean => usageReadGeneration === generation
+    const isCurrent = (): boolean => usageReadGeneration[region] === generation
     const prior = usageCache[region]
     const priorUsable = prior !== undefined && prior.accountId === serving.id && usageEntryMatches(prior, identity)
     try {
@@ -2246,27 +2252,39 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
          * 所以它连槽都不碰。`batchId` 同时是所有权凭证：不是自己那一批就不能写/清。
          */
         const batchId = onlyAccountId === undefined ? beginPoolBatch(reg, 'test') : undefined
+        /**
+         * 每条结果的探针在**这一行测完的那一刻**定型并记下 `atMs`；批次收尾只
+         * 复用同一批对象再合并一次，绝不再调用 `Date.now()` 重新打时间戳。
+         *
+         * 收尾重打时间戳会让早期行的旧结论获得比批次期间发生的 live 失败更晚的
+         * `atMs`，从而绕过 `probeSupersedes` 的“观测时间不倒退”保护。
+         */
+        const probes: Record<string, QoderPoolProbe> = {}
+        const rememberProbe = (row: QoderWebPoolTestRow): void => {
+          const probe = poolProbeFromResult(row.result, Date.now())
+          if (probe === undefined) return
+          probes[row.accountId] = probe
+          const applied = mergePoolProbes(reg, { [row.accountId]: probe })
+          if (applied[row.accountId] === undefined) return
+          void writePoolProbes(reg, applied)
+        }
         const rows = await (async (): Promise<QoderWebPoolTestRow[]> => {
           try {
             return batchId === undefined
-              ? await Promise.all(targets.map(target => testOne(target, modelIdOfTarget, deps)))
+              ? await Promise.all(targets.map(async (target) => {
+                  const row = await testOne(target, modelIdOfTarget, deps)
+                  const probe = poolProbeFromResult(row.result, Date.now())
+                  if (probe !== undefined) probes[row.accountId] = probe
+                  return row
+                }))
               : await testAllAccounts(targets, modelIdOfTarget, deps, row => {
                   recordPoolBatchRow(reg, batchId, row)
-                  const probe = poolProbeFromResult(row.result)
-                  if (probe === undefined) return
-                  const applied = mergePoolProbes(reg, { [row.accountId]: probe })
-                  if (applied[row.accountId] === undefined) return
-                  void writePoolProbes(reg, applied)
+                  rememberProbe(row)
                 })
           } finally {
             if (batchId !== undefined) endPoolBatch(reg, batchId)
           }
         })()
-        const probes: Record<string, QoderPoolProbe> = {}
-        for (const row of rows) {
-          const p = poolProbeFromResult(row.result)
-          if (p) probes[row.accountId] = p
-        }
         /**
          * 收尾这一发同样要过合并关：`rows` 是测试途中逐个产生的，期间同一账号
          * 可能已经被一次真实请求记成更新的失败，那条不能被这里的旧值写回去。
@@ -2279,8 +2297,13 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         void writePoolProbes(reg, mergePoolProbes(reg, probes))
       },
       updateMembership: (reg, memberAccountIds, enabled) => {
-        const next = { ...poolPreferencesOf(config, reg), memberAccountIds, ...(enabled === undefined ? {} : { enabled }) }
-        submitRegionSettings(reg, { pool: next })
+        // 只送**本次真正变化的 pool 字段**；`mutateField` 会在串行队列里基于最新
+        // settings row 合并到该区域的 pool 上，保留 targetModelId / orderAccountIds /
+        // autoCheckin / probeInputTokens 等未被这次操作改动的字段，也不会拿旧
+        // config 快照覆盖并发的其它写入。
+        const poolPatch: Record<string, unknown> = { memberAccountIds: [...memberAccountIds] }
+        if (enabled !== undefined) poolPatch['enabled'] = enabled
+        return submitRegionSettings(reg, { pool: poolPatch })
       },
     }
   }
@@ -2346,9 +2369,23 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     },
     importAccounts: async (region, text, indexes) => {
       const { mergeTransferRecords } = await import('./transfer.ts')
-      const { changes, imported, skipped } = mergeTransferRecords(region, text, indexes)
-      for (const entry of changes.values()) await stacks[region].store.add(entry.pat, entry.accountName)
-      return { imported, skipped }
+      const { changes, skipped } = mergeTransferRecords(region, text, indexes)
+      /**
+       * 逐条写，成功一条记一条；`changes` 已按账号身份去重，所以「导入了几个」
+       * 必须报真正写进库里的条数（而不是输入文件里的记录数）。写到一半被拒绝
+       * （例如 vault 损坏导致严格写前读取报错）时，错误里要交代已经落盘几条 ——
+       * 否则用户既不知道失败原因之外的进度，也无法判断要不要清掉半截导入。
+       */
+      let written = 0
+      for (const entry of changes.values()) {
+        try {
+          await stacks[region].store.add(entry.pat, entry.accountName)
+          written += 1
+        } catch (error: unknown) {
+          throw new Error(`import stopped after ${written} of ${changes.size} account(s): ${safeMessage(error)}`)
+        }
+      }
+      return { imported: written, skipped }
     },
   }
 
@@ -2371,21 +2408,54 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   }
 
   /**
+   * Region settings writes run one at a time.
+   *
+   * Two writers that both read the same row and then `mutate` whole objects can
+   * overwrite each other (e.g. deleting the selected account clears `accountId`
+   * and `memberAccountIds` in two writes; without serialisation the second write
+   * can resurrect the old `accountId`). The tail is kept fulfilled even when one
+   * task rejects so a failed write never blocks later settings changes.
+   */
+  let settingsWriteTail: Promise<void> = Promise.resolve()
+  function enqueueSettingsWrite(task: () => Promise<void>): Promise<void> {
+    const run = settingsWriteTail.then(task)
+    settingsWriteTail = run.then(() => undefined, () => undefined)
+    return run
+  }
+
+  /**
    * Two-level merge a settings field write, then `mutate` it (workbuddy's
    * `__save` contract, so a partial payload never deletes sibling regions).
+   *
+   * The read of the current row happens **inside** the serial queue, so every
+   * writer merges onto the latest persisted value instead of a stale snapshot.
    */
-  async function mutateField(field: string, incoming: unknown): Promise<void> {
-    const row = pluginRow()
-    if (row === undefined) throw new Error('settings namespace not yet available')
-    const current = unwrapVolatileDeep((row.value?.[field] ?? {}) as unknown) as Record<string, unknown>
-    const patch = (incoming ?? {}) as Record<string, unknown>
-    const merged: Record<string, unknown> = { ...current }
-    for (const [key, slot] of Object.entries(patch)) {
-      const prior = current[key]
+  function mutateField(field: string, incoming: unknown): Promise<void> {
+    return enqueueSettingsWrite(async () => {
+      const row = pluginRow()
+      if (row === undefined) throw new Error('settings namespace not yet available')
+      const service = settingsService
+      if (service === undefined) throw new Error('settings namespace not yet available')
+      const current = unwrapVolatileDeep((row.value?.[field] ?? {}) as unknown) as Record<string, unknown>
+      const patch = (incoming ?? {}) as Record<string, unknown>
+      const merged: Record<string, unknown> = { ...current }
       const isPlain = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
-      merged[key] = isPlain(prior) && isPlain(slot) ? { ...prior, ...slot } : slot
-    }
-    await settingsService!.mutate(row.ns, [{ op: 'set', path: [field], value: merged }], undefined)
+      for (const [key, slot] of Object.entries(patch)) {
+        const prior = current[key]
+        if (!isPlain(prior) || !isPlain(slot)) {
+          merged[key] = slot
+          continue
+        }
+        const nextSlot: Record<string, unknown> = { ...prior, ...slot }
+        // 区域槽里的 `pool` 是一层嵌套对象：局部 pool 补丁（如只改成员）也必须基于
+        // 最新 row 合并，不能把其它 pool 字段一并替换掉。
+        if (field === 'regions' && isPlain(prior['pool']) && isPlain(slot['pool'])) {
+          nextSlot['pool'] = { ...prior['pool'], ...slot['pool'] }
+        }
+        merged[key] = nextSlot
+      }
+      await service.mutate(row.ns, [{ op: 'set', path: [field], value: merged }], undefined)
+    })
   }
 
   const settingsDeps: QoderSettingsDeps = {
@@ -2409,11 +2479,17 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     },
   }
 
-  /** Write one region's settings patch (whole `regions` dict replace). */
-  function submitRegionSettings(region: QoderRegion, patch: Record<string, unknown>): void {
-    const regions = (unwrapVolatile(config.regions) ?? {}) as Record<string, unknown>
-    const next = { ...regions, [region]: { ...((regions[region] as Record<string, unknown>) ?? {}), ...patch } }
-    void mutateField('regions', next)
+  /**
+   * Write one region's settings patch.
+   *
+   * Only the region's own patch is submitted (not the whole old `regions` dict
+   * built from an in-memory `config` snapshot): `mutateField` runs in the serial
+   * queue and merges the patch onto the latest row's region slot, preserving
+   * sibling regions and untouched fields. Returns the write Promise so callers
+   * that clear selection/membership can await actual persistence.
+   */
+  async function submitRegionSettings(region: QoderRegion, patch: Record<string, unknown>): Promise<void> {
+    await mutateField('regions', { [region]: patch })
   }
 
   /** Fresh per-account credit balances for the composer panel. */
@@ -2435,7 +2511,15 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     let priorityId: string | undefined
     if (poolAllowsFailover(prefs)) {
       const candidates: QoderPoolMember[] = []
+      const seenMembers = new Set<string>()
+      const sources = sourcesOf(region)
       for (const accountId of prefs.memberAccountIds) {
+        if (seenMembers.has(accountId)) continue
+        seenMembers.add(accountId)
+        // 幽灵成员（配置里留着、凭据却已解析不出来）不参与接管候选：请求路径
+        // `nextFailoverCredential` 会跳过它们，面板若把它算进排名就会显示一个
+        // 不存在的 priorityAccountId，掩盖「其实没人能接管」。
+        if (await store.credentialFor(accountId, sources) === undefined) continue
         const probe = probes[accountId]
         candidates.push({
           account: { id: accountId, accountName: accountId },
@@ -2540,7 +2624,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   }
 
   // 宿主存活心跳：卡片用于「存活判定 / 一键不再显示」。
-  void writeHostHeartbeat()
+  void writeHostHeartbeat().catch(() => {})
 
   // 浏览器路由（webServer 可选注入；缺失时卡片读镜像即可）。
   ctx.inject(['webServer'], (ctxWithWeb) => {
@@ -2565,7 +2649,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       // 删除账号后清掉指向它的区域选择：凭据没了，这个选择也没意义了。写 `''`
       // 而不是删键——`''` 就是「自动」，正是 `writeAccountSlot` 在用户选「自动」
       // 时写的那个值，两条路径落到同一状态。
-      clearSelection: region => { submitRegionSettings(region, { accountId: '' }) },
+      clearSelection: region => submitRegionSettings(region, { accountId: '' }),
       // 卡片读的是**完整目录**（displayModels），不是过滤后的运行时目录。
       catalogs: {
         cn: { current: () => [...displayModels('cn')] },
@@ -2612,7 +2696,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     disposed = true
     stopped = true
     for (const region of QODER_REGIONS) void stacks[region].shim.close()
-    void clearHostHeartbeat()
+    void clearHostHeartbeat().catch(() => {})
   })
 
   // -------------------------------------------------------------------------
@@ -2712,11 +2796,24 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       ctx.logger.error('dsh-connect-qoder: loopback endpoint failed to start; providers not registered', error)
     })
 
-  /** One batch result → a persisted pool probe. */
-  function poolProbeFromResult(result: QoderWebProbeResult): QoderPoolProbe | undefined {
+  /**
+   * One batch result → a persisted pool probe.
+   *
+   * `atMs` must be the observation time captured when this row completed; callers
+   * must not re-stamp an older row with `Date.now()` during batch finalisation
+   * (that would defeat `probeSupersedes`'s "observation time never goes backwards"
+   * guard and overwrite a newer live probe).
+   */
+  function poolProbeFromResult(result: QoderWebProbeResult, atMs: number): QoderPoolProbe | undefined {
+    // 上游没发出请求、只是本方这一刻取不到凭据的传输失败行不能当成模型结论
+    // 落盘——服务器删除/切换凭据期间会短暂出现，写成 credential-rejected 会把
+    // 账号永久排除。与 account-pool-run 的 isTransportFailure 同一条判据。
+    if (result.outcome === 'credential-rejected' && result.message?.startsWith('no stored credential') === true) {
+      return undefined
+    }
     return {
       outcome: result.outcome,
-      atMs: Date.now(),
+      atMs,
       source: 'test-batch',
       // 探针结果本来就带 modelId（测的就是某个模型），此前在这里被丢掉，
       // 于是落盘成一条**无作用域**的结论：模型 A 可用、模型 B 429，表格
@@ -2948,6 +3045,11 @@ export function poolAllowsFailover(prefs: PoolGate): boolean {
  * `invalid-request` 一类不必在这里再挡：shim 的 `isFailoverEligible` 已经排除过
  * 它们（400 换谁都是 400），`liveRequestProbe` 不会为它们产出记录。
  */
+/** 绑定错误消息的兜底展示文本（不吞掉 Error 的 message）。 */
+function safeMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 export function shouldRecordPoolFailure(prefs: PoolGate, accountId: string): boolean {
   if (!prefs.enabled) return false
   if (accountId === '') return false

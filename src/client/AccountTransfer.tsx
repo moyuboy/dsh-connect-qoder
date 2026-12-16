@@ -18,6 +18,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import {
   QODER_TRANSFER_PATH,
+  knownQoderRegionOfDomain,
   withQoderRouteAction,
   type QoderTransferPreviewEntry,
   type QoderTransferRecord,
@@ -85,10 +86,25 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
   const [importSelected, setImportSelected] = useState<ReadonlySet<number>>(new Set())
   const fileInput = useRef<HTMLInputElement | null>(null)
   const mounted = useRef(true)
+  const regionRef = useRef(region)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
+  /**
+   * 区域切换即丢弃当前弹框、勾选与预览：这些状态属于上一个区域。卡片复用
+   * 同一个 `AccountTransfer` 实例（只换 region），不重置就会把 CN 的勾选
+   * 带到 Global 的导出/导入请求里。进行中的请求在回调里按 regionRef 丢弃
+   * 结果，避免旧区结果写进新区状态。
+   */
+  useEffect(() => {
+    regionRef.current = region
+    setDialog(undefined)
+    setSelected(new Set())
+    setPreview(undefined)
+    setImportSelected(new Set())
+    setPhase({ kind: 'idle' })
+  }, [region])
 
   const closeDialog = (): void => {
     if (phase.kind === 'exporting' || phase.kind === 'importing' || phase.kind === 'refreshing') return
@@ -114,25 +130,38 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
   }
 
   const vaultAccounts = accounts.filter(account => account.source === 'vault')
+  /**
+   * 预览条目的区域匹配。新 Host 会在每条预览里带 `domain`；旧 Host 没有该
+   * 字段时按“未知”处理（保留勾选兼容旧行为）。已知域名与当前区域不一致的
+   * 条目在预览里默认取消并禁用，与宿主导入时的区域门一致，避免“看起来
+   * 选中了、实际被静默跳过”。
+   */
+  const previewEntryMatchesRegion = (entry: QoderTransferPreviewEntry): boolean => {
+    const domain = (entry as QoderTransferPreviewEntry & { domain?: unknown }).domain
+    if (typeof domain !== 'string') return true
+    return knownQoderRegionOfDomain(domain) === region
+  }
 
   const runExport = async (): Promise<void> => {
+    const requestRegion = region
     setPhase({ kind: 'exporting' })
     try {
       const accountIds = [...selected]
       if (accountIds.length === 0) {
-        setPhase({ kind: 'error', message: t('row.transferError', { message: 'no selection' }) })
+        setPhase({ kind: 'error', message: t('row.transferNoSelection') })
         return
       }
       // 只把选中的账号 id 交给宿主筛：此前先把整区凭据拉到浏览器再本地过滤，
       // 且过滤为空时退回全量，会把未选中的明文 PAT 一并交出去。范围绝不允许放大。
       const answer = await transferPost('export', { accountIds }) as { accounts?: QoderTransferRecord[] }
-      if (!mounted.current) return
+      if (!mounted.current || regionRef.current !== requestRegion) return
       const records = Array.isArray(answer.accounts) ? answer.accounts : []
       if (records.length !== accountIds.length) {
         setPhase({
           kind: 'error',
-          message: t('row.transferError', {
-            message: `host returned ${String(records.length)} of ${String(accountIds.length)} selected accounts`,
+          message: t('row.transferCountMismatch', {
+            returned: String(records.length),
+            selected: String(accountIds.length),
           }),
         })
         return
@@ -141,44 +170,55 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
       downloadJson(fileName, records)
       setPhase({ kind: 'done', message: t('row.transferExported', { count: records.length, fileName }) })
     } catch (error) {
-      if (!mounted.current) return
+      if (!mounted.current || regionRef.current !== requestRegion) return
       setPhase({ kind: 'error', message: t('row.transferError', { message: String((error as Error)?.message ?? error) }) })
     }
   }
 
   const runImport = async (): Promise<void> => {
+    const requestRegion = region
     const file = fileInput.current?.files?.[0]
     if (file === undefined) return
     setPhase({ kind: 'importing' })
     try {
       const text = await file.text()
+      if (!mounted.current || regionRef.current !== requestRegion) return
       const previewAnswer = await transferPost('preview', { text }) as { accounts: readonly QoderTransferPreviewEntry[], total: number }
-      if (!mounted.current) return
+      if (!mounted.current || regionRef.current !== requestRegion) return
       setPreview(previewAnswer.accounts)
-      setImportSelected(new Set(previewAnswer.accounts.map(entry => entry.index)))
+      setImportSelected(new Set(previewAnswer.accounts.filter(previewEntryMatchesRegion).map(entry => entry.index)))
       setPhase({ kind: 'idle' })
     } catch (error) {
-      if (!mounted.current) return
+      if (!mounted.current || regionRef.current !== requestRegion) return
       setPhase({ kind: 'error', message: t('row.transferError', { message: String((error as Error)?.message ?? error) }) })
     }
   }
 
   const runImportConfirm = async (): Promise<void> => {
+    const requestRegion = region
     const file = fileInput.current?.files?.[0]
     if (file === undefined) return
     const text = await file.text()
+    if (!mounted.current || regionRef.current !== requestRegion) return
     setPhase({ kind: 'importing' })
     try {
       const indexes = [...importSelected]
       const answer = await transferPost('import', { text, indexes }) as { imported: number, skipped: number }
-      if (!mounted.current) return
+      if (!mounted.current || regionRef.current !== requestRegion) return
       setPhase({ kind: 'refreshing', message: t('row.transferImported', { imported: answer.imported, skipped: answer.skipped }) })
       await onChanged?.()
-      if (!mounted.current) return
-      setPhase({ kind: 'done', message: t('row.transferImported', { imported: answer.imported, skipped: answer.skipped }) })
-      closeDialog()
+      if (!mounted.current || regionRef.current !== requestRegion) return
+      // 先清掉弹框与勾选/预览，再把结果挂在组件外层的状态行上。
+      // 不能先 setPhase(done) 再调 closeDialog()：closeDialog 的旧闭包会把
+      // phase 重置回 idle，成功/跳过数量就永远看不见了。
+      const message = t('row.transferImported', { imported: answer.imported, skipped: answer.skipped })
+      setDialog(undefined)
+      setSelected(new Set())
+      setPreview(undefined)
+      setImportSelected(new Set())
+      setPhase({ kind: 'done', message })
     } catch (error) {
-      if (!mounted.current) return
+      if (!mounted.current || regionRef.current !== requestRegion) return
       setPhase({ kind: 'error', message: t('row.transferError', { message: String((error as Error)?.message ?? error) }) })
     }
   }
@@ -271,24 +311,31 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
               <p>{t('row.transferPreviewTotal', { total: preview.length })}</p>
               <ul className="dsm-qoder-transfer-list">
                 {preview.map(entry => (
-                  <li key={entry.index}>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={importSelected.has(entry.index)}
-                        onChange={(event) => {
-                          const next = new Set(importSelected)
-                          if (event.target.checked) next.add(entry.index)
-                          else next.delete(entry.index)
-                          setImportSelected(next)
-                        }}
-                      />
-                      <span>
-                        {entry.nickname.trim() === '' ? t('row.transferEntryUnknown') : entry.nickname}
-                        {entry.hasToken ? '' : ` (${t('row.transferNoToken')})`}
-                      </span>
-                    </label>
-                  </li>
+                  (() => {
+                    const otherRegion = !previewEntryMatchesRegion(entry)
+                    return (
+                      <li key={entry.index}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={importSelected.has(entry.index)}
+                            disabled={otherRegion}
+                            onChange={(event) => {
+                              const next = new Set(importSelected)
+                              if (event.target.checked) next.add(entry.index)
+                              else next.delete(entry.index)
+                              setImportSelected(next)
+                            }}
+                          />
+                          <span>
+                            {entry.nickname.trim() === '' ? t('row.transferEntryUnknown') : entry.nickname}
+                            {entry.hasToken ? '' : ` (${t('row.transferNoToken')})`}
+                            {otherRegion ? ` (${t('row.transferOtherRegion')})` : ''}
+                          </span>
+                        </label>
+                      </li>
+                    )
+                  })()
                 ))}
               </ul>
               <div className="dsm-qoder-transfer-dialog-actions">

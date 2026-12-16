@@ -113,6 +113,9 @@ export const en = {
   'row.transferNoToken': 'no token in this record',
   'row.transferCancel': 'Cancel',
   'row.transferError': 'Transfer failed: {message}',
+  'row.transferNoSelection': 'No accounts selected.',
+  'row.transferCountMismatch': 'The host returned {returned} of {selected} selected account(s).',
+  'row.transferOtherRegion': 'other region — will not be imported',
 
   // ---- Add PAT ----
   'row.addAccountTitle': 'Add a PAT',
@@ -252,6 +255,7 @@ export const en = {
   'row.poolLogCheckinDone': 'Check-in finished',
   'row.poolTesting': 'Testing…',
   'row.poolBusyHint': 'Running one account at a time…',
+  'row.poolSaveBeforeBatch': 'Save or discard the unsaved pool changes before check-in or tests.',
   'row.poolTargetAuto': 'Auto',
   'row.poolTargetFree': 'Auto-picked free model: {model}',
   'row.poolTargetPreferred': 'Your chosen model: {model}',
@@ -591,6 +595,9 @@ export const zh: Record<QoderSettingsKey, string> = {
   'row.transferNoToken': '此记录没有 token',
   'row.transferCancel': '取消',
   'row.transferError': '传输失败：{message}',
+  'row.transferNoSelection': '没有勾选任何账号。',
+  'row.transferCountMismatch': '宿主只返回了选中的 {selected} 个账号中的 {returned} 个。',
+  'row.transferOtherRegion': '其他区域，不会导入',
 
   // ---- 添加 PAT ----
   'row.addAccountTitle': '添加一个 PAT',
@@ -717,6 +724,7 @@ export const zh: Record<QoderSettingsKey, string> = {
   'row.poolLogCheckinDone': '签到完成',
   'row.poolTesting': '测试中…',
   'row.poolBusyHint': '正在逐个账号执行…',
+  'row.poolSaveBeforeBatch': '请先保存或放弃账号池的未保存修改，再签到或测试。',
   'row.poolTargetAuto': '自动',
   'row.poolTargetFree': '自动选中的免费模型：{model}',
   'row.poolTargetPreferred': '你指定的模型：{model}',

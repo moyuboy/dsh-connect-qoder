@@ -82,6 +82,18 @@ describe('previewTransferFile', () => {
     expect(serialized).not.toContain('pt-secret-value')
     expect(preview.accounts[0]?.hasToken).toBe(true)
   })
+
+  it('passes the record domain through as display text (missing/non-string becomes empty)', () => {
+    const preview = previewTransferFile(JSON.stringify([
+      record(),
+      record({ domain: { nested: true } }),
+      record({ domain: 'qoder.sh' }),
+    ]))
+    const entries = preview.accounts as ReadonlyArray<{ domain?: string }>
+    expect(entries[0]?.domain).toBe('qoder.com.cn')
+    expect(entries[1]?.domain).toBe('')
+    expect(entries[2]?.domain).toBe('qoder.sh')
+  })
 })
 
 describe('transferRecordOf (export shape)', () => {

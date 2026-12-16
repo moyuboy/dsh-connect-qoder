@@ -43,6 +43,7 @@ import {
 } from './cosy.ts'
 import { createChatBodyTemplate, buildQoderMessages, extractLatestUserPrompt, deepClone, applyModelKey, type QoderChatTemplate } from './messages.ts'
 import { readDeviceRisk } from './device-risk.ts'
+import { qoderAccountId } from './credentials.ts'
 import { QODER_UPSTREAM_DOMAIN } from './status-paths.ts'
 import { isRouterModelId } from './native-modality.ts'
 import { scrubOutgoingBody } from './outgoing-scrub.ts'
@@ -641,7 +642,8 @@ export class QoderUpstreamClient {
     await this.refreshSashToken(credential, holder)
     this.holders.set(credential, holder)
     this.currentKey = credential
-    this.log(`jobToken 已交换: ${jobToken.name} (${jobToken.id})`)
+    // 只记不可还原的凭据派生 id；真实账号名与上游 uid 会进入宿主日志，禁止输出。
+    this.log(`jobToken 已交换: ${qoderAccountId(credential)}`)
     return jobToken
   }
 
@@ -665,7 +667,8 @@ export class QoderUpstreamClient {
       })
       const text = await resp.text()
       if (resp.status !== 200) {
-        this.log(`sash 令牌交换失败（HTTP ${resp.status}），sash 面将回落到旧令牌: ${truncate(text, 120)}`)
+        // 不打印上游响应正文：它可能回显凭据或账号标识。
+        this.log(`sash 令牌交换失败（HTTP ${resp.status}），sash 面将回落到旧令牌`)
         return
       }
       const data = parseJson(text)
@@ -677,7 +680,7 @@ export class QoderUpstreamClient {
           ? raw['job_token']
           : typeof raw['jobToken'] === 'string' && raw['jobToken'] !== '' ? raw['jobToken'] : ''
       if (token === '') {
-        this.log(`sash 令牌交换响应里没有 token 字段: ${truncate(text, 120)}`)
+        this.log('sash 令牌交换响应里没有 token 字段')
         return
       }
       holder.sashToken = token
@@ -686,7 +689,7 @@ export class QoderUpstreamClient {
       holder.sashExpireAtMs = Number.isFinite(expiry) ? expiry : 0
       this.log(`sash 令牌已交换（有效期至 ${holder.sashExpireAtMs > 0 ? new Date(holder.sashExpireAtMs).toISOString() : '未知'}）`)
     } catch (error: unknown) {
-      this.log(`sash 令牌交换异常，sash 面将回落到旧令牌: ${String((error as Error)?.message ?? error).slice(0, 120)}`)
+      this.log(`sash 令牌交换异常，sash 面将回落到旧令牌: ${truncate(String((error as Error)?.message ?? error), 120)}`)
     }
   }
 
@@ -1384,7 +1387,7 @@ export function parseStreamDelta(dataPayload: string): QoderChatDelta | undefine
     const detail = typeof inner.message === 'string' ? inner.message : JSON.stringify(inner.message ?? '')
     throw new QoderUpstreamError(
       classifyBusinessCode(inner.code),
-      `上游业务错误 code=${inner.code}: ${String(inner.message ?? '')}`,
+      `上游业务错误 code=${inner.code}: ${redactSensitiveText(String(inner.message ?? '')).slice(0, 300)}`,
       0,
       inner.code,
       // issue #26：业务码帧里同样可能带着排队信封（`isQueued` + 等待秒数）。
@@ -2002,6 +2005,28 @@ function parseJson(text: string): unknown {
   }
 }
 
+/**
+ * 脱敏上游文本中可能回显的凭据与账号标识，同时保留 HTTP 状态与业务码等诊断信息。
+ *
+ * 顺序先处理结构化 JSON 键值，再处理未加引号的 assignment、JWT / 裸 token 与邮箱；
+ * 任何脱敏都在截断之前完成，避免 `truncate(text, 200)` 把 token 切成前半段后
+ * 正则认不出来而泄漏半截。
+ */
+export function redactSensitiveText(text: string): string {
+  return text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/giu, '$1[redacted]')
+    .replace(/("(?:[A-Za-z0-9_-]*(?:token|secret|password|passwd|authorization|api_?key)[A-Za-z0-9_-]*)"\s*:\s*")[^"]*(")/giu, '$1[redacted]$2')
+    .replace(/("(?:account|accountName|account_name|nickname|name|uid|userId|user_id|aid|yx_uid|email|phone|mobile)"\s*:\s*")[^"]*(")/giu, '$1[redacted]$2')
+    .replace(/\b((?:personal_?token|access_?token|refresh_?token|id_?token|job_?token|token|password|passwd|secret|api_?key|accessToken|refreshToken|personalToken|jobToken|userId|user_id|accountName|account|nickname|uid|aid|yx_uid|email|phone|mobile)\s*[:=]\s*)(?!\[redacted\])[^\s&,;"'}]+/giu, '$1[redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/gu, '[redacted token]')
+    .replace(/\b(?:pt|drt|jt)-[A-Za-z0-9_-]+/giu, '[redacted credential]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, '[redacted email]')
+}
+
+/** Alias matching the naming used by probe-side error storage. */
+export const redactUpstreamText = redactSensitiveText
+
 function truncate(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max)}…`
+  const safe = redactSensitiveText(text)
+  return safe.length <= max ? safe : `${safe.slice(0, max)}…`
 }

@@ -17,8 +17,8 @@
  * @module dsh-connect-qoder/accounts
  */
 
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { qoderAccountId } from './credentials.ts'
@@ -352,6 +352,13 @@ export class QoderAccountStore {
   /** One locked read-modify-write of the vault document. */
   private async mutate(edit: (accounts: QoderStoredAccount[]) => QoderStoredAccount[]): Promise<void> {
     const path = qoderAccountsPath(this.region)
+    // `withFileLock` creates its lock file with `wx` and requires the parent
+    // directory to exist already; `writeFileAtomic` only creates it *after*
+    // the lock is held. A fresh/custom DSH_HOME therefore failed at lock
+    // acquisition before a first write could ever create the vault. Only the
+    // write path creates the directory — reads must keep their no-side-effect
+    // contract (and ENOENT stays the only "empty vault" answer).
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
     await withFileLock(path, async () => {
       // Strict read, lenient read, two different questions: `mutate` must know
       // what it is about to replace, so a degraded answer must not reach the

@@ -184,11 +184,16 @@ describe('cooldownOf', () => {
 })
 
 describe('outcomeOfFailure', () => {
-  const err = (kind: QoderProbeError['kind'], status: number, message: string): QoderProbeError =>
-    ({ kind, status, message })
+  const err = (kind: QoderProbeError['kind'], status: number, message: string, code?: string): QoderProbeError =>
+    ({ kind, status, message, ...code === undefined ? {} : { code } })
 
-  it('classifies auth as credential-rejected', () => {
+  it('classifies auth as credential-rejected only when confirmed by 401 or code 105', () => {
     expect(outcomeOfFailure(err('auth', 401, 'token invalid'))).toEqual({ outcome: 'credential-rejected' })
+    expect(outcomeOfFailure(err('auth', 403, 'token expired', '105'))).toEqual({ outcome: 'credential-rejected' })
+    // 未确认的 403/auth（未知/字符串业务码）可能只是配额/限流/排队：降级为
+    // unavailable 走冷却自愈，不能永久踢出池（与 Host 的 credentialOutcomeOf 同判据）。
+    expect(outcomeOfFailure(err('auth', 403, '403 TOKEN_EXPIRE', 'TOKEN_EXPIRE'))).toEqual({ outcome: 'unavailable' })
+    expect(outcomeOfFailure(err('auth', 403, '403 gateway policy'))).toEqual({ outcome: 'unavailable' })
   })
 
   it('classifies rate-limited', () => {

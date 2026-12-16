@@ -9,7 +9,7 @@
  *      字符串会让退避算出 `NaN`，于是每毫秒醒一次）。
  */
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   autoCheckinStorePath,
@@ -140,13 +140,15 @@ describe('坏文件一律读作「这一窗没签过」，绝不抛', () => {
         global: stateOf('ghost', { doneAccountIds: ['q'], scopeSize: 1 }),
       },
     }))
+    const original = await readFile(autoCheckinStorePath('cn'), 'utf8')
     expect(await readAutoCheckinState('cn')).toBeUndefined()
     // global 读的是**自己的**文件，不是 cn 那份里的同名键。
     expect((await readAutoCheckinState('global'))?.doneAccountIds).toEqual(['z'])
-    // 再写 cn 之后 global 仍然完好。
+    // 写路径严格：坏文件拒绝覆盖（不被当成空文档重写），原字节保持；global 仍完好。
     await writeAutoCheckinState('cn', stateOf('w-cn'))
     expect((await readAutoCheckinState('global'))?.window).toBe('w-global')
-    expect((await readAutoCheckinState('cn'))?.window).toBe('w-cn')
+    expect(await readFile(autoCheckinStorePath('cn'), 'utf8')).toBe(original)
+    expect(await readAutoCheckinState('cn')).toBeUndefined()
   })
 
   it('负数 / 非有限数的计数不算有效状态', async () => {
@@ -159,6 +161,58 @@ describe('坏文件一律读作「这一窗没签过」，绝不抛', () => {
       version: 1,
       regions: { cn: { window: 'w', doneAccountIds: [], scopeSize: 1, failures: Number.NaN } },
     }))
+    expect(await readAutoCheckinState('cn')).toBeUndefined()
+  })
+})
+
+describe('strict write-path read + missing home', () => {
+  it('creates a missing DSH_HOME directory before writing', async () => {
+    const previous = process.env['DSH_HOME']
+    const freshHome = join(dirname(autoCheckinStorePath('cn')), 'fresh-home')
+    process.env['DSH_HOME'] = freshHome
+    try {
+      await expect(writeAutoCheckinState('cn', stateOf('w'))).resolves.toBeUndefined()
+      expect((await readAutoCheckinState('cn'))?.window).toBe('w')
+    } finally {
+      if (previous === undefined) delete process.env['DSH_HOME']
+      else process.env['DSH_HOME'] = previous
+      await rm(freshHome, { recursive: true, force: true })
+    }
+  })
+
+  it('does not rewrite corrupt or version-mismatched documents (bytes identical)', async () => {
+    const path = autoCheckinStorePath('cn')
+    const corrupt = '{ not json'
+    await seed('cn', corrupt)
+    await expect(writeAutoCheckinState('cn', stateOf('w'))).resolves.toBeUndefined()
+    expect(await readFile(path, 'utf8')).toBe(corrupt)
+
+    const newer = JSON.stringify({
+      version: 2,
+      regions: { cn: { window: 'w', doneAccountIds: [], scopeSize: 1, failures: 0 }, future: { x: 1 } },
+    })
+    await seed('cn', newer)
+    await expect(writeAutoCheckinState('cn', stateOf('w2'))).resolves.toBeUndefined()
+    expect(await readFile(path, 'utf8')).toBe(newer)
+  })
+
+  it('does not silently drop another region entry that is malformed', async () => {
+    const path = autoCheckinStorePath('cn')
+    const original = JSON.stringify({
+      version: 1,
+      regions: {
+        cn: stateOf('w-cn'),
+        global: { window: 'w-global', doneAccountIds: [], scopeSize: 1, failures: 0, lastAttemptAtMs: 'soon' },
+      },
+    })
+    await seed('cn', original)
+    await expect(writeAutoCheckinState('cn', stateOf('w-new'))).resolves.toBeUndefined()
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+
+  it('treats a non-finite lastAttemptAtMs as an invalid state', async () => {
+    await seed('cn', '{"version":1,"regions":{"cn":'
+      + '{"window":"w","doneAccountIds":[],"scopeSize":1,"failures":0,"lastAttemptAtMs":1e999}}}')
     expect(await readAutoCheckinState('cn')).toBeUndefined()
   })
 })

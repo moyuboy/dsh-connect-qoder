@@ -219,7 +219,7 @@ export interface QoderPoolDeps {
   /** Persist the batch's measurements back to the runtime store. */
   applyProbes(region: QoderRegion, probes: Record<string, QoderPoolProbe>): Promise<void>
   /** Drop one account's membership from the prefs. */
-  updateMembership(region: QoderRegion, memberAccountIds: readonly string[], enabled?: boolean): void
+  updateMembership(region: QoderRegion, memberAccountIds: readonly string[], enabled?: boolean): Promise<void> | void
 }
 
 /**
@@ -322,7 +322,7 @@ export interface QoderWebRouteDeps {
    */
   refreshModels?(region: QoderRegion): Promise<QoderModelInfo[]>
   /** A cached usage read for one region. */
-  usage(region: QoderRegion): {
+  usage(region: QoderRegion, accountId?: string): {
     usage?: { credits: QoderWebCredits, atMs: number }
     error?: string
     /** The last RE-READ failed but the snapshot below is intact (see refreshError). */
@@ -414,23 +414,49 @@ function loopbackOrigin(req: IncomingMessage): boolean {
   return /^http:\/\/127\.0\.0\.1:\d+$/.test(origin) || /^http:\/\/localhost:\d+$/.test(origin)
 }
 
+/** Body 超限不是上游故障，路由应回 413 而不是把它当作 502 处理。 */
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super('request body too large')
+    this.name = 'RequestBodyTooLargeError'
+  }
+}
+
 async function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let total = 0
+    let tooLarge = false
+    let settled = false
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => {
+      if (tooLarge) return
       total += chunk.length
       // Body cap: transfer files can be large but are bounded; 1 MiB is enough
       // for a realistic account list.
       if (total > 1024 * 1024) {
-        reject(new Error('request body too large'))
-        req.destroy()
+        // 不要先 destroy：那会在外层还没写 413 响应前掐断连接，客户端只收到
+        // 连接重置。停止缓存并立即拒绝，让路由的 catch 写出 JSON；后续 data 事件
+        // 直接丢弃即可。
+        tooLarge = true
+        chunks.length = 0
+        if (!settled) {
+          settled = true
+          reject(new RequestBodyTooLargeError())
+        }
         return
       }
       chunks.push(chunk)
     })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
+    req.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    })
+    req.on('error', (error: Error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    })
   })
 }
 
@@ -503,9 +529,55 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
   const disposers: Array<() => void> = []
   const regionOf = requiredRegion
 
+  /** 清理已删除账号在配置里的两处残骸；兼容旧宿主返回 void 的同步实现。 */
+  const cleanupDeletedAccount = async (region: QoderRegion, accountId: string): Promise<void> => {
+    if (deps.selectedAccountId(region) === accountId) {
+      await Promise.resolve(deps.clearSelection?.(region))
+    }
+    const pool = deps.pool
+    if (pool !== undefined) {
+      const prefs = pool.preferences(region)
+      if (prefs.memberAccountIds.includes(accountId)) {
+        await Promise.resolve(pool.updateMembership(
+          region,
+          prefs.memberAccountIds.filter(id => id !== accountId),
+          prefs.enabled,
+        ))
+      }
+    }
+  }
+
   const mount = (path: string, handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>) => {
     try {
-      const dispose = ctx.webServer.register({ kind: 'exact', path, handler })
+      /**
+       * 所有路由统一过来源门与错误边界：
+       * - 无 Origin 的 CLI/本地调用照常放行；带非回环 Origin 的跨站请求一律 403。
+       *   不能只靠浏览器 CORS —— `/probe`、`/models/refresh`、`/usage` 等会触发
+       *   上游真实请求/读取，不能由任意网页触发。
+       * - 任何未在 handler 内捕获的拒绝都写成结构化 JSON（413/401/502），不把
+       *   unhandled rejection 留给 webserver 兜底成空 400。
+       */
+      const guarded = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+        if (!loopbackOrigin(req)) {
+          json(res, 403, { error: 'forbidden' })
+          return
+        }
+        try {
+          await handler(req, res)
+        } catch (error: unknown) {
+          if (res.writableEnded || res.destroyed || res.headersSent) return
+          if (error instanceof RequestBodyTooLargeError) {
+            json(res, 413, { error: error.message })
+            return
+          }
+          const failure = routeFailureOf(error)
+          json(res, failure.status, {
+            ...failure.reason === undefined ? {} : { reason: failure.reason },
+            error: failure.error,
+          })
+        }
+      }
+      const dispose = ctx.webServer.register({ kind: 'exact', path, handler: guarded })
       if (typeof dispose === 'function') disposers.push(dispose)
     } catch {
       // A route already registered (e.g. re-inject) is fine; watch for it at shutdown.
@@ -640,8 +712,13 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
       return undefined
     })
     if (removed === undefined) return
-    /** 删掉的可能是自动档正在服务的那个账号：作废/重读积分缓存，避免旧读数挂在别的号上。 */
-    if (removed) void deps.refreshUsage?.(region)
+    if (removed) {
+      // 与 /pool?action=remove 同一条清理：凭据没了，配置里的选中与成员残骸也必须
+      // 一起收掉，并且等待两个写入真正落地后才回 200（旧实现 void 提前返回）。
+      await cleanupDeletedAccount(region, accountId)
+      /** 删掉的可能是自动档正在服务的那个账号：重读积分缓存，避免旧读数挂在别的号上。 */
+      await Promise.resolve(deps.refreshUsage?.(region))
+    }
     return json(res, 200, { removed })
   })
 
@@ -748,10 +825,11 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
         return json(res, 400, { error: 'accountId is not a well-formed account id' })
       }
       // 查一下这个号还在不在：不在就明确回报，而不是回一个空数组让人以为
-      // 「测过了、没问题」。
+      // 「测过了、没问题」。settings/env 来源的账号也应能行级测试（Host 的
+      // credentialFor 本就解析三种来源），不能只查 vault。
       if (only !== undefined) {
-        const stored = (await deps.store(region).vaultAccounts()).find(entry => entry.id === only)
-        if (stored === undefined) {
+        const credential = await deps.store(region).credentialFor(only, deps.credentialSources(region))
+        if (credential === undefined) {
           return json(res, 409, { reason: 'account-not-found', error: 'no stored account with that id' })
         }
       }
@@ -787,14 +865,8 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
     if (removed === undefined) return
     // 凭据没了，配置里指向它的两处残骸必须一起收掉，否则卡片会一直说
     // 「所选账号已不存在」：区域的 accountId 与池的 memberAccountIds。
-    if (deps.selectedAccountId(region) === accountId) {
-      await deps.clearSelection?.(region)
-    }
-    const prefs = pool.preferences(region)
-    if (prefs.memberAccountIds.includes(accountId)) {
-      pool.updateMembership(region, prefs.memberAccountIds.filter(id => id !== accountId), prefs.enabled)
-    }
-    if (removed) void deps.refreshUsage?.(region)
+    await cleanupDeletedAccount(region, accountId)
+    if (removed) await Promise.resolve(deps.refreshUsage?.(region))
     return json(res, 200, { removed })
   })
 
@@ -956,7 +1028,7 @@ function webAccountOf(deps: QoderWebRouteDeps, region: QoderRegion) {
  *   2. **dep 缺席（旧宿主）时退回原来的缓存读**，行为与从前一致；
  *   3. 刷新**之后**才读缓存，否则读到的还是上一轮的旧快照 —— 修了等于没修。
  */
-async function freshUsageEntryOf(deps: QoderWebRouteDeps, region: QoderRegion): Promise<
+async function freshUsageEntryOf(deps: QoderWebRouteDeps, region: QoderRegion, accountId?: string): Promise<
   { usage?: { credits: QoderWebCredits, atMs: number }, error?: string, staleError?: string } | undefined
 > {
   try {
@@ -964,7 +1036,7 @@ async function freshUsageEntryOf(deps: QoderWebRouteDeps, region: QoderRegion): 
   } catch {
     // 刷新链本身出错（不该发生：宿主侧已把上游异常收进缓存），照常回落到缓存读。
   }
-  return deps.usage(region)
+  return deps.usage(region, accountId)
 }
 
 /**
@@ -1048,7 +1120,9 @@ export async function buildWebUsage(
   // 真实的上游调用，而它正是 issue #77 那类「页面等几十秒」的根源——卡片在拿到
   // 整份文档之前什么都不画。首屏改用缓存里已有的读数；随后那份完整文档照常
   // 现场重读，数字与从前完全一致，只是不再挡住账号列表的出现。
-  const usageEntry = fast ? deps.usage(region) : await freshUsageEntryOf(deps, region)
+  // 缓存按解析出的 serving 账号取：自动档切换 vault 首个账号时，旧的 region 级
+  // 缓存可能仍属于上一个账号，不能把它的余额挂到新账号名下。
+  const usageEntry = fast ? deps.usage(region, serving.id) : await freshUsageEntryOf(deps, region, serving.id)
   const offKeysRaw = deps.offModelKeys(region)
   // 回显**只**来自用户保存的选择，绝不按能力补并。
   //
@@ -1086,6 +1160,8 @@ export async function buildWebUsage(
   }
 
   const lastQuotaExhaustion = deps.lastQuotaExhaustion?.(region)
+  const selectionExplicit = selectedId !== undefined && selectedId !== ''
+  const selectionLost = selectionExplicit && serving.id !== selectedId
   return {
     status: 'signed-in',
     accountId: serving.id,
@@ -1099,7 +1175,8 @@ export async function buildWebUsage(
     ...deps.sidebarPanelEnabled?.() === true ? { sidebarPanelEnabled: true } : {},
     ...deps.pollMinutes?.() !== undefined ? { pollMinutes: deps.pollMinutes() } : {},
     source: serving.source,
-    selectionExplicit: selectedId !== undefined && selectedId !== '',
+    selectionExplicit,
+    ...(selectionLost ? { selectionLost: true } : {}),
     accounts: accounts.map(webAccountOf(deps, region)),
     models,
     enabledModelKeys: models.filter(m => enabledKeys.has(m.key)).map(m => m.key),
@@ -1170,6 +1247,19 @@ async function buildPoolView(
   // 新形态（含刷新时刻）；dep 缺席（旧宿主）时退回旧的布尔表。
   const checkinSnapshot = pool.checkinSnapshot?.(region) ?? {}
   const checkinLegacy = pool.checkinState?.(region) ?? {}
+  /**
+   * 有效成员 = 配置成员 ∩ 真的能解析出凭据的账号。
+   *
+   * 与真实请求路径（`nextFailoverCredential` 的 `store.credentialFor(...) !== undefined`）
+   * 同一条判据：配置里残留的幽灵 id 不能在卡片上伪造「有人能接管」的 failover，
+   * 也不能被当成有效成员参与排名；`effectiveMemberAccountIds` 也复用这份结果。
+   */
+  const validMemberIds = new Set<string>()
+  for (const accountId of prefs.memberAccountIds) {
+    const credential = await Promise.resolve(pool.credentialFor(region, accountId)).catch(() => undefined)
+    if (credential !== undefined) validMemberIds.add(accountId)
+  }
+  const validMemberAccountIds = prefs.memberAccountIds.filter(id => validMemberIds.has(id))
   const effectiveIds: string[] = []
   const rows: QoderWebPoolAccount[] = []
   /**
@@ -1183,7 +1273,7 @@ async function buildPoolView(
    */
   const servingExcluded = servingAccountId !== undefined
     && exclusionOf(probes[servingAccountId], now, target.modelId) !== undefined
-  const anyMemberCanServe = prefs.memberAccountIds
+  const anyMemberCanServe = validMemberAccountIds
     .some(id => exclusionOf(probes[id], now, target.modelId) === undefined)
   /**
    * 实际在服务的账号。
@@ -1214,9 +1304,9 @@ async function buildPoolView(
     // 宿主编译时没有本地快照来源 → 首屏干脆不给 pool 段（卡片随后由完整文档
     // 补齐）。给了也是空的，而空表会让「添加 PAT」入口跟着消失。
     if (pool.cachedMemberCredits === undefined) return undefined
-    memberCredits = pool.cachedMemberCredits(region, prefs.memberAccountIds)
+    memberCredits = pool.cachedMemberCredits(region, validMemberAccountIds)
   } else {
-    memberCredits = await pool.memberCredits?.(region, prefs.memberAccountIds).catch(() => undefined)
+    memberCredits = await pool.memberCredits?.(region, validMemberAccountIds).catch(() => undefined)
   }
   /**
    * 池开启时的**接管候选人**：`rankPool` 第一个可用的成员。
@@ -1236,7 +1326,7 @@ async function buildPoolView(
   let livePriorityAccount: string | undefined
   if (prefs.enabled) {
     const candidates = []
-    for (const accountId of prefs.memberAccountIds) {
+    for (const accountId of validMemberAccountIds) {
       const probe = probes[accountId]
       const reading = memberCredits?.get(accountId)
       candidates.push({
@@ -1269,8 +1359,7 @@ async function buildPoolView(
       ? livePriorityAccount === account.id
       : liveServing === account.id
     if (member) {
-      const cred = await pool.credentialFor(region, account.id)
-      if (cred !== undefined) effectiveIds.push(account.id)
+      if (validMemberIds.has(account.id)) effectiveIds.push(account.id)
     }
     const reading = member === true ? memberCredits?.get(account.id) : undefined
     rows.push({

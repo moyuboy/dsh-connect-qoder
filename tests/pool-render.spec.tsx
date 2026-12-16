@@ -69,27 +69,65 @@ function poolFixture(): Record<string, unknown> {
   }
 }
 
-async function mountPool(overrides: Record<string, unknown> = {}): Promise<{ container: HTMLDivElement, unmount: () => Promise<void> }> {
+async function mountPool(overrides: Record<string, unknown> = {}): Promise<{
+  container: HTMLDivElement
+  rerender: (next: Record<string, unknown>) => Promise<void>
+  unmount: () => Promise<void>
+}> {
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root: Root = createRoot(container)
-  await act(async () => {
-    root.render(React.createElement(AccountPool as any, {
-      t,
-      region: 'cn',
-      pool: poolFixture(),
-      settingsScope: scope,
-      canWrite: true,
-      ...overrides,
-    }))
-  })
+  const rerender = async (next: Record<string, unknown>): Promise<void> => {
+    await act(async () => {
+      root.render(React.createElement(AccountPool as any, {
+        t,
+        region: 'cn',
+        pool: poolFixture(),
+        settingsScope: scope,
+        canWrite: true,
+        ...overrides,
+        ...next,
+      }))
+    })
+  }
+  await rerender({})
   return {
     container,
+    rerender,
     async unmount() {
       await act(async () => { root.unmount() })
       container.remove()
     },
   }
+}
+
+/** 给池 fixture 覆盖字段而不改原对象。 */
+function poolWith(overrides: Record<string, unknown>): Record<string, unknown> {
+  return { ...poolFixture(), ...overrides }
+}
+
+/** 行复选框（按账号 id 找行）：用于跨区域草稿测试。 */
+function rowCheckbox(container: HTMLElement, accountId: string): HTMLInputElement {
+  const row = Array.from(container.querySelectorAll('.dsm-qoder-pool-row:not(.dsm-qoder-pool-row-head)'))
+    .find(candidate => candidate.textContent?.includes(accountId === 'a1' ? 'Alpha' : accountId === 'a2' ? 'Beta' : accountId))
+  expect(row).not.toBeUndefined()
+  const box = row!.querySelector<HTMLInputElement>('.dsm-qoder-pool-check input[type="checkbox"]')
+  expect(box).not.toBeNull()
+  return box!
+}
+
+function poolActionButton(container: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-pool-actions button'))
+    .find(candidate => candidate.textContent?.includes(label))
+  expect(button).not.toBeUndefined()
+  return button!
+}
+
+function poolSaveBarButton(container: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-pool-save-bar button'))
+    .find(candidate => candidate.textContent?.includes(label))
+  expect(button).not.toBeUndefined()
+  return button!
 }
 
 /**
@@ -1418,6 +1456,141 @@ describe('AccountPool 名次与可用性', () => {
     const { container, unmount } = await mountPool({ pool: { ...pool, accounts, orderAccountIds: ['a2', 'a1'] } })
     try {
       expect(rn(container)).toEqual(['Beta', 'Alpha'])
+    } finally {
+      await unmount()
+    }
+  })
+})
+
+describe('AccountPool 按区域编辑状态与批量锁', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    document.body.innerHTML = ''
+  })
+
+  it('脏草稿与计数按区域隔离：在 Global 保存/放弃不影响 CN 的草稿', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}) }) as Response))
+    const { container, rerender, unmount } = await mountPool({ onChanged: async () => {} })
+    try {
+      // CN：取消勾选 a2，草稿只剩 a1。
+      await act(async () => { rowCheckbox(container, 'a2').click() })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).not.toBeNull()
+      expect(container.textContent).toContain('row.poolSelectedCount|count=1|total=2')
+      expect(container.textContent).toContain('row.poolSaveBeforeBatch')
+      // 脏草稿下批量/行内测试按钮都禁用（宿主只会按已保存成员执行）。
+      expect(poolActionButton(container, 'row.poolCheckinAll').disabled).toBe(true)
+      expect(poolActionButton(container, 'row.poolTestAll').disabled).toBe(true)
+
+      // 切 Global：不继承 CN 的 dirty，计数仍是 Host 的已保存成员。
+      await rerender({ region: 'global', pool: poolWith({}) })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).toBeNull()
+      expect(container.textContent).toContain('row.poolSelectedCount|count=2|total=2')
+      // Global 自己编辑并保存，只清 Global 的 dirty。
+      await act(async () => { rowCheckbox(container, 'a1').click() })
+      expect(container.textContent).toContain('row.poolSelectedCount|count=1|total=2')
+      await act(async () => { poolSaveBarButton(container, 'row.poolSaved').click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).toBeNull()
+      // Host 刷新前的 savedEffective 仍是旧快照；干净态以 Host 为准。
+      expect(container.textContent).toContain('row.poolSelectedCount|count=2|total=2')
+
+      // 切回 CN：草稿还在，dirty 没被 Global 的保存清掉。
+      await rerender({ region: 'cn', pool: poolWith({}) })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).not.toBeNull()
+      expect(container.textContent).toContain('row.poolSelectedCount|count=1|total=2')
+      expect(rowCheckbox(container, 'a2').checked).toBe(false)
+
+      // Global 再编辑后点放弃，也只清 Global；回 CN 草稿仍在。
+      await rerender({ region: 'global', pool: poolWith({}) })
+      await act(async () => { rowCheckbox(container, 'a2').click() })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).not.toBeNull()
+      await act(async () => { poolSaveBarButton(container, 'row.poolDiscard').click() })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).toBeNull()
+      expect(container.textContent).toContain('row.poolSelectedCount|count=2|total=2')
+      await rerender({ region: 'cn', pool: poolWith({}) })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).not.toBeNull()
+      expect(rowCheckbox(container, 'a2').checked).toBe(false)
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('脏草稿下 effective 从草稿成员推导：Host 恒返回数组也不能盖掉计数', async () => {
+    // 保存态 members=[]，Host 的 effective 也是 []；草稿勾上 a1 后计数应为 1。
+    const empty = poolWith({ memberAccountIds: [], effectiveMemberAccountIds: [] })
+    const { container, unmount } = await mountPool({ pool: empty })
+    try {
+      expect(container.textContent).toContain('row.poolSelectedCount|count=0|total=2')
+      await act(async () => { rowCheckbox(container, 'a1').click() })
+      expect(container.querySelector('.dsm-qoder-pool-dirty')).not.toBeNull()
+      expect(container.textContent).toContain('row.poolSelectedCount|count=1|total=2')
+      expect(container.textContent).toContain('row.poolSaveBeforeBatch')
+      expect(container.textContent).not.toContain('row.poolNoneSelectedHint')
+      await act(async () => { poolSaveBarButton(container, 'row.poolDiscard').click() })
+      expect(container.textContent).toContain('row.poolSelectedCount|count=0|total=2')
+      expect(container.textContent).toContain('row.poolNoneSelectedHint')
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('CN 的批量测试锁不阻塞 Global，旧区失败也不会清掉新区在飞状态', async () => {
+    const holds: Array<{ url: string, resolve: (response: Response) => void }> = []
+    const progressUrls: string[] = []
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST') {
+        return new Promise<Response>(resolve => { holds.push({ url, resolve }) })
+      }
+      progressUrls.push(url)
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ batch: { action: 'test', done: [] } }) } as Response)
+    }))
+    const { container, rerender, unmount } = await mountPool()
+    try {
+      await act(async () => { poolActionButton(container, 'row.poolTestAll').click() })
+      expect(holds).toHaveLength(1)
+      expect(poolActionButton(container, 'row.poolTesting').disabled).toBe(true)
+
+      // 切到 Global：Global 不继承 CN 的批量锁，且进度轮询不切到 Global。
+      await rerender({ region: 'global', pool: poolWith({}) })
+      expect(container.textContent).not.toContain('row.poolBusyHint')
+      expect(poolActionButton(container, 'row.poolTestAll').disabled).toBe(false)
+      expect(progressUrls.every(url => url.includes('region=cn'))).toBe(true)
+
+      // Global 发起自己的批次，然后让旧 CN 批次失败：Global 必须仍在飞。
+      await act(async () => { poolActionButton(container, 'row.poolTestAll').click() })
+      expect(holds).toHaveLength(2)
+      await act(async () => {
+        holds[0]!.resolve({ ok: false, status: 500, json: async () => ({ error: 'cn-boom' }) } as Response)
+        await Promise.resolve()
+      })
+      expect(poolActionButton(container, 'row.poolTesting').disabled).toBe(true)
+      expect(container.textContent).not.toContain('cn-boom')
+
+      await act(async () => {
+        holds[1]!.resolve({ ok: true, status: 200, json: async () => ({ action: 'test', rows: [] }) } as Response)
+        await Promise.resolve()
+      })
+      expect(poolActionButton(container, 'row.poolTestAll').disabled).toBe(false)
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('保存失败的错误行带 role="alert"', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'boom' }),
+    }) as Response))
+    const { container, unmount } = await mountPool({ onChanged: async () => {} })
+    try {
+      await act(async () => { rowCheckbox(container, 'a2').click() })
+      await act(async () => { poolSaveBarButton(container, 'row.poolSaved').click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+      const alert = container.querySelector('.dsm-qoder-pool-pending[role="alert"]')
+      expect(alert).not.toBeNull()
+      expect(alert!.textContent).toContain('row.poolSaveFailed')
     } finally {
       await unmount()
     }

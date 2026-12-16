@@ -886,3 +886,301 @@ describe('面板表格不会被长文案撑开（issue #34）', () => {
     expect(mark!).not.toContain('line-clamp')
   })
 })
+
+/**
+ * ComposerCredits 的回归：usage 时刻、跨区域并发与弹层焦点。
+ *
+ * 这些用例都来自 review 的现场推演/复现，金额与账号名全是合成假值。
+ */
+describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', () => {
+  const ok = (body: unknown): Response => ({ ok: true, status: 200, json: async () => body } as Response)
+  const failed = (status: number): Response => ({ ok: false, status, json: async () => ({}) } as Response)
+
+  function signedInDoc(over: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      status: 'signed-in',
+      accountId: 'a1',
+      accountName: 'acct-a',
+      region: 'cn',
+      enabled: true,
+      credits: { total: 888 },
+      accounts: [{ id: 'a1', accountName: 'acct-a', selected: true }],
+      models: [],
+      enabledModelKeys: [],
+      offModelKeys: [],
+      imageModelKeys: [],
+      pool: {
+        enabled: true,
+        memberAccountIds: ['a1'],
+        effectiveMemberAccountIds: ['a1'],
+        accounts: [{ accountId: 'a1', accountName: 'acct-a', current: true, credits: 888 }],
+      },
+      ...over,
+    }
+  }
+
+  function deferred(): { promise: Promise<Response>, resolve: (value: Response) => void } {
+    let resolve!: (value: Response) => void
+    const promise = new Promise<Response>(res => { resolve = res })
+    return { promise, resolve }
+  }
+
+  async function waitTick(ms = 10): Promise<void> {
+    await act(async () => { await new Promise(r => setTimeout(r, ms)) })
+  }
+
+  it('打开面板与批次刷新账号表不再把 usage 时刻推新，旧 creditsAtMs 不误报未更新', async () => {
+    const t0 = Date.UTC(2026, 0, 1, 12, 0, 0)
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(t0)
+    const doc = signedInDoc({ creditsAtMs: t0 })
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/account-credits')) return ok([])
+      if (url.includes('/usage')) return ok(doc)
+      return ok({ batch: { action: 'test', done: [] } })
+    }))
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, { t, provider: 'qoder', region: 'cn' } as any))
+      })
+      await waitTick()
+      nowSpy.mockReturnValue(t0 + 60_000)
+      const trigger = container.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-credits-trigger')!
+      await act(async () => { trigger.click() })
+      await waitTick()
+      const panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
+      expect(panel).not.toBeNull()
+      const foot = (): string => panel.querySelector('.dsm-qoder-composer-panel-foot')?.textContent ?? ''
+      expect(foot()).toContain('composer.lastRefresh')
+      expect(foot()).not.toContain('composer.dataStale')
+
+      nowSpy.mockReturnValue(t0 + 120_000)
+      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
+      expect(refresh.disabled).toBe(false)
+      await act(async () => { refresh.click() })
+      await waitTick(20)
+      // 账号表刷新完成（甚至过去更久）也不应把 usage 的“最后一次成功读”推到旧数据之后。
+      expect(foot()).not.toContain('composer.dataStale')
+    } finally {
+      nowSpy.mockRestore()
+      await act(async () => { root.unmount() })
+      container.remove()
+      document.body.innerHTML = ''
+    }
+  })
+
+  it('usage 成功更新（新 creditsAtMs）后清除 stale 标记', async () => {
+    const now = Date.now()
+    const staleDoc = signedInDoc({
+      creditsAtMs: now - 10 * 60_000,
+      refreshError: 'credits read returned no data (timeout)',
+    })
+    const freshDoc = signedInDoc({ creditsAtMs: now })
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/account-credits')) return ok([])
+      if (url.includes('/usage')) return ok(url.includes('region=global') ? freshDoc : staleDoc)
+      return ok({})
+    }))
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, { t, provider: 'qoder', region: 'cn' } as any))
+      })
+      await waitTick()
+      const trigger = container.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-credits-trigger')!
+      await act(async () => { trigger.click() })
+      await waitTick()
+      const panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
+      expect(panel.querySelector('.dsm-qoder-composer-panel-foot')?.textContent).toContain('composer.dataStale')
+      expect(panel.querySelector('.dsm-qoder-composer-panel-error')?.textContent).toContain('composer.refreshFailed')
+
+      // 切到另一区域读到新鲜 usage：不再 stale，旧失败提示也消失。
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, { t, provider: 'qoder', region: 'global' } as any))
+      })
+      await waitTick(20)
+      const foot = (): string => panel.querySelector('.dsm-qoder-composer-panel-foot')?.textContent ?? ''
+      expect(foot()).not.toContain('composer.dataStale')
+      expect(panel.querySelector('.dsm-qoder-composer-panel-error')).toBeNull()
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+      document.body.innerHTML = ''
+    }
+  })
+
+  it('切区后旧区域批次失败不会污染新区状态，旧区 interval 停止轮询', async () => {
+    const cnTest = deferred()
+    const globalTest = deferred()
+    let cnTestStarted = false
+    let globalTestStarted = false
+    const progressUrls: string[] = []
+    const doc = signedInDoc()
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/account-credits')) return ok([])
+      if (url.includes('/usage')) return ok(doc)
+      if (url.includes('action=test')) {
+        if (url.includes('region=cn')) {
+          cnTestStarted = true
+          return cnTest.promise
+        }
+        if (url.includes('region=global')) {
+          globalTestStarted = true
+          return globalTest.promise
+        }
+      }
+      if (url.includes('action=progress')) {
+        progressUrls.push(url)
+        return ok({ batch: { action: 'test', done: [] } })
+      }
+      return ok({})
+    }))
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, { t, provider: 'qoder', region: 'cn' } as any))
+      })
+      await waitTick()
+      const trigger = container.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-credits-trigger')!
+      await act(async () => { trigger.click() })
+      await waitTick()
+      let panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
+      await act(async () => {
+        panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!.click()
+      })
+      await waitTick()
+      expect(cnTestStarted).toBe(true)
+
+      // 切区：旧批次仍在飞，新区域可以起自己的批次。
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, { t, provider: 'qoder', region: 'global' } as any))
+      })
+      await waitTick(20)
+      panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
+      expect(panel).not.toBeNull()
+      const refreshAfterSwitch = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
+      expect(refreshAfterSwitch.disabled).toBe(false)
+      await act(async () => { refreshAfterSwitch.click() })
+      await waitTick()
+      expect(globalTestStarted).toBe(true)
+      expect(panel.querySelector('.dsm-qoder-composer-panel-error')).toBeNull()
+
+      // 旧区 CN 批次失败：不能把失败显示在 Global，也不能把 Global 的 testing 清掉。
+      const progressBefore = progressUrls.length
+      await act(async () => {
+        cnTest.resolve(failed(500))
+        await Promise.resolve()
+      })
+      await waitTick(20)
+      expect(panel.querySelector('.dsm-qoder-composer-panel-error')).toBeNull()
+      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!.disabled).toBe(true)
+      // 等过一个轮询周期：旧区 interval 已被切区清理，不会再请求 region=cn 的 progress。
+      await waitTick(1_650)
+      expect(progressUrls.slice(progressBefore).every(url => !url.includes('region=cn'))).toBe(true)
+
+      await act(async () => {
+        globalTest.resolve(ok({ ok: true }))
+        await Promise.resolve()
+      })
+      await waitTick(30)
+      expect(panel.querySelector('.dsm-qoder-composer-panel-error')).toBeNull()
+      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!.disabled).toBe(false)
+    } finally {
+      cnTest.resolve(ok({ ok: true }))
+      globalTest.resolve(ok({ ok: true }))
+      await act(async () => { root.unmount() })
+      container.remove()
+      document.body.innerHTML = ''
+    }
+  })
+
+  it('portal dialog：打开聚焦面板，Tab 在弹层内循环，Escape/外部点击归还触发器，设置跳转不抢焦点', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/account-credits')) return ok([])
+      if (url.includes('/usage')) return ok(signedInDoc())
+      return ok({})
+    }))
+    const openSettings = vi.fn()
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, {
+          t,
+          provider: 'qoder',
+          region: 'cn',
+          openSettings,
+        } as any))
+      })
+      await waitTick()
+      const trigger = container.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-credits-trigger')!
+      const openPanel = async (): Promise<HTMLElement> => {
+        await act(async () => { trigger.click() })
+        await waitTick()
+        const panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
+        expect(panel).not.toBeNull()
+        return panel
+      }
+      const key = async (init: KeyboardEventInit): Promise<void> => {
+        await act(async () => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }))
+        })
+      }
+
+      let panel = await openPanel()
+      expect(document.activeElement).toBe(panel)
+      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
+      const settings = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-settings')!
+      await key({ key: 'Tab' })
+      expect(document.activeElement).toBe(refresh)
+      // 中间顺序由浏览器原生 Tab 负责；这里验证边界循环：最后一项 Tab 回第一项。
+      await act(async () => { settings.focus() })
+      await key({ key: 'Tab' })
+      expect(document.activeElement).toBe(refresh)
+      // 第一项 Shift+Tab 回到最后一项。
+      await act(async () => { refresh.focus() })
+      await key({ key: 'Tab', shiftKey: true })
+      expect(document.activeElement).toBe(settings)
+
+      await key({ key: 'Escape' })
+      await waitTick()
+      expect(document.querySelector('.dsm-qoder-composer-panel')).toBeNull()
+      expect(document.activeElement).toBe(trigger)
+
+      // 外部 pointerdown 关闭也要归还焦点。
+      panel = await openPanel()
+      expect(document.activeElement).toBe(panel)
+      await act(async () => {
+        document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+      })
+      await waitTick()
+      expect(document.querySelector('.dsm-qoder-composer-panel')).toBeNull()
+      expect(document.activeElement).toBe(trigger)
+
+      // 设置按钮先跳转：关闭面板但不要把焦点抢回 trigger。
+      panel = await openPanel()
+      expect(document.activeElement).toBe(panel)
+      const settingsAgain = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-settings')!
+      await act(async () => { settingsAgain.click() })
+      await waitTick()
+      expect(openSettings).toHaveBeenCalledTimes(1)
+      expect(document.querySelector('.dsm-qoder-composer-panel')).toBeNull()
+      expect(document.activeElement).not.toBe(trigger)
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+      document.body.innerHTML = ''
+    }
+  })
+})
