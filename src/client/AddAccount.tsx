@@ -14,12 +14,13 @@
  * @module dsh-connect-qoder/client/AddAccount
  */
 
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useId, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import { QODER_ACCOUNTS_PATH, QODER_CONSOLE_DOMAIN, QODER_PAT_DOC_URL, withQoderRouteAction } from '../status-paths.ts'
 import type { QoderWebRegion } from '../status-paths.ts'
 import type { Translate } from './locales.ts'
 import { BusyOverlay } from './BusyOverlay.tsx'
+import { trapTabKey } from './focus.ts'
 
 /** Props: the region tab the section is rendered on, and the card's copy. */
 export interface AddAccountProps {
@@ -55,11 +56,30 @@ export function AddAccount({ t, region, onAdded }: AddAccountProps): ReactElemen
   const [pat, setPat] = useState('')
   const [name, setName] = useState('')
   const [touched, setTouched] = useState(false)
+  const dialogId = useId()
+  const dialogTitleId = useId()
+  const patInputId = useId()
+  const nameInputId = useId()
+  const patOriginId = useId()
   const mounted = useRef(true)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const patInputRef = useRef<HTMLInputElement | null>(null)
+  const wasOpenRef = useRef(false)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
+  useEffect(() => {
+    if (dialogOpen) {
+      wasOpenRef.current = true
+      patInputRef.current?.focus()
+      return
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false
+      triggerRef.current?.focus()
+    }
+  }, [dialogOpen])
 
   const closeDialog = (): void => {
     if (phase.kind === 'validating' || phase.kind === 'syncing') return
@@ -69,6 +89,17 @@ export function AddAccount({ t, region, onAdded }: AddAccountProps): ReactElemen
     setName('')
     setTouched(false)
   }
+
+  useEffect(() => {
+    if (!dialogOpen) return undefined
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      closeDialog()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => { document.removeEventListener('keydown', onKeyDown) }
+  }, [dialogOpen, phase.kind])
 
   const runAdd = async (): Promise<void> => {
     const trimmed = pat.trim()
@@ -131,27 +162,49 @@ export function AddAccount({ t, region, onAdded }: AddAccountProps): ReactElemen
             display:contents 把两条 bar 的壳塌陷成一行，<section> 的名字在部分
             浏览器里会随之从无障碍树消失。group 保住了「这一组是添加 PAT」。 */}
         <div className="dsm-qoder-bar-actions" role="group" aria-label={t('row.addAccountStart')}>
-          <button type="button" className="dsm-btn dsm-btn-outline" onClick={() => { setPat(''); setName(''); setTouched(false); setPhase({ kind: 'idle' }); setDialogOpen(true) }}>
+          <button
+            ref={triggerRef}
+            type="button"
+            className="dsm-btn dsm-btn-outline"
+            aria-haspopup="dialog"
+            aria-expanded={dialogOpen}
+            aria-controls={dialogOpen ? dialogId : undefined}
+            onClick={() => { setPat(''); setName(''); setTouched(false); setPhase({ kind: 'idle' }); setDialogOpen(true) }}
+          >
             {t('row.addAccountStart')}
           </button>
         </div>
 
       {dialogOpen ? (
-        <div className="dsm-qoder-transfer-dialog" role="dialog" aria-label={t('row.addAccountTitle')}>
-          <p>{t('row.addAccountTitle')}</p>
+        <div
+          id={dialogId}
+          className="dsm-qoder-transfer-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={dialogTitleId}
+          tabIndex={-1}
+          onKeyDown={trapTabKey}
+        >
+          <p id={dialogTitleId}>{t('row.addAccountTitle')}</p>
           <input
+            ref={patInputRef}
+            id={patInputId}
             className="dsm-qoder-addpat-input"
             type="password"
             autoComplete="off"
             spellCheck={false}
             placeholder={t('row.addAccountPlaceholder')}
+            aria-label={t('row.addAccountPatLabel')}
+            aria-describedby={patOriginId}
             value={pat}
             onChange={(event) => { setPat(event.target.value); setTouched(true) }}
           />
           <input
+            id={nameInputId}
             className="dsm-qoder-addpat-name"
             type="text"
             placeholder={t('row.addAccountNameHint')}
+            aria-label={t('row.addAccountNameLabel')}
             value={name}
             onChange={(event) => { setName(event.target.value) }}
           />
@@ -159,7 +212,7 @@ export function AddAccount({ t, region, onAdded }: AddAccountProps): ReactElemen
               同一个问题（去哪拿 token），分开摆就成了「一句话在这里、外链在那
               里」，读者要各读一半。域名逐区域不同（国内 qoder.com.cn / 国际
               qoder.com），由 region 决定。 */}
-          <div className="dsm-qoder-addpat-origin">
+          <div id={patOriginId} className="dsm-qoder-addpat-origin">
             <p>{t('row.addAccountPatHint', { domain: QODER_CONSOLE_DOMAIN[region] })}</p>
             <p className="dsm-qoder-addpat-doc">
               <a href={QODER_PAT_DOC_URL} target="_blank" rel="noopener noreferrer">{t('row.docsHint')}</a>

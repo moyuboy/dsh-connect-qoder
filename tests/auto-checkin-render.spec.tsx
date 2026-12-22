@@ -289,3 +289,31 @@ describe('说明文字', () => {
     }
   })
 })
+
+describe('账号池两个开关的可访问名称', () => {
+  it('「启用账号池」「每天自动签到」都有 aria-labelledby/aria-describedby，而不是无名复选框', async () => {
+    const { container, unmount } = await mountPool()
+    try {
+      const modebar = container.querySelector<HTMLElement>('.dsm-qoder-pool-modebar')!
+      const boxes = Array.from(modebar.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
+      const labels = Array.from(modebar.querySelectorAll<HTMLElement>('.dsm-qoder-pool-modebar-label'))
+      expect(boxes).toHaveLength(2)
+      expect(labels).toHaveLength(2)
+      expect(labels[0]!.id).not.toBe(labels[1]!.id)
+      for (const [index, box] of boxes.entries()) {
+        const labelledBy = box.getAttribute('aria-labelledby')
+        const describedBy = box.getAttribute('aria-describedby')
+        expect(labelledBy).toBe(labels[index]!.id)
+        expect(document.getElementById(labelledBy!)?.textContent).toBe(labels[index]!.textContent)
+        expect(describedBy).toBeTruthy()
+        expect(document.getElementById(describedBy!)?.className).toContain('dsm-qoder-pool-note')
+      }
+      expect(document.getElementById(boxes[0]!.getAttribute('aria-labelledby')!)?.textContent)
+        .toBe('row.poolEnabled')
+      expect(document.getElementById(boxes[1]!.getAttribute('aria-labelledby')!)?.textContent)
+        .toBe('row.poolAutoCheckin')
+    } finally {
+      await unmount()
+    }
+  })
+})

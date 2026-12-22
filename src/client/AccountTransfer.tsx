@@ -26,6 +26,7 @@ import {
 import type { QoderWebRegion } from '../status-paths.ts'
 import type { Translate } from './locales.ts'
 import { BusyOverlay } from './BusyOverlay.tsx'
+import { trapTabKey } from './focus.ts'
 
 /** Props: the region tab, the card's copy, and the accounts the Host knows. */
 export interface AccountTransferProps {
@@ -85,9 +86,17 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
   const [preview, setPreview] = useState<readonly QoderTransferPreviewEntry[] | undefined>(undefined)
   const [importSelected, setImportSelected] = useState<ReadonlySet<number>>(new Set())
   const exportWarningId = useId()
+  const exportDialogId = useId()
+  const importDialogId = useId()
   const fileInput = useRef<HTMLInputElement | null>(null)
   const mounted = useRef(true)
   const regionRef = useRef(region)
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const importTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const exportDialogRef = useRef<HTMLDivElement | null>(null)
+  const importDialogRef = useRef<HTMLDivElement | null>(null)
+  const restoreFocusRef = useRef<HTMLButtonElement | null>(null)
+  const wasDialogOpenRef = useRef(false)
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
@@ -105,6 +114,7 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
     setPreview(undefined)
     setImportSelected(new Set())
     setPhase({ kind: 'idle' })
+    restoreFocusRef.current = null
   }, [region])
 
   const closeDialog = (): void => {
@@ -115,6 +125,34 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
     setImportSelected(new Set())
     setPhase({ kind: 'idle' })
   }
+
+  // Open: move focus into the freshly mounted dialog. Close: return it to the
+  // trigger that opened this dialog (not to a stale trigger after a region swap).
+  useEffect(() => {
+    if (dialog !== undefined) {
+      wasDialogOpenRef.current = true
+      const target = dialog === 'export' ? exportDialogRef.current : importDialogRef.current
+      target?.focus()
+      return
+    }
+    if (wasDialogOpenRef.current) {
+      wasDialogOpenRef.current = false
+      const restore = restoreFocusRef.current
+      restoreFocusRef.current = null
+      restore?.focus()
+    }
+  }, [dialog])
+
+  useEffect(() => {
+    if (dialog === undefined) return undefined
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      closeDialog()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => { document.removeEventListener('keydown', onKeyDown) }
+  }, [dialog, phase.kind])
 
   const transferPost = async (action: 'export' | 'preview' | 'import', body: Record<string, unknown>): Promise<unknown> => {
     const response = await fetch(withQoderRouteAction(QODER_TRANSFER_PATH, region, action), {
@@ -244,16 +282,42 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
       {/* 名字落在这个按钮组上：工具区用 display:contents 把两条 bar 塌陷成一行，
           <section> 的名字在部分浏览器里会随之从无障碍树消失。 */}
       <div className="dsm-qoder-bar-actions" role="group" aria-label={t('row.transferTitle')}>
-        <button type="button" className="dsm-btn dsm-btn-outline" disabled={vaultAccounts.length === 0} onClick={() => { closeDialog(); setDialog('export'); setPhase({ kind: 'idle' }) }}>
+        <button
+          ref={exportTriggerRef}
+          type="button"
+          className="dsm-btn dsm-btn-outline"
+          disabled={vaultAccounts.length === 0}
+          aria-haspopup="dialog"
+          aria-expanded={dialog === 'export'}
+          aria-controls={dialog === 'export' ? exportDialogId : undefined}
+          onClick={() => { restoreFocusRef.current = exportTriggerRef.current; closeDialog(); setDialog('export'); setPhase({ kind: 'idle' }) }}
+        >
           {t('row.transferExport')}
         </button>
-        <button type="button" className="dsm-btn dsm-btn-outline" onClick={() => { closeDialog(); setDialog('import'); setPhase({ kind: 'idle' }) }}>
+        <button
+          ref={importTriggerRef}
+          type="button"
+          className="dsm-btn dsm-btn-outline"
+          aria-haspopup="dialog"
+          aria-expanded={dialog === 'import'}
+          aria-controls={dialog === 'import' ? importDialogId : undefined}
+          onClick={() => { restoreFocusRef.current = importTriggerRef.current; closeDialog(); setDialog('import'); setPhase({ kind: 'idle' }) }}
+        >
           {t('row.transferImport')}
         </button>
       </div>
 
       {dialog === 'export' ? (
-        <div className="dsm-qoder-transfer-dialog" role="dialog" aria-label={t('row.transferExport')}>
+        <div
+          ref={exportDialogRef}
+          id={exportDialogId}
+          className="dsm-qoder-transfer-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('row.transferExport')}
+          tabIndex={-1}
+          onKeyDown={trapTabKey}
+        >
           <p>{t('row.transferExportPick', { total: vaultAccounts.length })}</p>
           <p id={exportWarningId} className="dsm-qoder-transfer-warning" role="alert">
             {t('row.transferExportWarning')}
@@ -295,13 +359,24 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
       ) : null}
 
       {dialog === 'import' ? (
-        <div className="dsm-qoder-transfer-dialog" role="dialog" aria-label={t('row.transferImport')}>
+        <div
+          ref={importDialogRef}
+          id={importDialogId}
+          className="dsm-qoder-transfer-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('row.transferImport')}
+          tabIndex={-1}
+          onKeyDown={trapTabKey}
+        >
           <p>{t('row.transferHint')}</p>
           <div className="dsm-qoder-transfer">
             <input
               ref={fileInput}
               className="dsm-qoder-transfer-file"
               type="file"
+              tabIndex={-1}
+              aria-hidden="true"
               accept=".json,application/json"
               onChange={() => { void runImport() }}
             />

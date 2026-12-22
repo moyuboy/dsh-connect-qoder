@@ -83,6 +83,7 @@ import { installPluginStyle } from './style-injector.ts'
 import { imageDefaultFor, modalityKeyOf, nativeModalityOf } from '../native-modality.ts'
 import { promoDisplayAt, displayMultiplierOf } from '../promo.ts'
 import { maskAccountName, redactDiagnosticText } from './diagnostics.ts'
+import { nextTabIndexForKey } from './focus.ts'
 import { promoBadgeLabel, promoBadgeTooltip, hostLanguage, rateHint } from './promo-badge.ts'
 import type { QoderSettingsKey, Translate } from './locales.ts'
 
@@ -103,6 +104,7 @@ const PANEL_TAB_LABELS: Record<QoderPanel, QoderSettingsKey> = {
   diag: 'row.panelDiag',
   capabilities: 'row.panelCapabilities',
 }
+const QODER_PANELS = ['accounts', 'models', 'capabilities', 'diag'] as const satisfies readonly QoderPanel[]
 
 export interface QoderCardInjected {
   t: Translate
@@ -234,6 +236,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   const tabsIdPrefix = useId()
   const tabId = (id: QoderPanel): string => `dsm-qoder-tab-${tabsIdPrefix}-${id}`
   const panelId = (id: QoderPanel): string => `dsm-qoder-panel-${tabsIdPrefix}-${id}`
+  const regionTabRefs = useRef<Partial<Record<QoderWebRegion, HTMLButtonElement | null>>>({})
+  const panelTabRefs = useRef<Partial<Record<QoderPanel, HTMLButtonElement | null>>>({})
   const [usages, setUsages] = useState<Partial<Record<QoderWebRegion, QoderWebUsage | undefined>>>({})
   /** Diagnostics copy acknowledgement: reset on region switch. */
   const [diagCopyState, setDiagCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
@@ -711,7 +715,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
       <div className="dsm-qoder-usage">
         {/* Tab bar: one tab = one provider (qoder / qoder-global). */}
         <div className="dsm-qoder-tabs" role="tablist" aria-label={t('row.title')}>
-          {QODER_REGIONS.map(region => {
+          {QODER_REGIONS.map((region, regionIndex) => {
             const on = region === activeRegion
             const regionStatus = usages[region]?.status ?? 'signed-out'
             const regionOnState = regionOnOf(usages[region])
@@ -724,16 +728,27 @@ export function QoderCard(props: QoderCardProps): ReactElement {
               // 卡片，选中的那格描彩色边**。
               <div key={region} className={`dsm-qoder-tab-cell${on ? ' dsm-qoder-tab-cell-active' : ''}`}>
                 <button
+                  ref={(node) => { regionTabRefs.current[region] = node }}
                   type="button"
                   role="tab"
                   aria-selected={on}
+                  tabIndex={on ? 0 : -1}
                   // 按钮保留 `dsm-qoder-tab-active`：它是给测试与辅助技术读的
                   // 状态标记（既有用例按 `button.dsm-qoder-tab-active` 取选中页），
                   // 但**不再由它自己画边框**。
                   className={`dsm-qoder-tab${on ? ' dsm-qoder-tab-active' : ''}${regionOnState ? '' : ' dsm-qoder-tab-off'}`}
-            // 不再清错误行：三态按区域分开后，别的区域的失败不会显示在这里；
-            // 本区域那条属于「还有未保存的修改」，不该因为切走一趟就被抹掉。
-            onClick={() => { setActiveRegion(region as 'cn' | 'global') }}
+                  // 不再清错误行：三态按区域分开后，别的区域的失败不会显示在这里；
+                  // 本区域那条属于「还有未保存的修改」，不该因为切走一趟就被抹掉。
+                  onClick={() => { setActiveRegion(region as 'cn' | 'global') }}
+                  onKeyDown={(event) => {
+                    const next = nextTabIndexForKey(event.key, regionIndex, QODER_REGIONS.length)
+                    if (next === undefined) return
+                    event.preventDefault()
+                    const nextRegion = QODER_REGIONS[next] as QoderWebRegion
+                    if (nextRegion === undefined) return
+                    setActiveRegion(nextRegion)
+                    regionTabRefs.current[nextRegion]?.focus()
+                  }}
                 >
                   {usages[region] === undefined
                     ? null
@@ -803,16 +818,27 @@ export function QoderCard(props: QoderCardProps): ReactElement {
             * 规则覆盖，`hidden` 不会。
             */}
           <div className="dsm-qoder-panels" role="tablist" aria-label={t('row.panelAria')}>
-            {(['accounts', 'models', 'capabilities', 'diag'] as const).map(id => (
+            {QODER_PANELS.map((id, index) => (
               <button
                 key={id}
+                ref={(node) => { panelTabRefs.current[id] = node }}
                 type="button"
                 role="tab"
                 id={tabId(id)}
                 aria-controls={panelId(id)}
                 aria-selected={panel === id}
+                tabIndex={panel === id ? 0 : -1}
                 className={`dsm-qoder-panel-tab${panel === id ? ' dsm-qoder-panel-tab-active' : ''}`}
                 onClick={() => { setPanel(id) }}
+                onKeyDown={(event) => {
+                  const next = nextTabIndexForKey(event.key, index, QODER_PANELS.length)
+                  if (next === undefined) return
+                  event.preventDefault()
+                  const nextPanel = QODER_PANELS[next]
+                  if (nextPanel === undefined) return
+                  setPanel(nextPanel)
+                  panelTabRefs.current[nextPanel]?.focus()
+                }}
               >
                 {/* 四栏的标签集中在这里取词：之前的嵌套三元在加第四项时会退化成
                     「其它情况都是诊断」，所以改成查表。 */}
@@ -1215,6 +1241,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                       type="checkbox"
                       checked={draft.enabledModelKeys.has(model.key)}
                       disabled={!canWrite(scope) || siblingBusy}
+                      aria-label={t('row.modelEnabledAria', { model: model.name })}
                       onChange={(e) => toggleModel(model.key, e.target.checked)}
                     />
                     <span className="dsm-qoder-model-copy">
@@ -1279,6 +1306,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                       type="checkbox"
                       checked={draft.supportsImages.has(model.key)}
                       disabled={!canWrite(scope) || siblingBusy}
+                      aria-label={t('row.modelImageAria', { model: model.name })}
                       onChange={(e) => toggleImageLight(model.key, e.target.checked)}
                     />
                     <span>{t('row.modelImage')}</span>
@@ -1288,6 +1316,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                       type="checkbox"
                       disabled={!canWrite(scope) || siblingBusy}
                       checked={draft.offModelKeys.has(model.key)}
+                      aria-label={t('row.modelOffAria', { model: model.name })}
                       onChange={(e) => toggleOff(model.key, e.target.checked)}
                     />
                     <span>{t('row.modelOff')}</span>
@@ -1302,6 +1331,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                       className="dsm-btn dsm-btn-outline dsm-qoder-model-probe"
                       disabled={probeBusy.has(model.key) || signIn === undefined}
                       title={t('row.probeHint')}
+                      aria-label={t('row.modelProbeAria', { model: model.name })}
                       onClick={() => { void runProbe(model.key) }}
                     >
                       {probeBusy.has(model.key) ? t('row.probing') : t('row.probe')}
@@ -1405,6 +1435,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
           <span className="dsm-qoder-inline">
             <select
               className="dsm-qoder-inline-select"
+              aria-label={t('row.modelReasoningAria', { model: model.name })}
               disabled={!canWrite(scope) || siblingBusy}
               value={saved}
               onChange={(e) => setThinkingEffort(model.key, e.target.value)}
@@ -1438,7 +1469,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
           <span className="dsm-qoder-inline">
             <select
               className="dsm-qoder-inline-select"
-              aria-label={t('row.contextBudget')}
+              aria-label={t('row.modelContextAria', { model: model.name })}
               disabled={!canWrite(scope) || siblingBusy}
               value={String(current)}
               onChange={(e) => setContextBudget(model.key, Number(e.target.value))}

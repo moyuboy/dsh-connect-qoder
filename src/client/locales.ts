@@ -123,6 +123,8 @@ export const en = {
 
   // ---- Add PAT ----
   'row.addAccountTitle': 'Add a PAT',
+  'row.addAccountPatLabel': 'Qoder PAT (personal access token)',
+  'row.addAccountNameLabel': 'Account display name (optional)',
   'row.addAccountStart': 'Add PAT',
   'row.addAccountPlaceholder': 'Paste a Qoder PAT (pt-…) here',
   'row.addAccountNameHint': 'Optional display name (a validated token yields one automatically)',
@@ -197,6 +199,12 @@ export const en = {
   // issue #41：显示倍率被活动改写时，倍率标签的悬停补一句「基准价」，免得用户
   // 拿活动实际价去和别处对账以为出错。{base} 是从不参与计费的 price_factor。
   'row.ratePromoHint': 'Promotional rate — base rate is x{base}',
+  'row.modelEnabledAria': 'Enable {model} in the model picker',
+  'row.modelImageAria': 'Allow image input for {model}',
+  'row.modelOffAria': 'Offer an Off thinking level for {model}',
+  'row.modelReasoningAria': 'Thinking effort for {model}',
+  'row.modelContextAria': 'Context budget for {model}',
+  'row.modelProbeAria': 'Test {model}',
   'row.modelImage': 'Image',
   'row.modelImageText': 'This model is documented as text-only — it does not accept image input',
   'row.modelImageUnverified': 'Native multimodal support is not verified for this model; leave it off unless you know it accepts images',
@@ -621,6 +629,8 @@ export const zh: Record<QoderSettingsKey, string> = {
 
   // ---- 添加 PAT ----
   'row.addAccountTitle': '添加一个 PAT',
+  'row.addAccountPatLabel': 'Qoder PAT（个人访问令牌）',
+  'row.addAccountNameLabel': '账号显示名称（可选）',
   'row.addAccountStart': '添加 PAT',
   'row.addAccountPlaceholder': '在此粘贴一个 Qoder PAT（pt-…）',
   'row.addAccountNameHint': '可选显示名（验证通过的 token 会自动取一个）',
@@ -686,6 +696,12 @@ export const zh: Record<QoderSettingsKey, string> = {
   'row.promoPending': '当前未生效，{start} 起生效',
   // 见 en 侧同名注释：显示的是活动实际价时补一句基准价（issue #41）。
   'row.ratePromoHint': '活动价，基准价 x{base}',
+  'row.modelEnabledAria': '在模型选择器中启用 {model}',
+  'row.modelImageAria': '为 {model} 启用图片输入',
+  'row.modelOffAria': '为 {model} 提供关闭思考档位',
+  'row.modelReasoningAria': '{model} 的思考强度',
+  'row.modelContextAria': '{model} 的上下文预算',
+  'row.modelProbeAria': '测试 {model}',
   'row.modelImage': '图片',
   'row.modelImageText': '厂商文档标注该模型为纯文本，不接收图片输入',
   'row.modelImageUnverified': '该模型的原生多模态能力未经核实；除非你确定它能读图，否则请保持关闭',

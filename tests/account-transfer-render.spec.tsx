@@ -124,6 +124,29 @@ describe('AccountTransfer 导出', () => {
     expect(error!.textContent).toContain('returned=0')
     expect(error!.textContent).toContain('selected=1')
   })
+
+  it('导出弹窗：打开聚焦弹窗，Esc 关闭并归还焦点，触发按钮带展开/控制关系', async () => {
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const trigger = el.querySelector<HTMLButtonElement>('.dsm-qoder-bar-actions button')!
+    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog')
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => { trigger.click() })
+    const dialog = el.querySelector<HTMLElement>('.dsm-qoder-transfer-dialog')!
+    expect(dialog.getAttribute('aria-modal')).toBe('true')
+    expect(dialog.getAttribute('aria-label')).toBe('row.transferExport')
+    expect(dialog.getAttribute('tabindex')).toBe('-1')
+    expect(dialog.id).toBeTruthy()
+    expect(trigger.getAttribute('aria-controls')).toBe(dialog.id)
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(dialog)
+
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(el.querySelector('.dsm-qoder-transfer-dialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  })
 })
 
 describe('AccountTransfer 导入与跨区域', () => {
@@ -151,6 +174,8 @@ describe('AccountTransfer 导入与跨区域', () => {
     const dialog = el.querySelector<HTMLElement>('.dsm-qoder-transfer-dialog')!
     expect(dialog).not.toBeNull()
     const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    expect(input.tabIndex).toBe(-1)
+    expect(input.getAttribute('aria-hidden')).toBe('true')
     Object.defineProperty(input, 'files', {
       configurable: true,
       value: [{ name: 'accounts.json', text: async () => '[]' }],

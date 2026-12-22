@@ -295,7 +295,8 @@ describe('QoderCard render', () => {
       expect(picker).not.toBeNull()
       // 没有可见标签了（无障碍名仍保留，读屏用户不能失去这一行的含义）。
       expect(picker!.textContent).not.toContain('row.contextBudget')
-      expect(picker!.querySelector('select')?.getAttribute('aria-label')).toBe('row.contextBudget')
+      expect(picker!.querySelector('select')?.getAttribute('aria-label'))
+        .toBe(t('row.modelContextAria', { model: 'Qwen3 Coder' }))
 
       const options = Array.from(picker!.querySelectorAll('option')).map(o => o.textContent)
       // 档位数 = 上游声明的档位数，一个不多。
@@ -311,6 +312,28 @@ describe('QoderCard render', () => {
       expect(select?.classList.contains('dsm-qoder-pool-num')).toBe(false)
       // 箭头由外层容器绘制（原生箭头在暗色主题下不可控）。
       expect(select?.closest('.dsm-qoder-inline')).not.toBeNull()
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('逐模型控件的无障碍名都带模型名，而不是每行都叫同一个「图片/测试」', async () => {
+    const { container, unmount } = await mountCard()
+    try {
+      const row = Array.from(container.querySelectorAll<HTMLElement>('.dsm-qoder-model'))
+        .find(el => (el.textContent ?? '').includes('Qwen3 Coder'))!
+      expect(row).toBeDefined()
+      const model = 'Qwen3 Coder'
+      expect(row.querySelector('.dsm-qoder-model-enabled input')?.getAttribute('aria-label'))
+        .toBe(t('row.modelEnabledAria', { model }))
+      expect(row.querySelector('.dsm-qoder-model-image input')?.getAttribute('aria-label'))
+        .toBe(t('row.modelImageAria', { model }))
+      expect(row.querySelector('.dsm-qoder-model-off input')?.getAttribute('aria-label'))
+        .toBe(t('row.modelOffAria', { model }))
+      expect(row.querySelector('.dsm-qoder-effort select')?.getAttribute('aria-label'))
+        .toBe(t('row.modelReasoningAria', { model }))
+      expect(row.querySelector('button.dsm-qoder-model-probe')?.getAttribute('aria-label'))
+        .toBe(t('row.modelProbeAria', { model }))
     } finally {
       await unmount()
     }

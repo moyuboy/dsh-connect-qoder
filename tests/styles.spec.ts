@@ -237,6 +237,29 @@ describe('QODER_CARD_CSS', () => {
   })
 })
 
+describe('无障碍触控目标与最小字号', () => {
+  it('关键行内控件 / 排序按钮 / 开关至少 24px，并有关键盘焦点环', () => {
+    const move = ruleOf(QODER_CARD_CSS, 'dsm-qoder-pool-move-btn')!
+    expect(move).toContain('width:24px')
+    expect(move).toContain('height:24px')
+    expect(QODER_CARD_CSS).toContain('.dsm-qoder-pool .sw{position:relative;display:inline-block;width:38px;height:24px;')
+    expect(QODER_CARD_CSS).toContain('.dsm-qoder-pool .sw input:focus-visible+.sw-track{outline:')
+    expect(QODER_CARD_CSS).toContain('.dsm-qoder-pool .sw input:focus-visible+.sw-track{outline:var(--dsw-focus-ring-width,2px) solid')
+    const inline = ruleOf(QODER_CARD_CSS, 'dsm-qoder-inline-select')!
+    expect(inline).toContain('min-height:24px')
+    expect(ruleOf(QODER_CARD_CSS, 'dsm-qoder-model-image')).toContain('min-height:24px')
+    expect(ruleOf(QODER_CARD_CSS, 'dsm-qoder-model-off')).toContain('min-height:24px')
+    expect(QODER_CARD_CSS).toContain('.dsm-qoder-effort label{display:inline-flex;align-items:center;gap:4px;min-height:24px;')
+    expect(ruleOf(QODER_CARD_CSS, 'dsm-qoder-pool-check')).toContain('min-height:24px')
+  })
+
+  it('去掉 10px 的迷你字号（标签最小 11px）', () => {
+    expect(QODER_CARD_CSS).not.toContain('font-size:10px')
+    expect(ruleOf(QODER_CARD_CSS, 'dsm-qoder-model-promo')).toContain('font-size:11px')
+    expect(ruleOf(QODER_CARD_CSS, 'dsm-qoder-pool-prov-tag')).toContain('font-size:11px')
+  })
+})
+
 describe('QODER_CARD_CSS template literal', () => {
   /**
    * The stylesheet is a template literal, so a stray backtick inside it

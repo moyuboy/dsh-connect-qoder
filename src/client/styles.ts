@@ -228,9 +228,9 @@ export const QODER_CARD_CSS = `
 .dsm-qoder-model-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}
 .dsm-qoder-model-enabled{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer;flex:1}
 .dsm-qoder-model-enabled input{margin:0;accent-color:var(--dsw-alias-state-business-primary,#5686fe);flex:none}
-.dsm-qoder-model-image{display:inline-flex;align-items:center;gap:5px;flex:none;cursor:pointer;color:var(--dsw-alias-label-secondary,#c6c9d0);font-size:11px;line-height:16px}
+.dsm-qoder-model-image{display:inline-flex;align-items:center;gap:5px;flex:none;min-height:24px;cursor:pointer;color:var(--dsw-alias-label-secondary,#c6c9d0);font-size:11px;line-height:16px}
 .dsm-qoder-model-image input{margin:0;accent-color:var(--dsw-alias-state-business-primary,#5686fe)}
-.dsm-qoder-model-off{display:inline-flex;align-items:center;gap:5px;flex:none;cursor:pointer;color:var(--dsw-alias-label-secondary,#c6c9d0);font-size:11px;line-height:16px}
+.dsm-qoder-model-off{display:inline-flex;align-items:center;gap:5px;flex:none;min-height:24px;cursor:pointer;color:var(--dsw-alias-label-secondary,#c6c9d0);font-size:11px;line-height:16px}
 .dsm-qoder-model-off input{margin:0;accent-color:var(--dsw-alias-state-business-primary,#5686fe)}
 .dsm-qoder-model-copy{display:flex;align-items:baseline;gap:8px;min-width:0}
 .dsm-qoder-model-name{display:inline-flex;align-items:baseline;gap:7px;color:var(--dsw-alias-label-primary,#e6e6e6);font-size:13px;font-weight:500;line-height:19px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -243,7 +243,7 @@ export const QODER_CARD_CSS = `
  * badge.color），所以这里统一用品牌色系，靠 color-mix 调出淡底+同色描边。
  * flex:none 是关键：模型名会省略号截断，徽标必须不被压缩。
  */
-.dsm-qoder-model-promo{flex:none;display:inline-flex;align-items:center;padding:0 7px;border-radius:999px;font-size:10px;line-height:16px;font-weight:600;white-space:nowrap;color:var(--dsw-alias-state-business-primary,#5686fe);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 16%,transparent);border:1px solid transparent;border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 40%,transparent)}
+.dsm-qoder-model-promo{flex:none;display:inline-flex;align-items:center;padding:0 7px;border-radius:999px;font-size:11px;line-height:16px;font-weight:600;white-space:nowrap;color:var(--dsw-alias-state-business-primary,#5686fe);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 16%,transparent);border:1px solid transparent;border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 40%,transparent)}
 /*
  * 同一条活动规则，但**此刻不在窗口内**（promoDisplayAt 的 pending）。
  *
@@ -292,7 +292,7 @@ export const QODER_CARD_CSS = `
 .dsm-qoder-context-budget input{margin:0;accent-color:var(--dsw-alias-state-business-primary,#5686fe)}
 /* 思考强度选择器：与上下文选择器同一套观感（两者都是「一项设置」）。 */
 .dsm-qoder-effort{display:inline-flex;align-items:center;gap:4px}
-.dsm-qoder-effort label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.dsm-qoder-effort label{display:inline-flex;align-items:center;gap:4px;min-height:24px;cursor:pointer}
 /*
  * 模型行里的两个选择器（上下文档位 / 思考强度）。
  *
@@ -303,8 +303,9 @@ export const QODER_CARD_CSS = `
  */
 .dsm-qoder-inline-select{
   appearance:none;
-  padding:0 14px 0 0;
-  margin:0;
+  min-height:24px;
+  padding:4px 14px 4px 0;
+  margin:-4px 0;
   border:0;
   border-radius:0;
   background-color:transparent;
@@ -563,7 +564,7 @@ export const QODER_CARD_CSS = `
 .dsm-qoder-pool-credits b{color:var(--dsw-alias-label-primary,#e6e6e6);font-weight:600}
 .dsm-qoder-pool-probe-main{color:var(--dsw-alias-label-secondary,#c6c9d0)}
 .dsm-qoder-pool-probe-prov{display:flex;align-items:center;gap:5px;font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,#999);min-width:0;flex-wrap:wrap}
-.dsm-qoder-pool-prov-tag{padding:1px 6px;border-radius:999px;background:var(--dsw-alias-bg-layer-3,#2a2c33);color:var(--dsw-alias-label-tertiary,#999);font-size:10px;font-weight:600;line-height:15px;white-space:nowrap}
+.dsm-qoder-pool-prov-tag{padding:1px 6px;border-radius:999px;background:var(--dsw-alias-bg-layer-3,#2a2c33);color:var(--dsw-alias-label-tertiary,#999);font-size:11px;font-weight:600;line-height:16px;white-space:nowrap}
 .dsm-qoder-pool-prov-live{background:rgba(245,158,11,.16);color:var(--dsw-alias-state-warn-primary,#f59e0b)}
 .dsm-qoder-pool-prov-unknown{background:var(--dsw-alias-bg-layer-3,#2a2c33);border:1px solid var(--dsw-alias-border-l1,#2c2d31);color:var(--dsw-alias-label-secondary,#c6c9d0)}
 .dsm-qoder-pool-prov-sep{color:var(--dsw-alias-label-dimmed,#9aa0a6);opacity:.7}
@@ -578,7 +579,7 @@ export const QODER_CARD_CSS = `
 .dsm-qoder-pool-members-title{margin:0 0 3px;font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary,#e6e6e6)}
 .dsm-qoder-pool-members-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dsm-qoder-pool-small-btn{padding:3px 10px;font-size:12px}
-.dsm-qoder-pool-check{display:inline-flex;align-items:center;flex:none;cursor:pointer}
+.dsm-qoder-pool-check{display:inline-flex;align-items:center;justify-content:center;flex:none;min-width:24px;min-height:24px;cursor:pointer}
 .dsm-qoder-pool-check input{margin:0;cursor:pointer;accent-color:var(--dsw-alias-state-business-primary,#5686fe)}
 .dsm-qoder-pool-check input:disabled{cursor:default;opacity:.5}
 .dsm-qoder-pool-checked{color:var(--dsw-alias-state-success-primary,#22a06b)}
@@ -594,7 +595,7 @@ export const QODER_CARD_CSS = `
 .dsm-qoder-pool-rank{flex:none;padding:0 6px;border-radius:9px;font-size:11px;line-height:17px;font-weight:600;color:var(--dsw-alias-state-business-primary,#5686fe);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 14%,transparent)}
 .dsm-qoder-pool-rank-auto{flex:none;padding:0 6px;border-radius:9px;font-size:11px;line-height:17px;color:var(--dsw-alias-label-dimmed,#9aa0a6);border:1px dashed var(--dsw-alias-border-l2,#3a3d45)}
 .dsm-qoder-pool-move{display:inline-flex;gap:2px;margin-left:2px}
-.dsm-qoder-pool-move-btn{width:20px;height:20px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);background:transparent;color:var(--dsw-alias-label-secondary,#b6bcc6);font-size:12px;line-height:1;cursor:pointer}
+.dsm-qoder-pool-move-btn{width:24px;height:24px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);background:transparent;color:var(--dsw-alias-label-secondary,#b6bcc6);font-size:12px;line-height:1;cursor:pointer}
 .dsm-qoder-pool-move-btn:hover:not(:disabled){border-color:var(--dsw-alias-state-business-primary,#5686fe);color:var(--dsw-alias-state-business-primary,#5686fe)}
 .dsm-qoder-pool-move-btn:disabled{opacity:.35;cursor:default}
 .dsm-qoder-pool-move-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
@@ -740,12 +741,13 @@ export const QODER_CARD_CSS = `
    1400px，这条永远不成立，所以两者不会打架。 */
 @media (max-width:760px){.dsm-qoder-pool-select{max-width:180px}}
 /* Pool switch, namespaced under .dsm-qoder-pool so it cannot collide with host styles. */
-.dsm-qoder-pool .sw{position:relative;display:inline-block;width:38px;height:22px;flex:none;cursor:pointer}
+.dsm-qoder-pool .sw{position:relative;display:inline-block;width:38px;height:24px;flex:none;cursor:pointer}
 .dsm-qoder-pool .sw input{position:absolute;opacity:0;width:0;height:0}
-.dsm-qoder-pool .sw-track{position:absolute;inset:0;border-radius:999px;background:var(--dsw-alias-border-l2,#3a3d45);transition:background .18s}
+.dsm-qoder-pool .sw-track{position:absolute;inset:1px 0;border-radius:999px;background:var(--dsw-alias-border-l2,#3a3d45);transition:background .18s}
 .dsm-qoder-pool .sw-track::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:transform .18s;box-shadow:0 1px 3px rgba(0,0,0,.3)}
 .dsm-qoder-pool .sw input:checked+.sw-track{background:var(--dsw-alias-state-business-primary,#5686fe)}
 .dsm-qoder-pool .sw input:checked+.sw-track::after{transform:translateX(16px)}
+.dsm-qoder-pool .sw input:focus-visible+.sw-track{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:2px}
 .dsm-qoder-pool .sw input:disabled+.sw-track{opacity:.4}
 .dsm-qoder-pool .sw input:disabled{cursor:default}
 /* Account action bars: Add-PAT and export/import. */

@@ -106,3 +106,48 @@ describe('AddAccount：PAT 出处说明住在对话框里', () => {
     expect(QODER_CONSOLE_DOMAIN.global).toBe('qoder.com')
   })
 })
+
+describe('AddAccount 弹窗的键盘与无障碍语义', () => {
+  it('打开后聚焦 PAT 输入框；输入有名称；Esc 关闭并把焦点归还触发按钮', async () => {
+    const el = await mount('cn')
+    const trigger = el.querySelector<HTMLButtonElement>('.dsm-qoder-bar-actions button')!
+    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog')
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(trigger.getAttribute('aria-controls')).toBeNull()
+
+    await act(async () => { trigger.click() })
+    const dialog = el.querySelector<HTMLElement>('.dsm-qoder-transfer-dialog')!
+    expect(dialog).not.toBeNull()
+    expect(dialog.getAttribute('role')).toBe('dialog')
+    expect(dialog.getAttribute('aria-modal')).toBe('true')
+    expect(dialog.id).toBeTruthy()
+    expect(trigger.getAttribute('aria-controls')).toBe(dialog.id)
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    expect(document.getElementById(dialog.getAttribute('aria-labelledby')!)?.textContent)
+      .toBe('row.addAccountTitle')
+
+    const pat = dialog.querySelector<HTMLInputElement>('.dsm-qoder-addpat-input')!
+    const name = dialog.querySelector<HTMLInputElement>('.dsm-qoder-addpat-name')!
+    expect(document.activeElement).toBe(pat)
+    expect(pat.getAttribute('aria-label')).toBe('row.addAccountPatLabel')
+    expect(name.getAttribute('aria-label')).toBe('row.addAccountNameLabel')
+    expect(pat.getAttribute('aria-label')).not.toBe(pat.getAttribute('placeholder'))
+    expect(name.getAttribute('aria-label')).not.toBe(name.getAttribute('placeholder'))
+    expect(pat.getAttribute('aria-describedby')).toBeTruthy()
+    expect(document.getElementById(pat.getAttribute('aria-describedby')!)?.className).toContain('dsm-qoder-addpat-origin')
+
+    // 首项 Shift+Tab 循环到最后一项（取消/关闭按钮）。
+    await act(async () => {
+      pat.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    })
+    expect(document.activeElement).toBe(dialog.querySelector('.dsm-qoder-transfer-dialog-actions button'))
+
+    // Esc 关闭并归还焦点（在任意焦点位置都生效）。
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(el.querySelector('.dsm-qoder-transfer-dialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  })
+})

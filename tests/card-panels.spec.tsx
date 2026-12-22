@@ -453,3 +453,97 @@ describe('卡片分栏（账号 / 模型 / 诊断）', () => {
     }
   })
 })
+
+describe('两套 tablist 的键盘模型（roving tabindex）', () => {
+  beforeEach(() => { stubUsage(usageOf()) })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    document.body.innerHTML = ''
+  })
+
+  const press = async (el: HTMLElement, key: string): Promise<void> => {
+    await act(async () => {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    })
+  }
+
+  it('区域 tabs：只有选中项 tabIndex=0，方向键/Home/End 切换并移动焦点', async () => {
+    const m = await mountCard()
+    try {
+      const regionTabs = (): HTMLButtonElement[] =>
+        Array.from(m.container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-tabs button.dsm-qoder-tab'))
+      let tabs = regionTabs()
+      expect(tabs).toHaveLength(2)
+      expect(tabs.map(tab => tab.tabIndex)).toEqual([0, -1])
+      expect(tabs[0]!.getAttribute('aria-selected')).toBe('true')
+
+      await press(tabs[0]!, 'ArrowRight')
+      tabs = regionTabs()
+      expect(tabs[0]!.getAttribute('aria-selected')).toBe('false')
+      expect(tabs[1]!.getAttribute('aria-selected')).toBe('true')
+      expect(tabs.map(tab => tab.tabIndex)).toEqual([-1, 0])
+      expect(document.activeElement).toBe(tabs[1])
+
+      // 右方向从末项绕回首项；Home/End 直达两端。
+      await press(tabs[1]!, 'ArrowRight')
+      tabs = regionTabs()
+      expect(tabs[0]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[0])
+      await press(tabs[0]!, 'End')
+      tabs = regionTabs()
+      expect(tabs[1]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[1])
+      await press(tabs[1]!, 'ArrowLeft')
+      tabs = regionTabs()
+      expect(tabs[0]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[0])
+      await press(tabs[0]!, 'End')
+      await press(regionTabs()[1]!, 'Home')
+      expect(regionTabs()[0]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(regionTabs()[0])
+    } finally {
+      await m.unmount()
+    }
+  })
+
+  it('分栏 tabs：roving tabIndex + ArrowRight/ArrowLeft 循环 + Home/End，切换面板联动', async () => {
+    const m = await mountCard()
+    try {
+      const allTabs = (): HTMLButtonElement[] =>
+        Array.from(m.container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-panels [role="tab"]'))
+      let tabs = allTabs()
+      expect(tabs.map(tab => tab.tabIndex)).toEqual([0, -1, -1, -1])
+      expect(tabs[0]!.getAttribute('aria-selected')).toBe('true')
+
+      await press(tabs[0]!, 'ArrowRight')
+      tabs = allTabs()
+      expect(tabs.map(tab => tab.tabIndex)).toEqual([-1, 0, -1, -1])
+      expect(tabs[1]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[1])
+      expect(panel(m, 'models').hidden).toBe(false)
+
+      await press(tabs[1]!, 'End')
+      tabs = allTabs()
+      expect(tabs[3]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[3])
+      expect(panel(m, 'diag').hidden).toBe(false)
+
+      // 从末项向右循环到首项；再向左绕回末项。
+      await press(tabs[3]!, 'ArrowRight')
+      tabs = allTabs()
+      expect(tabs[0]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[0])
+      expect(panel(m, 'accounts').hidden).toBe(false)
+      await press(tabs[0]!, 'ArrowLeft')
+      tabs = allTabs()
+      expect(tabs[3]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[3])
+      await press(tabs[3]!, 'Home')
+      tabs = allTabs()
+      expect(tabs[0]!.getAttribute('aria-selected')).toBe('true')
+      expect(document.activeElement).toBe(tabs[0])
+    } finally {
+      await m.unmount()
+    }
+  })
+})

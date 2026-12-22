@@ -27,7 +27,7 @@
  * @module dsh-connect-qoder/client/AccountPool
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createElement as h } from 'react'
 import type { ReactNode } from 'react'
 import {
@@ -168,6 +168,10 @@ export interface AccountPoolProps {
 }
 
 export function AccountPool(props: AccountPoolProps): ReactNode {
+  const poolEnabledLabelId = useId()
+  const poolEnabledHintId = useId()
+  const autoCheckinLabelId = useId()
+  const autoCheckinHintId = useId()
   const { t, region, pool, settingsScope, siblingBusy, canWrite, onChanged, onBusyChange, accountTools, onSelectAccount } = props
   const [nowMs, setNowMs] = useState(() => Date.now())
   /**
@@ -1022,11 +1026,13 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
               type="checkbox"
               checked={active.enabled}
               disabled={!canEditPool}
+              aria-labelledby={poolEnabledLabelId}
+              aria-describedby={poolEnabledHintId}
               onChange={(e) => editDraft(prev => ({ ...prev, enabled: e.target.checked }))}
             />
             <span className="sw-track" />
           </label>
-          <b className="dsm-qoder-pool-modebar-label">{t('row.poolEnabled')}</b>
+          <b id={poolEnabledLabelId} className="dsm-qoder-pool-modebar-label">{t('row.poolEnabled')}</b>
           {/* 运行中的模式，不是草稿：开关显示待提交的编辑、脏标记说它待提交，
               这枚芯片才有空回答「此刻池子在做什么」。 */}
           <span className="dsm-qoder-pool-modebar-state">
@@ -1038,7 +1044,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
         </div>
         {/* 只留一句。同一段「开启后……关闭后……」原来在批量按钮下方和设置卡片
             的开关下方各出现一次，读起来像开发注释漏到界面上，还把页面拉长了一截。 */}
-        <p className="dsm-qoder-pool-note">{t('row.poolEnabledHint')}</p>
+        <p id={poolEnabledHintId} className="dsm-qoder-pool-note">{t('row.poolEnabledHint')}</p>
         {/* 自动签到（issue #36）：本卡片里唯一**授权后台写入用户账号**的开关，
             所以它单独一行、紧跟在模式条里，而不是藏进设置卡片的那堆偏好里 ——
             它说的不是「怎么挑号」，是「插件可以自己动手吗」。
@@ -1052,11 +1058,13 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
                   type="checkbox"
                   checked={active.autoCheckin}
                   disabled={!canEditPool}
+                  aria-labelledby={autoCheckinLabelId}
+                  aria-describedby={autoCheckinHintId}
                   onChange={(e) => editDraft(prev => ({ ...prev, autoCheckin: e.target.checked }))}
                 />
                 <span className="sw-track" />
               </label>
-              <b className="dsm-qoder-pool-modebar-label">{t('row.poolAutoCheckin')}</b>
+              <b id={autoCheckinLabelId} className="dsm-qoder-pool-modebar-label">{t('row.poolAutoCheckin')}</b>
               {/* 进度行读的是**保存着的**开关，不是草稿：它描述运行器在做什么，
                   而一个「草稿说开」的开关还没启动任何东西。给一个没保存的开关
                   显示进度，等于宣称一个任务在跑。 */}
@@ -1064,7 +1072,7 @@ export function AccountPool(props: AccountPoolProps): ReactNode {
             </div>
           )
           : null}
-        {checkinOn ? <p className="dsm-qoder-pool-note">{t('row.poolAutoCheckinHint')}</p> : null}
+        {checkinOn ? <p id={autoCheckinHintId} className="dsm-qoder-pool-note">{t('row.poolAutoCheckinHint')}</p> : null}
       </div>
 
       {/* 池开着，正在计费的那个号却不在成员名单里：不加解释就是一屏自相矛盾
