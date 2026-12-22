@@ -147,7 +147,7 @@ DSH PiAiAdapter（qoder / qoder-global 各一套）
 
 账号池「实测优先」：`test` 批量对每个成员发真实探测，结果落
 `$DSH_HOME/.qoder-pool.<region>.json`；聊天流在**首字节之前**按 `rankPool`
-（可用性 → 临期积分 → 用户手排顺序 → 积分到期最近 → 积分高 → id）自动换账号。
+（可用性 → 有临期积分 → 用户手排顺序 → 临期先到期 → 临期金额大 → 积分高 → id）自动换账号。
 首字节之后绝不换账号（那会让用户看到两个人拼出来的回答）。
 
 > **三层到期语义**（别再混成两个）：
@@ -179,16 +179,15 @@ DSH PiAiAdapter（qoder / qoder-global 各一套）
 > 所以进程重启不会让「30 天后作废」与「约 N 小时后解禁」一起丢失（issue #32）。
 
 **每日签到已接通**（CN 与国际版），所以池的批量动作是 `checkin` / `test` 两个，
-另有逐账号的 `remove`。签到**先查状态再领取**（幂等），且只在你点按钮时执行——
-不提供自动签到。
+另有逐账号的 `remove`。签到**先查状态再领取**（幂等）。1.24.0 起另有**可选、默认关闭**的
+「每天自动签到」（`regions.<region>.pool.autoCheckin`）：按上游窗口时刻翻页、只作用于池成员，
+与手动按钮共用同一套幂等判定。默认不勾选时，只在点按钮时执行。
 
 ---
 
 ## 五、推理与上下文
 
-- **推理**：Qoder 的推理线上量是**布尔** `model_config.is_reasoning`，不是 effort
-  档位。所以 `qoderThinkingLevelMap` 只能表达 `off`（且仅
-  `canDisableThinking` 的模型提供），所有 effort 档位映射 `null`。
+- **推理**：以 `thinking_config` 为准：`supportsThinking` = `is_reasoning` 为真**或**声明了 `enabled.efforts`；`canDisableThinking` = `thinking_config.disabled` 存在**或**它本来是推理模型。`qoderThinkingLevelMap` 映射上游声明的 effort 档位；`off` 仅 `canDisableThinking` 的模型提供。
 - **上下文档位**：从上游 `context_config` 解析模型**声明的**档位
   （`contextTiers`），用户按档选择；预算只在该档位确实被声明时生效，否则回落
   原生值（`applyContextBudgets`）——不发明一个上游不认的值。
