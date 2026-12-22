@@ -89,14 +89,25 @@ Encoding and signing details (custom alphabet, `n/3` rearrangement, `cosy&<SECRE
 
 ## Installation
 
-### From a published package (recommended)
+> **This repository is moyuboy's private fork and is not published to npm.** The public npm package `@dmh2002/dsh-connect-qoder` is the old upstream package (latest 1.27.1): it does not contain this fork's fixes and its peer range does not cover DSH 0.3.0. Do not install from npm or the plugin market. The only supported path is the local tarball.
+
+### From a local tarball (recommended)
 
 ```bash
-dsh plugin --profile desktop add @dmh2002/dsh-connect-qoder   # Desktop
-dsh plugin --profile web add @dmh2002/dsh-connect-qoder       # Web
+git clone https://github.com/moyuboy/dsh-connect-qoder.git
+cd dsh-connect-qoder
+pnpm install
+pnpm run check
+pnpm run pack:local   # builds dist/dsh-connect-qoder-<version>-<stamp>.tgz
 ```
 
-Then **restart that profile's DSH process** (the host half of a bundle loads at startup). You can also search for `dsh-connect-qoder` in DSH's "Plugin market / Bundles" and install it in one click.
+Install the tarball the script prints with a `file:` spec through DSH's plugin manager (`install_bundle`, `target: file:<...>.tgz`), then **restart that profile's DSH process**. From the repository run:
+
+```bash
+pnpm run verify:installed
+```
+
+Only `✓ desktop ... matches this repository ...` means it is installed correctly. To share it, attach the tarball produced by `pnpm run pack:local` to a GitHub Release; **do not `npm publish`**. The full checklist is in [`RELEASING.md`](RELEASING.md).
 
 > **Does `dsh` fail with `Cannot find module .../DSH NEXT.app/...`?** That is a stale shim left over from the host's app rename: the app directory moved from `DSH NEXT.app` to `DeepSeek Harness.app`, and `~/.local/bin/dsh` still points at the removed path. Repoint the shim at the CLI entry the new host ships:
 >
@@ -106,7 +117,7 @@ Then **restart that profile's DSH process** (the host half of a bundle loads at 
 >
 > That entry runs `dsh/lib/bin.js` inside `app.asar` via `ELECTRON_RUN_AS_NODE`; the profile is still chosen with `--profile`.
 
-> The npm package name carries the `@dmh2002/` scope. The plugin's **configuration identity inside DSH does not** — the settings namespace, the `/plugins/dsh-connect-qoder/…` routes and the CLI program name all stay `dsh-connect-qoder`, so anyone upgrading from 0.2.0 keeps their saved configuration with no need to re-enter PATs. The settings page's addressing no longer depends on the package name either: it is a `settings.section` keyed by the **unscoped** entry id. But the **browser bundle's module id**, the model-picker label and the package name the Settings button falls back to when jumping into the plugin market are still keyed by the scoped package name; these are injected from `package.json` at build time, so a rename cannot leave them behind.
+> The package name carries the `@dmh2002/` scope. The plugin's **configuration identity inside DSH does not** — the settings namespace, the `/plugins/dsh-connect-qoder/…` routes and the CLI program name all stay `dsh-connect-qoder`, so anyone upgrading from 0.2.0 keeps their saved configuration with no need to re-enter PATs. The settings page's addressing no longer depends on the package name either: it is a `settings.section` keyed by the **unscoped** entry id. But the **browser bundle's module id**, the model-picker label and the package name the Settings button falls back to when jumping into the plugin market are still keyed by the scoped package name; these are injected from `package.json` at build time, so a rename cannot leave them behind.
 
 ### From source (development)
 
@@ -115,16 +126,14 @@ git clone https://github.com/moyuboy/dsh-connect-qoder.git
 cd dsh-connect-qoder
 pnpm install
 pnpm run check        # typecheck + test + build must all pass first
+pnpm run pack:local   # builds the tarball; rebuild and reinstall with the file: path above after code changes
 ```
 
-Install the repository directory with `link:` so edits take effect after a DSH restart (without reinstalling the dependency tree):
-
-```bash
-dsh plugin --profile desktop add ~/DshProject/dsh-connect-qoder
-```
+> **Do not install with `dsh plugin add <repo-directory>` / `link:`.** The directory is installed as `link:`, while this plugin's peer dependencies (`@deepseek-ai/dsh-llm`, …) must resolve from the profile; with a link, Node loads another host package from the repository's own `node_modules` and activation can fail. After editing code, run `pnpm run pack:local` again and install via the tarball path above.
 
 ### Verify the installation
 
+- From the repository run `pnpm run verify:installed`: the profile version must match this repository and the source must be a `file:` tarball.
 - Open Settings (the gear in the sidebar, or `Cmd/Ctrl + ,`) → the **Qoder** row at the bottom of the left nav → the configuration page appears with its CN / Global tabs.
 - `pnpm exec dsh-connect-qoder doctor`, run inside that profile directory, should print both regions' PAT status and fingerprint derivation.
 - After configuring a PAT, "Refresh from Qoder" should fetch the region's real catalog; the model picker shows `Qoder` / `Qoder Global` groups.

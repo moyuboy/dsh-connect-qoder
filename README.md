@@ -92,14 +92,25 @@ DSH PiAiAdapter（每个 provider 一套）
 
 ## 安装
 
-### 从发布包安装（推荐）
+> **本仓库是 moyuboy 的私有衍生版，不发布到 npm。** 公开 npm 上的 `@dmh2002/dsh-connect-qoder` 是上游旧包（latest 1.27.1），不含本仓库的修复，且其 peer 范围不覆盖 DSH 0.3.0；不要从 npm 或插件市场安装。唯一支持的路径是本地 tarball。
+
+### 从本地 tarball 安装（推荐）
 
 ```bash
-dsh plugin --profile desktop add @dmh2002/dsh-connect-qoder   # Desktop
-dsh plugin --profile web add @dmh2002/dsh-connect-qoder       # Web
+git clone https://github.com/moyuboy/dsh-connect-qoder.git
+cd dsh-connect-qoder
+pnpm install
+pnpm run check
+pnpm run pack:local   # 构建并输出 dist/dsh-connect-qoder-<version>-<stamp>.tgz
 ```
 
-装完**重启该 profile 的 DSH 进程**（bundle 的 host 半边在启动时加载）。也可以在 DSH 的「插件市场 / Bundles」里搜 `dsh-connect-qoder` 一键安装。
+在 DSH 的插件管理器里用 `file:` spec 安装脚本打印的 tarball（`install_bundle`，`target: file:<...>.tgz`），然后**重启该 profile 的 DSH 进程**。安装后在仓库目录运行：
+
+```bash
+pnpm run verify:installed
+```
+
+看到 `✓ desktop 里是 ... 与本仓库 ... 一致` 才算装对。需要给别人时，把 `pnpm run pack:local` 生成的 tarball 附到 GitHub Release；**不要 `npm publish`**。完整清单见 [`RELEASING.md`](RELEASING.md)。
 
 > **`dsh` 命令报 `Cannot find module .../DSH NEXT.app/...`？** 那是宿主换代留下的旧 shim：宿主 app 目录名已从 `DSH NEXT.app` 变为 `DeepSeek Harness.app`，而 `~/.local/bin/dsh` 仍指向被移除的旧路径。把 shim 改指新宿主自带的 CLI 入口即可：
 >
@@ -109,7 +120,7 @@ dsh plugin --profile web add @dmh2002/dsh-connect-qoder       # Web
 >
 > 新入口内部以 `ELECTRON_RUN_AS_NODE` 运行 `app.asar` 里的 `dsh/lib/bin.js`，profile 仍由 `--profile` 决定。
 
-> npm 包名带 `@dmh2002/` 作用域。插件在 DSH 内的**配置标识不带作用域**——设置命名空间、`/plugins/dsh-connect-qoder/…` 路由与命令行程序名都仍是 `dsh-connect-qoder`，所以 0.2.0 之前装过的用户升级后配置照旧生效，不用重填 PAT。设置页的寻址也不再依赖包名：它是 `settings.section`，键是**不带作用域**的 entry id。但**浏览器 bundle 的模块 id、模型选择器标签与「设置」按钮退回插件市场时用的包名**仍按带作用域的包名建，这几处由构建期从 `package.json` 注入，改包名不会漏下它们。
+> 包名带 `@dmh2002/` 作用域。插件在 DSH 内的**配置标识不带作用域**——设置命名空间、`/plugins/dsh-connect-qoder/…` 路由与命令行程序名都仍是 `dsh-connect-qoder`，所以 0.2.0 之前装过的用户升级后配置照旧生效，不用重填 PAT。设置页的寻址也不再依赖包名：它是 `settings.section`，键是**不带作用域**的 entry id。但**浏览器 bundle 的模块 id、模型选择器标签与「设置」按钮退回插件市场时用的包名**仍按带作用域的包名建，这几处由构建期从 `package.json` 注入，改包名不会漏下它们。
 
 ### 从源码构建（开发）
 
@@ -117,17 +128,15 @@ dsh plugin --profile web add @dmh2002/dsh-connect-qoder       # Web
 git clone https://github.com/moyuboy/dsh-connect-qoder.git
 cd dsh-connect-qoder
 pnpm install
-pnpm run check        # typecheck + test + build 全绿后再安装
+pnpm run check        # typecheck + test + build 全绿后再打包
+pnpm run pack:local   # 生成 tarball；改码后重新打包，再用上面的 file: 路径覆盖安装
 ```
 
-以 `link:` 安装进当前 profile，改码后重启 DSH 即生效（不会重装依赖树）：
-
-```bash
-dsh plugin --profile desktop add ~/DshProject/dsh-connect-qoder
-```
+> **不要用 `dsh plugin add <仓库目录>` / `link:` 安装。** 目录会被装成 `link:`，而本插件的 peer 依赖（`@deepseek-ai/dsh-llm` 等）必须由 profile 解析；link 后 Node 会从仓库自己的 `node_modules` 取到另一份宿主包，激活可能直接失败。改码后请重新 `pnpm run pack:local`，再按上面的 tarball 路径安装。
 
 ### 验证安装
 
+- 在仓库目录跑 `pnpm run verify:installed`，确认 profile 中的版本与本仓库一致、来源是 `file:` tarball。
 - 打开「设置」（侧边栏那颗齿轮，或 `Cmd/Ctrl + ,`）→ 左侧导航最下方的 **Qoder** → 应看到配置页（国内版 / 国际版两个 tab）。
 - 在该 profile 目录里 `pnpm exec dsh-connect-qoder doctor` 应输出两个区域的 PAT 状态与指纹派生。
 - 配置 PAT 后，「从 Qoder 刷新」应拉出该区域的真实模型清单；模型选择器出现 `Qoder` / `Qoder Global` 两个分组。
