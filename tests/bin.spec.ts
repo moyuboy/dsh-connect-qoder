@@ -10,9 +10,21 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { commandArgOf, isDirectRun, regionArgOf, safeMessage } from '../src/bin.ts'
+import {
+  collectDoctorReport,
+  collectStatus,
+  commandArgOf,
+  displayPath,
+  formatDoctorReport,
+  formatStatusReport,
+  isDirectRun,
+  regionArgOf,
+  safeMessage,
+} from '../src/bin.ts'
+import { QODER_PAT_ENV_VARS } from '../src/credentials.ts'
+import { QoderUpstreamError } from '../src/upstream.ts'
 
 const BIN = fileURLToPath(new URL('../src/bin.ts', import.meta.url))
 const TEMP_ROOTS: string[] = []
@@ -48,12 +60,49 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-function runCli(args: readonly string[], home: string) {
+function runCli(
+  args: readonly string[],
+  home: string,
+  envOverrides: Record<string, string | undefined> = {},
+) {
+  const env: NodeJS.ProcessEnv = { ...process.env, DSH_HOME: home }
+  for (const [key, value] of Object.entries(envOverrides)) {
+    if (value === undefined) delete env[key]
+    else env[key] = value
+  }
   return spawnSync(process.execPath, ['--experimental-strip-types', BIN, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, DSH_HOME: home },
+    env,
     windowsHide: true,
   })
+}
+
+/** Remove both CLI-visible PAT variables from the current process for a test. */
+function withoutPatEnv(): Record<string, string | undefined> {
+  return {
+    [QODER_PAT_ENV_VARS.cn]: undefined,
+    [QODER_PAT_ENV_VARS.global]: undefined,
+  }
+}
+
+async function withEnv<T>(
+  overrides: Record<string, string | undefined>,
+  run: () => Promise<T>,
+): Promise<T> {
+  const previous: Array<[string, string | undefined]> = []
+  for (const [key, value] of Object.entries(overrides)) {
+    previous.push([key, process.env[key]])
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  try {
+    return await run()
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
 }
 
 afterAll(async () => {
@@ -165,6 +214,179 @@ describe('entrypoint guard and safeMessage', () => {
     expect(safe).toContain('110')
     expect(safeMessage('plain diagnostic')).toBe('plain diagnostic')
     expect(safeMessage(new Error('personal_token=pt-example-secret token=abc123')).match(/pt-example-secret|abc123/)).toBeNull()
+  })
+})
+
+describe('displayPath', () => {
+  it('shortens paths under the user home to ~ and leaves other paths intact', () => {
+    const home = join(tmpdir(), 'qoder-display-home')
+    expect(displayPath(home, home)).toBe('~')
+    expect(displayPath(join(home, '.dsh', '.qoder-accounts.cn.json'), home))
+      .toBe(`~${sep}.dsh${sep}.qoder-accounts.cn.json`)
+    const outside = join(tmpdir(), 'qoder-display-outside')
+    expect(displayPath(outside, home)).toBe(outside)
+  })
+})
+
+describe('status diagnostics', () => {
+  it('records a usage read that returns no data as creditsError and marks the report not ok', async () => {
+    const client = {
+      fetchModels: async () => [{ key: 'm1' }],
+      fetchUsage: async () => undefined,
+    } as never
+    const report = await withEnv({ [QODER_PAT_ENV_VARS.cn]: 'pt-example-live' }, () =>
+      collectStatus(['cn'], () => client))
+    expect(report.credentialScope).toBe('cli-env-vault')
+    expect(report.ok).toBe(false)
+    const entry = report.entries[0]!
+    expect(entry.patSource).toBe('env')
+    expect(entry.models).toBe(1)
+    expect(entry.error).toBeUndefined()
+    expect(entry.creditsError).toContain('no data')
+    const text = formatStatusReport(report)
+    expect(text).toContain('Credential scope:')
+    expect(text).toContain('settings-page PATs are not visible to this CLI')
+    expect(text).toContain('credits: FAILED')
+    expect(text).toContain('Status: FAILED')
+  })
+
+  it('records a thrown usage read with its upstream category instead of swallowing it', async () => {
+    const client = {
+      fetchModels: async () => [],
+      fetchUsage: async () => {
+        throw new QoderUpstreamError('auth', 'refused test token', 401)
+      },
+    } as never
+    const report = await withEnv({ [QODER_PAT_ENV_VARS.cn]: 'pt-example-live' }, () =>
+      collectStatus(['cn'], () => client))
+    expect(report.ok).toBe(false)
+    expect(report.entries[0]!.error).toBeUndefined()
+    expect(report.entries[0]!.creditsError).toContain('auth (HTTP 401)')
+  })
+
+  it('stays healthy when the model list and credits both read successfully', async () => {
+    const client = {
+      fetchModels: async () => [{ key: 'm1' }],
+      fetchUsage: async () => ({ userQuota: { total: 5, used: 2 } }),
+    } as never
+    const report = await withEnv({ [QODER_PAT_ENV_VARS.cn]: 'pt-example-live' }, () =>
+      collectStatus(['cn'], () => client))
+    expect(report.ok).toBe(true)
+    expect(report.entries[0]!.creditsTotal).toBe(3)
+    expect(report.entries[0]!.creditsError).toBeUndefined()
+  })
+
+  it('explains that only env/vault are visible when the CLI sees no PAT at all', async () => {
+    const report = await withEnv(withoutPatEnv(), () =>
+      collectStatus(['cn'], () => {
+        throw new Error('the client must not be created when no CLI-visible PAT exists')
+      }))
+    expect(report.ok).toBe(false)
+    expect(report.entries).toHaveLength(1)
+    expect(report.entries[0]!.patSource).toBe('none')
+    const text = formatStatusReport(report)
+    expect(text).toContain('No CLI-visible PAT (env or vault)')
+    expect(text).toContain('settings-page PAT is managed inside the host')
+  })
+})
+
+describe('doctor diagnostics', () => {
+  it('shows CLI-visible PAT source and device-risk readiness without exposing a real path', async () => {
+    const report = await withEnv({ [QODER_PAT_ENV_VARS.global]: 'pt-example-live' }, () =>
+      collectDoctorReport(['global'], { probeDeviceRisk: async () => undefined }))
+    expect(report.credentialScope).toBe('cli-env-vault')
+    expect(report.ok).toBe(false)
+    expect(report.issues).toContain('device-risk-missing:global')
+    expect(report.entries[0]!.patSource).toBe('env')
+    expect(report.entries[0]!.deviceRisk).toEqual({ required: true, component: 'missing' })
+    const text = formatDoctorReport(report)
+    expect(text).toContain('CLI-visible PAT: env')
+    expect(text).toContain('device risk: MISSING')
+    expect(text).toContain('Doctor health: FAILED')
+    // vitest isolates homedir and DSH_HOME to the same temp directory.
+    expect(text).toContain('~')
+  })
+
+  it('stays healthy when a required device-risk component is present', async () => {
+    const report = await withEnv({ [QODER_PAT_ENV_VARS.global]: 'pt-example-live' }, () =>
+      collectDoctorReport(['global'], { probeDeviceRisk: async () => '/example/umid/runtime-info' }))
+    expect(report.ok).toBe(true)
+    expect(report.issues).toEqual([])
+    expect(report.entries[0]!.deviceRisk).toEqual({ required: true, component: 'present' })
+  })
+})
+
+describe('doctor/status CLI exit codes (temp DSH_HOME only, no network)', () => {
+  it('doctor exits 1 when there is no CLI-visible PAT and says why in JSON', async () => {
+    const root = await makeTempRoot()
+    const home = join(root, 'home')
+    await mkdir(home, { recursive: true })
+    const result = runCli(['doctor', '--json', '--region', 'cn'], home, withoutPatEnv())
+    expect(result.status, result.stderr).toBe(1)
+    const report = JSON.parse(result.stdout) as {
+      ok: boolean
+      credentialScope: string
+      issues: string[]
+      entries: Array<{ region: string, patSource: string }>
+    }
+    expect(report.credentialScope).toBe('cli-env-vault')
+    expect(report.ok).toBe(false)
+    expect(report.issues).toContain('no-cli-visible-pat')
+    expect(report.entries.map(entry => entry.region)).toEqual(['cn'])
+    expect(report.entries[0]!.patSource).toBe('none')
+  })
+
+  it('doctor exits 0 for a configured CN region with no stale heartbeat', async () => {
+    const root = await makeTempRoot()
+    const home = join(root, 'home')
+    await mkdir(home, { recursive: true })
+    const result = runCli(
+      ['doctor', '--json', '--region', 'cn'],
+      home,
+      { ...withoutPatEnv(), [QODER_PAT_ENV_VARS.cn]: 'pt-example-live' },
+    )
+    expect(result.status, `stdout=${result.stdout}\nstderr=${result.stderr}`).toBe(0)
+    const report = JSON.parse(result.stdout) as { ok: boolean, issues: string[] }
+    expect(report.ok).toBe(true)
+    expect(report.issues).toEqual([])
+  })
+
+  it('doctor exits 1 with the specific issue when the recorded heartbeat is stale', async () => {
+    const root = await makeTempRoot()
+    const home = join(root, 'home')
+    await mkdir(home, { recursive: true })
+    await writeFile(join(home, '.qoder-host-heartbeat.json'), JSON.stringify({
+      version: 1,
+      package: 'dsh-connect-qoder',
+      pluginVersion: '1.29.1',
+      registeredAt: Date.now(),
+      pid: 0,
+    }))
+    const result = runCli(
+      ['doctor', '--json', '--region', 'cn'],
+      home,
+      { ...withoutPatEnv(), [QODER_PAT_ENV_VARS.cn]: 'pt-example-live' },
+    )
+    expect(result.status, result.stderr).toBe(1)
+    const report = JSON.parse(result.stdout) as { ok: boolean, issues: string[] }
+    expect(report.ok).toBe(false)
+    expect(report.issues).toContain('heartbeat-stale')
+  })
+
+  it('status exits 1 when no selected region has a CLI-visible PAT', async () => {
+    const root = await makeTempRoot()
+    const home = join(root, 'home')
+    await mkdir(home, { recursive: true })
+    const result = runCli(['status', '--json', '--region', 'cn'], home, withoutPatEnv())
+    expect(result.status, result.stderr).toBe(1)
+    const report = JSON.parse(result.stdout) as {
+      ok: boolean
+      credentialScope: string
+      entries: Array<{ patSource: string }>
+    }
+    expect(report.credentialScope).toBe('cli-env-vault')
+    expect(report.ok).toBe(false)
+    expect(report.entries[0]!.patSource).toBe('none')
   })
 })
 

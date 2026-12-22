@@ -25,13 +25,18 @@ import { piAiRuntimeInfo } from './pi-ai-runtime.ts'
 import { readHostHeartbeat, isHeartbeatProcessAlive, qoderHostHeartbeatPath } from './host-heartbeat.ts'
 import { existsSync, realpathSync } from 'node:fs'
 import { rm, stat } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
 import { baseCreditExpiresAtMs, creditsTotal, dedicatedCountedInTotal, usableCreditExpiryMs } from './credit-rules.ts'
+import { resolveDeviceRiskComponent } from './device-risk.ts'
 
 const JSON_SCHEMA_VERSION = 2
 const REGION_KEYS: readonly QoderRegion[] = ['cn', 'global']
+/** JSON 里的凭据范围：CLI 只读环境变量与本地 vault，看不到宿主进程内的设置页 PAT。 */
+export const CLI_CREDENTIAL_SCOPE = 'cli-env-vault' as const
+const CLI_CREDENTIAL_SCOPE_NOTE = 'Credential scope: environment variables + local vault only (settings-page PATs are not visible to this CLI).'
 
 /**
  * Remove token-like strings from an unexpected diagnostic message.
@@ -42,21 +47,54 @@ export function safeMessage(error: unknown): string {
   return redactSensitiveText(error instanceof Error ? error.message : String(error))
 }
 
+/**
+ * 把输出路径里的用户主目录缩成 `~`，避免把本机用户名带进诊断文本。
+ *
+ * 只改写展示，不改变实际文件操作；Windows 上盘符大小写可能不同，比较时按
+ * 平台折叠大小写。家目录之外的自定义路径没有可安全缩写的公共前缀，原样返回。
+ */
+export function displayPath(path: string, home: string = homedir()): string {
+  const absolute = resolve(path)
+  const homeAbsolute = resolve(home)
+  const fold = (text: string): string => process.platform === 'win32' ? text.toLowerCase() : text
+  if (fold(absolute) === fold(homeAbsolute)) return '~'
+  const prefix = homeAbsolute.endsWith(sep) ? homeAbsolute : `${homeAbsolute}${sep}`
+  if (fold(absolute).startsWith(fold(prefix))) return `~${absolute.slice(homeAbsolute.length)}`
+  return path
+}
+
+type CliPatSource = 'env' | 'vault' | 'none'
+
+function cliPatSourceOf(envPatPresent: boolean, vaultAccounts: number): CliPatSource {
+  return envPatPresent ? 'env' : (vaultAccounts > 0 ? 'vault' : 'none')
+}
+
+function errorTextOf(error: unknown): string {
+  return isQoderUpstreamError(error)
+    ? `${error.kind} (HTTP ${error.status}): ${safeMessage(error.message)}`
+    : safeMessage(error)
+}
+
 // 财务数值与到期判定统一来自共享的纯积分规则模块（宿主/CLI 同口径）。
 
 function printHelp(): void {
   process.stdout.write([
     'Usage: dsh-connect-qoder <doctor|status|logout> [--json] [--region cn|global]',
     '',
-    '  doctor   PAT source, cosy fingerprint, pi-ai generation, heartbeat, vault (no network)',
-    '  status   per-region PAT presence, upstream model-list reachability, credits',
+    '  doctor   CLI-visible PAT, device risk, cosy fingerprint, pi-ai, heartbeat, vault (offline)',
+    '  status   per-region CLI-visible PAT, upstream model-list reachability, credits',
     '  logout   clear the local vault accounts + pool measurements for a region',
     '  --json   emit one secret-free JSON document',
     '',
-    'Credentials come from the environment:',
+    'Credential scope: environment variables + local vault only. A PAT saved in the',
+    'settings page lives inside the host and is not visible to this CLI.',
+    '',
+    'CLI-visible credentials come from the environment:',
     `  ${QODER_PAT_ENV_VARS.global}   (global, qoder.sh)`,
     `  ${QODER_PAT_ENV_VARS.cn}       (CN, qoder.com.cn)`,
     'or from the local vault ($DSH_HOME/.qoder-accounts.<region>.json).',
+    '',
+    'Exit codes: 0 healthy; 1 no CLI-visible PAT, a failed credit read, or a failed doctor health check; 2 invalid arguments.',
     '',
   ].join('\n'))
 }
@@ -140,12 +178,20 @@ export function commandArgOf(argv: readonly string[]): string | undefined {
   )[0]
 }
 
+interface DoctorDeviceRisk {
+  required: boolean
+  component: 'present' | 'missing' | 'not-required'
+}
+
 interface DoctorEntry {
   region: string
   gateway: string
   patEnv: string
   patPresent: boolean
+  /** 只可能是 env / vault / none；设置页 PAT 不在此 CLI 的可见范围内。 */
+  patSource: CliPatSource
   vaultAccounts: number
+  deviceRisk: DoctorDeviceRisk
   fingerprint: {
     machineId: string
     machineType: string
@@ -153,26 +199,81 @@ interface DoctorEntry {
   }
 }
 
-interface DoctorReport {
+export interface DoctorReport {
   schemaVersion: number
+  credentialScope: typeof CLI_CREDENTIAL_SCOPE
+  ok: boolean
+  issues: string[]
   piAi: { generation: string, version: string }
   heartbeat: { present: boolean, alive: boolean, pid?: number }
   entries: DoctorEntry[]
 }
 
-async function doctor(): Promise<DoctorReport> {
+export interface DoctorOptions {
+  /**
+   * Resolve the local UMID component for a region.
+   *
+   * doctor only checks whether a component exists; it never executes the
+   * component or reads/prints the device identity. The default uses the same
+   * detector as the runtime (including the Windows uninstall-registry fallback);
+   * tests inject a deterministic result.
+   */
+  probeDeviceRisk?: (region: QoderRegion) => Promise<string | undefined>
+}
+
+type DoctorHealthInput = Pick<DoctorReport, 'piAi' | 'heartbeat' | 'entries'>
+
+/**
+ * Health issues that make `doctor` exit non-zero.
+ *
+ * A missing region is informational when another region has a CLI-visible PAT;
+ * with no visible PAT at all (or when `--region` limits the entries to one
+ * unconfigured region) it is a failure. Device-risk is required only for a
+ * region that actually has a CLI-visible credential, so a CN-only user without
+ * the Qoder desktop client is not reported as unhealthy for global check-in.
+ */
+export function doctorIssuesOf(report: DoctorHealthInput): string[] {
+  const issues: string[] = []
+  if (!report.entries.some(entry => entry.patSource !== 'none')) issues.push('no-cli-visible-pat')
+  if (report.piAi.generation === 'unknown') issues.push('pi-ai-unavailable')
+  if (report.heartbeat.present && !report.heartbeat.alive) issues.push('heartbeat-stale')
+  for (const entry of report.entries) {
+    if (entry.deviceRisk.required && entry.deviceRisk.component === 'missing' && entry.patSource !== 'none') {
+      issues.push(`device-risk-missing:${entry.region}`)
+    }
+  }
+  return issues
+}
+
+export async function collectDoctorReport(
+  regions: readonly QoderRegion[] = REGION_KEYS,
+  options: DoctorOptions = {},
+): Promise<DoctorReport> {
   const piAi = piAiRuntimeInfo()
   const heartbeat = await readHostHeartbeat()
+  const probeDeviceRisk = options.probeDeviceRisk ?? ((region: QoderRegion) => resolveDeviceRiskComponent(region))
   const entries: DoctorEntry[] = []
-  for (const region of REGION_KEYS) {
+  for (const region of regions) {
     const fingerprint = deriveFingerprint('', `doctor:${region}`)
+    const envPat = patFromEnv(region)
     const vault = await new QoderAccountStore(region).vaultAccounts()
+    const required = QODER_REGIONS[region].requiresDeviceRisk
+    let component: DoctorDeviceRisk['component'] = 'not-required'
+    if (required) {
+      try {
+        component = (await probeDeviceRisk(region)) === undefined ? 'missing' : 'present'
+      } catch {
+        component = 'missing'
+      }
+    }
     entries.push({
       region,
       gateway: QODER_REGIONS[region].gateway,
       patEnv: QODER_PAT_ENV_VARS[region],
-      patPresent: patFromEnv(region) !== undefined,
+      patPresent: envPat !== undefined,
+      patSource: cliPatSourceOf(envPat !== undefined, vault.length),
       vaultAccounts: vault.length,
+      deviceRisk: { required, component },
       fingerprint: {
         machineId: fingerprint.machineId,
         machineType: fingerprint.machineType,
@@ -180,8 +281,7 @@ async function doctor(): Promise<DoctorReport> {
       },
     })
   }
-  const report: DoctorReport = {
-    schemaVersion: JSON_SCHEMA_VERSION,
+  const health: DoctorHealthInput = {
     piAi: { generation: piAi?.generation ?? 'unknown', version: piAi?.version ?? 'unknown' },
     heartbeat: {
       present: heartbeat !== undefined,
@@ -190,30 +290,55 @@ async function doctor(): Promise<DoctorReport> {
     },
     entries,
   }
-  if (process.argv.includes('--json')) {
-    printJson(report)
-    return report
+  const issues = doctorIssuesOf(health)
+  return {
+    schemaVersion: JSON_SCHEMA_VERSION,
+    credentialScope: CLI_CREDENTIAL_SCOPE,
+    ok: issues.length === 0,
+    issues,
+    ...health,
   }
-  process.stdout.write(`pi-ai: ${report.piAi.generation} (${report.piAi.version})\n`)
-  process.stdout.write(`heartbeat: ${report.heartbeat.present ? (report.heartbeat.alive ? `alive (pid ${report.heartbeat.pid ?? '?'})` : 'stale') : 'absent'} — ${qoderHostHeartbeatPath()}\n`)
-  for (const entry of entries) {
-    process.stdout.write(`[${entry.region}] ${entry.gateway}\n`)
-    process.stdout.write(`  PAT ${entry.patEnv}: ${entry.patPresent ? 'present' : 'missing'}\n`)
-    process.stdout.write(`  vault: ${entry.vaultAccounts} account(s) — ${qoderAccountsPath(entry.region as QoderRegion)}\n`)
-    process.stdout.write(`  fingerprint: machineId=${entry.fingerprint.machineId} type=${entry.fingerprint.machineType}\n`)
+}
+
+export function formatDoctorReport(report: DoctorReport): string {
+  const lines = [
+    `pi-ai: ${report.piAi.generation} (${report.piAi.version})`,
+    `heartbeat: ${report.heartbeat.present ? (report.heartbeat.alive ? `alive (pid ${report.heartbeat.pid ?? '?'})` : 'stale') : 'absent'} — ${displayPath(qoderHostHeartbeatPath())}`,
+    CLI_CREDENTIAL_SCOPE_NOTE,
+  ]
+  for (const entry of report.entries) {
+    const deviceRisk = !entry.deviceRisk.required
+      ? 'not required'
+      : entry.deviceRisk.component === 'present'
+        ? 'present (component found; not executed)'
+        : 'MISSING — install Qoder client or set QODER_UMID_PATH (needed for global credits / check-in)'
+    lines.push(`[${entry.region}] ${entry.gateway}`)
+    lines.push(`  PAT ${entry.patEnv}: ${entry.patPresent ? 'present' : 'missing'}`)
+    lines.push(`  vault: ${entry.vaultAccounts} account(s) — ${displayPath(qoderAccountsPath(entry.region as QoderRegion))}`)
+    lines.push(`  CLI-visible PAT: ${entry.patSource}`)
+    lines.push(`  device risk: ${deviceRisk}`)
+    lines.push(`  fingerprint: machineId=${entry.fingerprint.machineId} type=${entry.fingerprint.machineType}`)
   }
-  const missing = entries.filter(entry => !entry.patPresent && entry.vaultAccounts === 0)
+  const missing = report.entries.filter(entry => entry.patSource === 'none')
   if (missing.length > 0) {
-    process.stdout.write(`\nNo PAT in the environment or vault for: ${missing.map(entry => entry.region).join(', ')}\n`)
-    process.stdout.write('Set the variable above (or add an account in the plugin card) before using that region.\n')
+    lines.push('', `No CLI-visible PAT (env or vault) for: ${missing.map(entry => entry.region).join(', ')}`)
+    lines.push('A settings-page PAT is managed inside the host and is not visible to this CLI.')
   }
+  lines.push('', report.ok ? 'Doctor health: OK' : `Doctor health: FAILED (${report.issues.join(', ')})`)
+  return `${lines.join('\n')}\n`
+}
+
+async function doctor(regions: readonly QoderRegion[]): Promise<DoctorReport> {
+  const report = await collectDoctorReport(regions)
+  if (process.argv.includes('--json')) printJson(report)
+  else process.stdout.write(formatDoctorReport(report))
   return report
 }
 
-interface StatusEntry {
+export interface StatusEntry {
   region: string
   gateway: string
-  patSource?: 'env' | 'vault' | 'none'
+  patSource?: CliPatSource
   models: number
   creditsTotal?: number
   /** 基础积分到期时刻；缺席 = 该账号没有基础积分这一项，null = 有但上游未给有效时刻。 */
@@ -227,20 +352,46 @@ interface StatusEntry {
     counted: boolean
   }>
   error?: string
+  /** 模型目录读到了，但用量读取失败/没有结果时的原因。 */
+  creditsError?: string
 }
 
-async function status(): Promise<void> {
+export interface StatusReport {
+  schemaVersion: number
+  credentialScope: typeof CLI_CREDENTIAL_SCOPE
+  ok: boolean
+  entries: StatusEntry[]
+}
+
+export type StatusClient = Pick<QoderUpstreamClient, 'fetchModels' | 'fetchUsage'>
+
+/**
+ * Status is healthy when at least one requested region has a CLI-visible PAT
+ * and no requested region failed its model or usage read.
+ *
+ * "Healthy" means healthy from the CLI's scope: an unconfigured region is a
+ * warning, not a failed read. This mirrors doctor's `no-cli-visible-pat` rule.
+ */
+export function statusOkOf(entries: readonly StatusEntry[]): boolean {
+  return entries.some(entry => (entry.patSource ?? 'none') !== 'none')
+    && entries.every(entry => entry.error === undefined && entry.creditsError === undefined)
+}
+
+export async function collectStatus(
+  regions: readonly QoderRegion[] = REGION_KEYS,
+  clientFor: (region: QoderRegion) => StatusClient = region => new QoderUpstreamClient(region),
+): Promise<StatusReport> {
   const entries: StatusEntry[] = []
-  for (const region of REGION_KEYS) {
+  for (const region of regions) {
     const envPat = patFromEnv(region)
     const store = new QoderAccountStore(region)
     const vault = await store.vaultAccounts()
     const pat = envPat ?? vault[0]?.pat
-    const patSource: StatusEntry['patSource'] = envPat !== undefined ? 'env' : (vault.length > 0 ? 'vault' : 'none')
+    const patSource = cliPatSourceOf(envPat !== undefined, vault.length)
     const entry: StatusEntry = {
       region,
       gateway: QODER_REGIONS[region].gateway,
-      ...(patSource === undefined ? {} : { patSource }),
+      patSource,
       models: 0,
     }
     if (pat === undefined) {
@@ -248,66 +399,80 @@ async function status(): Promise<void> {
       continue
     }
     try {
-      const client = new QoderUpstreamClient(region)
+      const client = clientFor(region)
       const models = await client.fetchModels(pat)
       entry.models = models.length
       try {
         const usage = await client.fetchUsage(pat)
-        const credits = creditsTotal(usage)
-        if (credits !== undefined) entry.creditsTotal = credits
-        // 与卡片同一判据：只有真的有基础积分（userQuota.total > 0）才写这一行；
-        // 有这一项但取不到可用时刻时写 null，输出层渲染成 unknown。
-        if (usage !== undefined && (usage.userQuota?.total ?? 0) > 0) {
-          entry.baseExpiresAtMs = baseCreditExpiresAtMs(usage) ?? null
+        if (usage === undefined) {
+          // Most upstream failures (timeout / 5xx / network) are converted to
+          // undefined by fetchUsage. It is NOT a successful zero balance, and
+          // must not be swallowed: surface it in JSON and the human output.
+          entry.creditsError = 'credits read returned no data (timeout / transient upstream failure)'
+        } else {
+          const credits = creditsTotal(usage)
+          if (credits !== undefined) entry.creditsTotal = credits
+          // 与卡片同一判据：只有真的有基础积分（userQuota.total > 0）才写这一行；
+          // 有这一项但取不到可用时刻时写 null，输出层渲染成 unknown。
+          if ((usage.userQuota?.total ?? 0) > 0) {
+            entry.baseExpiresAtMs = baseCreditExpiresAtMs(usage) ?? null
+          }
+          // 专属积分一个包一行，不合并：各自绑不同模型系列、各有各的到期。
+          // 标题优先英文（CLI 输出英文），缺席中文回退、再回退通用词；到期过滤哨兵；
+          // counted 判据与宿主「Qwen 计入合计」完全同源（见共享 credit-rules）。
+          const rawDedicated = Array.isArray(usage.dedicatedResourcePackages)
+            ? usage.dedicatedResourcePackages.filter(
+              (pkg): pkg is QoderDedicatedPackage =>
+                pkg !== null && typeof pkg === 'object' && !Array.isArray(pkg),
+            )
+            : []
+          if (rawDedicated.length > 0) {
+            entry.dedicatedPackages = rawDedicated.map(pkg => ({
+              title: pkg.title?.en ?? pkg.title?.zh ?? 'dedicated credits',
+              ...(pkg.remaining === undefined ? {} : { remaining: pkg.remaining }),
+              ...(pkg.total === undefined ? {} : { total: pkg.total }),
+              expiresAtMs: usableCreditExpiryMs(pkg.expiresAtMs) ?? null,
+              counted: dedicatedCountedInTotal(pkg),
+            }))
+          }
         }
-        // 专属积分一个包一行，不合并：各自绑不同模型系列、各有各的到期。
-        // 标题优先英文（CLI 输出英文），缺席中文回退、再回退通用词；到期过滤哨兵；
-        // counted 判据与宿主「Qwen 计入合计」完全同源（见共享 credit-rules）。
-        const rawDedicated = Array.isArray(usage?.dedicatedResourcePackages)
-          ? usage.dedicatedResourcePackages.filter(
-            (pkg): pkg is QoderDedicatedPackage =>
-              pkg !== null && typeof pkg === 'object' && !Array.isArray(pkg),
-          )
-          : []
-        if (rawDedicated.length > 0) {
-          entry.dedicatedPackages = rawDedicated.map(pkg => ({
-            title: pkg.title?.en ?? pkg.title?.zh ?? 'dedicated credits',
-            ...(pkg.remaining === undefined ? {} : { remaining: pkg.remaining }),
-            ...(pkg.total === undefined ? {} : { total: pkg.total }),
-            expiresAtMs: usableCreditExpiryMs(pkg.expiresAtMs) ?? null,
-            counted: dedicatedCountedInTotal(pkg),
-          }))
-        }
-      } catch {
-        // 用量读取失败不掩盖模型可达性。
+      } catch (error) {
+        // Credits read failure must not mask model-list reachability, but it
+        // must remain visible instead of being swallowed into an "OK" line.
+        entry.creditsError = errorTextOf(error)
       }
     } catch (error) {
-      if (isQoderUpstreamError(error)) {
-        entry.error = `${error.kind} (HTTP ${error.status}): ${safeMessage(error.message)}`
-      } else {
-        entry.error = safeMessage(error)
-      }
+      entry.error = errorTextOf(error)
     }
     entries.push(entry)
   }
-  if (process.argv.includes('--json')) {
-    printJson({ schemaVersion: JSON_SCHEMA_VERSION, entries })
-    return
+  return {
+    schemaVersion: JSON_SCHEMA_VERSION,
+    credentialScope: CLI_CREDENTIAL_SCOPE,
+    ok: statusOkOf(entries),
+    entries,
   }
-  for (const entry of entries) {
-    process.stdout.write(`[${entry.region}] ${entry.gateway}\n`)
-    process.stdout.write(`  PAT: ${entry.patSource ?? 'none'}\n`)
+}
+
+export function formatStatusReport(report: StatusReport): string {
+  const lines = [CLI_CREDENTIAL_SCOPE_NOTE]
+  for (const entry of report.entries) {
+    lines.push(`[${entry.region}] ${entry.gateway}`)
+    lines.push(`  PAT: ${entry.patSource ?? 'none'}`)
     if (entry.error !== undefined) {
-      process.stdout.write(`  upstream: FAILED (${entry.error})\n`)
+      lines.push(`  upstream: FAILED (${entry.error})`)
     } else if (entry.patSource !== 'none') {
       const credits = entry.creditsTotal === undefined ? '' : `, credits ${entry.creditsTotal}`
-      process.stdout.write(`  upstream: OK, ${entry.models} models${credits}\n`)
+      lines.push(`  upstream: OK, ${entry.models} models${credits}`)
+      if (entry.creditsError !== undefined) {
+        lines.push(`  credits: FAILED (${entry.creditsError})`)
+      }
       if (Object.hasOwn(entry, 'baseExpiresAtMs')) {
         const at = entry.baseExpiresAtMs
         const text = at === null || at === undefined
           ? 'unknown (upstream reported no usable expiry)'
           : `${new Date(at).toLocaleString()} (${remainingDaysText(at)})`
-        process.stdout.write(`  base credits expire: ${text}\n`)
+        lines.push(`  base credits expire: ${text}`)
       }
       for (const pkg of entry.dedicatedPackages ?? []) {
         const amount = pkg.remaining === undefined
@@ -316,12 +481,26 @@ async function status(): Promise<void> {
         const exp = pkg.expiresAtMs === null
           ? 'expiry unknown'
           : `valid until ${new Date(pkg.expiresAtMs).toLocaleDateString()}`
-        process.stdout.write(
-          `  dedicated: ${pkg.title} — ${amount} left, ${exp} (${pkg.counted ? 'in the total' : 'not in the total'})\n`,
+        lines.push(
+          `  dedicated: ${pkg.title} — ${amount} left, ${exp} (${pkg.counted ? 'in the total' : 'not in the total'})`,
         )
       }
     }
   }
+  const missing = report.entries.filter(entry => (entry.patSource ?? 'none') === 'none')
+  if (missing.length > 0) {
+    lines.push('', `No CLI-visible PAT (env or vault) for: ${missing.map(entry => entry.region).join(', ')}`)
+    lines.push('A settings-page PAT is managed inside the host and is not visible to this CLI.')
+  }
+  if (!report.ok) lines.push('', 'Status: FAILED (see the FAILED lines or missing CLI-visible PAT above)')
+  return `${lines.join('\n')}\n`
+}
+
+async function status(regions: readonly QoderRegion[]): Promise<StatusReport> {
+  const report = await collectStatus(regions)
+  if (process.argv.includes('--json')) printJson(report)
+  else process.stdout.write(formatStatusReport(report))
+  return report
 }
 
 /** `2026-12-17` 之后剩余多少天，给 CLI 一句人话；已过期时明说。 */
@@ -415,18 +594,22 @@ async function logout(): Promise<void> {
     .map(entry => ({ path: entry.path, error: entry.error }))
   // 有任何一个删不掉就不能报成功：脚本靠退出码判断。
   if (failed.length > 0) process.exitCode = 1
+  // Diagnostic output is routinely pasted into issues: keep paths home-relative.
+  const shownCleared = cleared.map(path => displayPath(path))
+  const shownAbsent = absent.map(path => displayPath(path))
+  const shownFailed = failed.map(entry => ({ path: displayPath(entry.path), error: entry.error }))
   if (process.argv.includes('--json')) {
-    printJson({ schemaVersion: JSON_SCHEMA_VERSION, cleared, absent, failed })
+    printJson({ schemaVersion: JSON_SCHEMA_VERSION, cleared: shownCleared, absent: shownAbsent, failed: shownFailed })
     return
   }
   if (cleared.length === 0 && failed.length === 0) {
     process.stdout.write('Nothing to clear (no vault files present).\n')
     return
   }
-  if (cleared.length > 0) process.stdout.write(`Cleared:\n${cleared.map(path => `  ${path}\n`).join('')}`)
-  if (absent.length > 0) process.stdout.write(`Not present (nothing to do):\n${absent.map(path => `  ${path}\n`).join('')}`)
+  if (shownCleared.length > 0) process.stdout.write(`Cleared:\n${shownCleared.map(path => `  ${path}\n`).join('')}`)
+  if (shownAbsent.length > 0) process.stdout.write(`Not present (nothing to do):\n${shownAbsent.map(path => `  ${path}\n`).join('')}`)
   if (failed.length > 0) {
-    process.stderr.write(`Failed to clear:\n${failed.map(entry => `  ${entry.path}: ${entry.error}\n`).join('')}`)
+    process.stderr.write(`Failed to clear:\n${shownFailed.map(entry => `  ${entry.path}: ${entry.error}\n`).join('')}`)
   }
 }
 
@@ -441,11 +624,13 @@ async function main(): Promise<void> {
   }
   const command = commandArgOf(argv)
   if (command === 'doctor') {
-    await doctor()
+    const report = await doctor(parsedRegion.regions)
+    process.exitCode = report.ok ? 0 : 1
     return
   }
   if (command === 'status') {
-    await status()
+    const report = await status(parsedRegion.regions)
+    process.exitCode = report.ok ? 0 : 1
     return
   }
   if (command === 'logout') {
