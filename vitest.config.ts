@@ -73,6 +73,12 @@ export default defineConfig({
     // Windows runner 冷启动 PowerShell 很慢（host-heartbeat 的
     // `processStartTimeMs` 在 Windows 上会 shell out），给心跳测试留足余量；
     // macOS/Linux 上每个用例仍远快于 1 秒。
-    testTimeout: 30_000,
+    // 2026-12-22：并发工作树/CI runner 资源紧张时，短超时的计时用例会偶发
+    // 红（modern-fixture 0.5s 的用例曾被拖到 30s，autoCheckin waitForSummary
+    // 的 10s 自等待也超时）。限制 worker 数、放宽单测超时，先让门禁可复现；
+    // 更细的假时钟化仍由各测试域分别收口。
+    maxWorkers: 2,
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
   },
 })
