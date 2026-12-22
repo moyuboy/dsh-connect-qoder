@@ -234,11 +234,18 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   const creditsHintId = useId()
   /** 两个 QoderCard 可能同挂（设置页分区 + 侧栏整页）：tab/panel id 必须实例唯一。 */
   const tabsIdPrefix = useId()
+  const addAccountTriggerId = useId()
+  const onboardingTitleId = useId()
   const tabId = (id: QoderPanel): string => `dsm-qoder-tab-${tabsIdPrefix}-${id}`
   const panelId = (id: QoderPanel): string => `dsm-qoder-panel-${tabsIdPrefix}-${id}`
   const regionTabRefs = useRef<Partial<Record<QoderWebRegion, HTMLButtonElement | null>>>({})
   const panelTabRefs = useRef<Partial<Record<QoderPanel, HTMLButtonElement | null>>>({})
   const [usages, setUsages] = useState<Partial<Record<QoderWebRegion, QoderWebUsage | undefined>>>({})
+  /** A refresh failure for a region that still has a previous good document. */
+  const [readErrors, setReadErrors] = useState<Partial<Record<QoderWebRegion, string>>>({})
+  const latestUsagesRef = useRef(usages)
+  latestUsagesRef.current = usages
+  const userPickedRegionRef = useRef(false)
   /** Diagnostics copy acknowledgement: reset on region switch. */
   const [diagCopyState, setDiagCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
   const [busyRegions, setBusyRegions] = useState<ReadonlySet<QoderWebRegion>>(new Set())
@@ -372,12 +379,21 @@ export function QoderCard(props: QoderCardProps): ReactElement {
       const value = await response.json() as QoderWebUsage
       if (!mounted.current || controller.signal.aborted) return
       setUsages(prev => ({ ...prev, [region]: value }))
+      setReadErrors(prev => {
+        if (prev[region] === undefined) return prev
+        const next = { ...prev }
+        delete next[region]
+        return next
+      })
     } catch (error) {
       if (controller.signal.aborted || !mounted.current) return
-      setUsages(prev => ({
-        ...prev,
-        [region]: error instanceof Error ? { status: 'error', message: error.message } : { status: 'error', message: String(error) },
-      }))
+      const message = error instanceof Error ? error.message : String(error)
+      const previous = latestUsagesRef.current[region]
+      setReadErrors(prev => ({ ...prev, [region]: message }))
+      // 保留上一份成功文档（连同账号池、模型草稿与诊断）；只挂一条可重试的
+      // 错误横幅。首次读取就没有任何文档时才落 error 文档。
+      if (previous !== undefined && previous.status !== 'error') return
+      setUsages(prev => ({ ...prev, [region]: { status: 'error', message } }))
     } finally {
       if (mounted.current) setBusyRegions(prev => new Set([...prev].filter(r => r !== region)))
     }
@@ -466,6 +482,17 @@ export function QoderCard(props: QoderCardProps): ReactElement {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRegion])
 
+  // 首次进入时如果默认 CN 没有凭据、另一个区域已有账号，自动落到有数据的
+  // 那一侧；一旦用户自己点了/切了 tab，就永远尊重用户的选择。
+  useEffect(() => {
+    if (userPickedRegionRef.current) return
+    const hasAccounts = (doc: QoderWebUsage | undefined): boolean =>
+      doc !== undefined && doc.status === 'signed-in' && doc.accounts.length > 0
+    if (hasAccounts(usages[activeRegion])) return
+    const candidate = QODER_REGIONS.find(region => region !== activeRegion && hasAccounts(usages[region]))
+    if (candidate !== undefined) setActiveRegion(candidate)
+  }, [usages, activeRegion])
+
   /** Cancel every region's in-flight usage read (unmount only). */
   const abortAllRegions = (): void => {
     for (const controller of Object.values(controllers.current)) controller?.abort()
@@ -481,6 +508,9 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   }, [revision])
 
   const usage = usages[activeRegion]
+  const activeReadError = readErrors[activeRegion]
+    ?? (usage?.status === 'error' ? usage.message : undefined)
+  const zeroAccounts = usage !== undefined && usage.status !== 'error' && usage.accounts.length === 0
   const regionOn = usage !== undefined && usage.status !== 'error' ? regionEnabledOfUsage(usage) : true
 
   const cartesianModels = usage?.status === 'signed-in' ? usage.models : []
@@ -739,13 +769,14 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                   className={`dsm-qoder-tab${on ? ' dsm-qoder-tab-active' : ''}${regionOnState ? '' : ' dsm-qoder-tab-off'}`}
                   // 不再清错误行：三态按区域分开后，别的区域的失败不会显示在这里；
                   // 本区域那条属于「还有未保存的修改」，不该因为切走一趟就被抹掉。
-                  onClick={() => { setActiveRegion(region as 'cn' | 'global') }}
+                  onClick={() => { userPickedRegionRef.current = true; setActiveRegion(region as 'cn' | 'global') }}
                   onKeyDown={(event) => {
                     const next = nextTabIndexForKey(event.key, regionIndex, QODER_REGIONS.length)
                     if (next === undefined) return
                     event.preventDefault()
                     const nextRegion = QODER_REGIONS[next] as QoderWebRegion
                     if (nextRegion === undefined) return
+                    userPickedRegionRef.current = true
                     setActiveRegion(nextRegion)
                     regionTabRefs.current[nextRegion]?.focus()
                   }}
@@ -791,12 +822,26 @@ export function QoderCard(props: QoderCardProps): ReactElement {
       {/* 活动：区域作用域内、额度读数之下的一条只读列表（上游下发了才渲染）。
           放在  面板分栏之外，因为它是**当前区域**的读法，不是同一份文档的分栏；
           区域开关关掉时整块不渲染，与 tabOffNotice 保持一致。 */}
-      {regionOn && campaignsShownOf(usage)
+      {usage?.status === 'signed-in' && usage.accounts.length > 0 && regionOn && campaignsShownOf(usage)
         ? <QoderCampaigns region={activeRegion} t={t} />
         : null}
 
       {signIn?.credentialRejected === true ? renderRejected(signIn) : null}
-      {usage?.status === 'error' ? <p className="dsm-qoder-usage-error" role="alert">{usage.message}</p> : null}
+      {activeReadError !== undefined
+        ? (
+            <div className="dsm-qoder-usage-error dsm-qoder-read-error" role="alert">
+              <span>{t('row.usageReadFailed', { message: activeReadError })}</span>
+              <button
+                type="button"
+                className="dsm-btn dsm-btn-outline dsm-qoder-retry"
+                onClick={() => { void refresh(activeRegion, true) }}
+              >
+                {t('row.retry')}
+              </button>
+            </div>
+          )
+        : null}
+      {usage?.status === 'error' ? <div className="dsm-qoder-error-diag">{renderDiag()}</div> : null}
       {renderQuotaNotice()}
       {usage?.status === 'signed-in' && usage.refreshError !== undefined
         ? <p className="dsm-qoder-hint">{t('row.requestFailedHint', { message: usage.refreshError })}</p>
@@ -865,6 +910,31 @@ export function QoderCard(props: QoderCardProps): ReactElement {
                 首个文档一落地这条就消失，账号行在它的位置上出现。 */}
             {usage === undefined
               ? <p className="dsm-qoder-usage-text" role="status">{t('row.accountsLoading')}</p>
+              : null}
+            {zeroAccounts
+              ? (
+                  <section className="dsm-qoder-onboarding" aria-labelledby={onboardingTitleId}>
+                    <h3 id={onboardingTitleId} className="dsm-qoder-onboarding-title">{t('row.onboardingTitle')}</h3>
+                    <p className="dsm-qoder-onboarding-intro">{t('row.onboardingIntro')}</p>
+                    <ol className="dsm-qoder-onboarding-steps">
+                      <li>{t('row.onboardingStepPat')}</li>
+                      <li>{t('row.onboardingStepPaste')}</li>
+                      <li>{t('row.onboardingStepModels')}</li>
+                    </ol>
+                    <button
+                      type="button"
+                      className="dsm-btn dsm-btn-primary dsm-qoder-onboarding-cta"
+                      onClick={() => {
+                        const trigger = document.getElementById(addAccountTriggerId)
+                        if (!(trigger instanceof HTMLButtonElement)) return
+                        trigger.scrollIntoView?.({ block: 'center' })
+                        trigger.click()
+                      }}
+                    >
+                      {t('row.onboardingCta')}
+                    </button>
+                  </section>
+                )
               : null}
             {accountWriteErrors[activeRegion] === undefined
               ? null
@@ -1782,7 +1852,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
     // 塞在账号行末尾。两者回答的是同一个问题——「这个区域有哪些账号」。
     const accountTools = (
       <>
-        <AddAccount t={t} region={activeRegion} onAdded={() => refresh(activeRegion, true)} />
+        <AddAccount t={t} region={activeRegion} triggerId={addAccountTriggerId} onAdded={() => refresh(activeRegion, true)} />
         <AccountTransfer
           t={t}
           region={activeRegion}

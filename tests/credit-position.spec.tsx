@@ -1115,6 +1115,81 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
     await act(async () => { await new Promise(r => setTimeout(r, ms)) })
   }
 
+  it('加载中显示「正在读取余额」而不是「暂无账号」', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/usage')) return new Promise<Response>(() => {})
+      if (url.includes('/account-credits')) return ok([])
+      return ok({})
+    }))
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, { t, provider: 'qoder', region: 'cn' } as any))
+      })
+      await waitTick()
+      const trigger = container.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-credits-trigger')!
+      await act(async () => { trigger.click() })
+      await waitTick()
+      const panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
+      expect(panel).not.toBeNull()
+      expect(panel.querySelector('[role="status"]')?.textContent).toBe('composer.loading')
+      expect(panel.textContent).not.toContain('composer.noAccounts')
+      expect(panel.textContent).not.toContain('composer.loadFailed')
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+      document.body.innerHTML = ''
+    }
+  })
+
+  it('读取失败显示可重试的错误态而不是暂无账号；重试成功后显示账号表', async () => {
+    let usageCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/usage')) {
+        usageCalls += 1
+        return usageCalls === 1 ? failed(503) : ok(signedInDoc())
+      }
+      if (url.includes('/account-credits')) {
+        return ok([{ id: 'a1', accountName: 'acct-a', selected: true, current: true, credits: 888 }])
+      }
+      return ok({})
+    }))
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(ComposerCredits, { t, provider: 'qoder', region: 'cn' } as any))
+      })
+      await waitTick()
+      const trigger = container.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-credits-trigger')!
+      await act(async () => { trigger.click() })
+      await waitTick()
+      const panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
+      expect(panel).not.toBeNull()
+      expect(panel.querySelector('[role="alert"]')?.textContent).toContain('composer.loadFailed')
+      expect(panel.textContent).not.toContain('composer.noAccounts')
+      const retry = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retry')!
+      expect(retry).not.toBeNull()
+      expect(retry.textContent).toBe('composer.retry')
+      expect(usageCalls).toBe(1)
+      await act(async () => { retry.click() })
+      await waitTick(20)
+      expect(usageCalls).toBeGreaterThanOrEqual(2)
+      expect(panel.querySelector('table')).not.toBeNull()
+      expect(panel.querySelector('.dsm-qoder-composer-panel-load-error')).toBeNull()
+      expect(panel.textContent).toContain('acct-a')
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
+      document.body.innerHTML = ''
+    }
+  })
+
   it('打开面板与批次刷新账号表不再把 usage 时刻推新，旧 creditsAtMs 不误报未更新', async () => {
     const t0 = Date.UTC(2026, 0, 1, 12, 0, 0)
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(t0)

@@ -200,6 +200,16 @@ export const QODER_CARD_CSS = `
 .dsm-qoder-usage-select-wrap::after{content:"";position:absolute;top:50%;right:12px;width:7px;height:7px;transform:translateY(-65%) rotate(45deg);border-right:1.6px solid var(--dsw-alias-label-secondary,#c6c9d0);border-bottom:1.6px solid var(--dsw-alias-label-secondary,#c6c9d0);pointer-events:none}
 .dsm-qoder-usage-text{margin:0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-secondary,#b8b8b8)}
 .dsm-qoder-usage-error{margin:0;font-size:14px;line-height:22px;color:var(--dsw-alias-state-error-primary,#ef4444)}
+.dsm-qoder-read-error{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:13px;line-height:20px}
+.dsm-qoder-read-error>span{min-width:0;overflow-wrap:anywhere}
+.dsm-qoder-retry{flex:none;min-height:24px;padding:3px 10px;font-size:12px;line-height:16px}
+.dsm-qoder-error-diag{margin-top:10px}
+.dsm-qoder-onboarding{margin:0 0 12px;padding:12px 14px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:10px;background:var(--dsw-alias-bg-layer-2,#24262c)}
+.dsm-qoder-onboarding-title{margin:0 0 4px;font-size:13px;line-height:20px;font-weight:600;color:var(--dsw-alias-label-primary,#e6e6e6)}
+.dsm-qoder-onboarding-intro{margin:0 0 6px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#c6c9d0)}
+.dsm-qoder-onboarding-steps{margin:0 0 10px;padding-left:18px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary,#c6c9d0)}
+.dsm-qoder-onboarding-steps li+li{margin-top:2px}
+.dsm-qoder-onboarding-cta{min-height:24px}
 .dsm-qoder-usage-dot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
 .dsm-qoder-models{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--dsw-alias-border-l2,#36373b);padding-top:14px}
 .dsm-qoder-models-fold{display:flex;flex-direction:column;gap:10px}
@@ -1227,6 +1237,17 @@ export const QODER_COMPOSER_CSS = `
   font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,GrayText);
 }
 .dsm-qoder-composer-panel-empty{margin:0;color:var(--dsw-alias-label-tertiary,GrayText)}
+.dsm-qoder-composer-panel-load-error{color:var(--dsw-alias-state-error-primary,#ef4444);font-size:11px;line-height:18px}
+.dsm-qoder-composer-panel-retry{
+  appearance:none;display:inline-flex;align-items:center;justify-content:center;
+  min-height:24px;padding:2px 8px;margin-left:4px;
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.34));border-radius:999px;
+  background:transparent;color:var(--dsw-alias-label-primary,CanvasText);
+  font:inherit;font-size:11px;line-height:16px;cursor:pointer;
+}
+.dsm-qoder-composer-panel-retry:hover:not(:disabled){background:rgba(127,127,127,.10)}
+.dsm-qoder-composer-panel-retry:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
+.dsm-qoder-composer-panel-retry:disabled{cursor:default;opacity:.55}
 .dsm-qoder-composer-panel-error{margin:8px 0 0;color:var(--dsw-alias-state-error-primary,#d92d20);font-size:11px;line-height:16px}
 /* 活动（Campaigns.tsx）：卡在区域作用域内、额度读数之下的一条列表。
    与模型区同款分隔线 + 标题；每行 = 标题 · 额度 · 状态 · 查看详情。

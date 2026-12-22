@@ -1175,9 +1175,25 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           )}
           {signedOut
             ? <p className="dsm-qoder-composer-panel-empty">{t('composer.signedOut')}</p>
-            : rows.length === 0
-              ? <p className="dsm-qoder-composer-panel-empty">{t('composer.noAccounts')}</p>
-              : (
+            : usage === undefined && !failed
+              ? <p className="dsm-qoder-composer-panel-empty" role="status">{t('composer.loading')}</p>
+              : usage === undefined || usage.status === 'error'
+                ? (
+                    <p className="dsm-qoder-composer-panel-empty dsm-qoder-composer-panel-load-error" role="alert">
+                      {t('composer.loadFailed')}{' '}
+                      <button
+                        type="button"
+                        className="dsm-qoder-composer-panel-retry"
+                        disabled={busy || reloading}
+                        onClick={() => { void reloadBalances() }}
+                      >
+                        {t('composer.retry')}
+                      </button>
+                    </p>
+                  )
+                : rows.length === 0
+                  ? <p className="dsm-qoder-composer-panel-empty">{t('composer.noAccounts')}</p>
+                  : (
                 <table className="dsm-qoder-composer-panel-table">
                   <thead>
                     <tr>

@@ -31,6 +31,8 @@ export interface AddAccountProps {
    * snapshot and show the new account immediately.
    */
   onAdded?: () => void | Promise<unknown>
+  /** Optional id so a first-run guide elsewhere on the card can open this dialog. */
+  triggerId?: string
 }
 
 /** PAT is the Qoder token shape; a trivially-wrong paste fails before the POST. */
@@ -50,7 +52,7 @@ type Phase =
  * The section. Rendered on BOTH account states: a region with no account gains
  * its first here; a signed-in one can add another without leaving the card.
  */
-export function AddAccount({ t, region, onAdded }: AddAccountProps): ReactElement {
+export function AddAccount({ t, region, onAdded, triggerId }: AddAccountProps): ReactElement {
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' })
   const [dialogOpen, setDialogOpen] = useState(false)
   const [pat, setPat] = useState('')
@@ -164,6 +166,7 @@ export function AddAccount({ t, region, onAdded }: AddAccountProps): ReactElemen
         <div className="dsm-qoder-bar-actions" role="group" aria-label={t('row.addAccountStart')}>
           <button
             ref={triggerRef}
+            id={triggerId}
             type="button"
             className="dsm-btn dsm-btn-outline"
             aria-haspopup="dialog"

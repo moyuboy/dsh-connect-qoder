@@ -596,6 +596,58 @@ describe('QoderCard render', () => {
         await unmount()
       }
     })
+
+    it('零凭据首屏显示三步引导而不是活动报错；CTA 打开已有 PAT 弹窗并聚焦输入框', async () => {
+      withSignedOut()
+      const { container, unmount } = await mountCard()
+      try {
+        const guide = container.querySelector<HTMLElement>('.dsm-qoder-onboarding')
+        expect(guide).not.toBeNull()
+        expect(guide!.textContent).toContain('row.onboardingTitle')
+        expect(guide!.textContent).toContain('row.onboardingIntro')
+        expect(guide!.textContent).toContain('row.onboardingStepPat')
+        expect(guide!.textContent).toContain('row.onboardingStepPaste')
+        expect(guide!.textContent).toContain('row.onboardingStepModels')
+        expect(guide!.getAttribute('aria-labelledby')).toBeTruthy()
+        expect(document.getElementById(guide!.getAttribute('aria-labelledby')!)?.textContent)
+          .toBe('row.onboardingTitle')
+        // 零凭据时活动区不再抢先报「未配置凭据」。
+        expect(container.querySelector('.dsm-qoder-campaigns')).toBeNull()
+        expect(container.textContent).not.toContain('row.campaignsNoCredential')
+        expect(container.textContent).not.toContain('row.campaignsError')
+
+        const cta = guide!.querySelector<HTMLButtonElement>('.dsm-qoder-onboarding-cta')!
+        await act(async () => { cta.click() })
+        const dialog = container.querySelector<HTMLElement>('.dsm-qoder-transfer-dialog')
+        expect(dialog).not.toBeNull()
+        expect(document.activeElement).toBe(dialog!.querySelector('.dsm-qoder-addpat-input'))
+      } finally {
+        await unmount()
+      }
+    })
+
+    it('默认 CN 无账号而 Global 有账号时自动落到 Global；用户手动切回 CN 后不被自动切走', async () => {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/plugins/dsh-connect-qoder/usage')) {
+          const region = new URL(url, 'http://localhost').searchParams.get('region') ?? 'cn'
+          return { ok: true, status: 200, json: async () => (region === 'global' ? usageDoc('global') : signedOutDoc('cn')) } as Response
+        }
+        return { ok: false, status: 404, json: async () => ({}) } as Response
+      }))
+      const { container, unmount } = await mountCard()
+      try {
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+        const activeTab = (): HTMLButtonElement => container.querySelector<HTMLButtonElement>('button.dsm-qoder-tab-active')!
+        expect(activeTab().textContent).toContain('row.tabGlobal')
+        const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-tabs button.dsm-qoder-tab'))
+        await act(async () => { tabs[0]!.click() })
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+        expect(activeTab().textContent).toContain('row.tabCn')
+      } finally {
+        await unmount()
+      }
+    })
   })
 })
 
@@ -1414,6 +1466,124 @@ describe('设置写入的失败处理与成功刷新（按区域）', () => {
       expect(switchButton!.disabled).toBe(false)
     } finally {
       await unmount()
+    }
+  })
+})
+
+describe('usage 读取失败后的重试与诊断', () => {
+  it('首次失败：脱敏错误横幅带重试与诊断；重试成功后恢复账号池', async () => {
+    let cnCalls = 0
+    let failCn = true
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/plugins/dsh-connect-qoder/usage')) {
+        const region = new URL(url, 'http://localhost').searchParams.get('region') ?? 'cn'
+        if (region === 'cn') {
+          if (url.includes('detail=fast')) return { ok: false, status: 503, json: async () => ({}) } as Response
+          cnCalls += 1
+          if (failCn) return { ok: false, status: 503, json: async () => ({}) } as Response
+          return { ok: true, status: 200, json: async () => usageDoc('cn') } as Response
+        }
+        return { ok: false, status: 503, json: async () => ({}) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    const { container, unmount } = await mountCard()
+    try {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+      const banner = container.querySelector<HTMLElement>('.dsm-qoder-read-error')!
+      expect(banner).not.toBeNull()
+      expect(banner.getAttribute('role')).toBe('alert')
+      expect(banner.textContent).toContain('row.usageReadFailed')
+      expect(banner.textContent).toContain('HTTP 503')
+      expect(banner.querySelector('button.dsm-qoder-retry')?.textContent).toBe('row.retry')
+      // 没有任何好文档可保留时，只显示错误 + 重试 + 可复制的脱敏诊断，不渲染空壳池。
+      const diag = container.querySelector('.dsm-qoder-error-diag')
+      expect(diag).not.toBeNull()
+      expect(diag!.querySelector('.dsm-qoder-diag')).not.toBeNull()
+      expect(container.querySelector('.dsm-qoder-pool')).toBeNull()
+
+      failCn = false
+      const callsBeforeRetry = cnCalls
+      await act(async () => { banner.querySelector<HTMLButtonElement>('button.dsm-qoder-retry')!.click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+      expect(cnCalls).toBeGreaterThan(callsBeforeRetry)
+      expect(container.querySelector('.dsm-qoder-read-error')).toBeNull()
+      expect(container.querySelector('.dsm-qoder-error-diag')).toBeNull()
+      expect(container.querySelector('.dsm-qoder-panels')).not.toBeNull()
+      expect(container.querySelector('.dsm-qoder-usage-error')).toBeNull()
+    } finally {
+      await unmount()
+    }
+  })
+
+  it('已有成功文档时读取失败：保留上一份账号/池数据与诊断，只挂可重试错误横幅', async () => {
+    let failCn = false
+    let usageCalls = 0
+    const doc = {
+      ...usageDoc('cn'),
+      pool: {
+        enabled: true,
+        checkinSupported: true,
+        targetModelSource: 'none',
+        memberAccountIds: [],
+        effectiveMemberAccountIds: [],
+        accounts: [],
+        catalog: [],
+      },
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/plugins/dsh-connect-qoder/usage')) {
+        const region = new URL(url, 'http://localhost').searchParams.get('region') ?? 'cn'
+        if (region === 'cn') {
+          if (!url.includes('detail=fast')) {
+            usageCalls += 1
+            if (failCn) return { ok: false, status: 503, json: async () => ({}) } as Response
+          }
+          return { ok: true, status: 200, json: async () => doc } as Response
+        }
+        return { ok: false, status: 503, json: async () => ({}) } as Response
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as Response
+    }))
+    let notify: (() => void) | undefined
+    const scope = {
+      getSnapshot: () => ({ status: 'ready', value: {}, writable: true }),
+      set: async () => true,
+      subscribe: (fn: () => void) => { notify = fn; return () => {} },
+    }
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root: Root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(React.createElement(QoderCard, { t, view: 'page', settingsScope: scope } as any))
+      })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+      expect(container.querySelector('.dsm-qoder-pool')).not.toBeNull()
+      const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-panels [role="tab"]'))
+      await act(async () => { tabs[3]!.click() })
+      expect(container.querySelector('.dsm-qoder-diag')).not.toBeNull()
+      await act(async () => { tabs[0]!.click() })
+
+      failCn = true
+      const before = usageCalls
+      await act(async () => { notify?.() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+      expect(usageCalls).toBeGreaterThan(before)
+      const banner = container.querySelector<HTMLElement>('.dsm-qoder-read-error')!
+      expect(banner).not.toBeNull()
+      expect(banner.getAttribute('role')).toBe('alert')
+      expect(banner.textContent).toContain('HTTP 503')
+      expect(banner.querySelector('button.dsm-qoder-retry')).not.toBeNull()
+      // 上一份成功文档仍在：账号池与模型数据没有被清成空壳，诊断栏也还在。
+      expect(container.querySelector('.dsm-qoder-pool')).not.toBeNull()
+      expect(container.querySelector('.dsm-qoder-panels')).not.toBeNull()
+      expect(container.querySelector('.dsm-qoder-diag')).not.toBeNull()
+    } finally {
+      await act(async () => { root.unmount() })
+      container.remove()
     }
   })
 })
