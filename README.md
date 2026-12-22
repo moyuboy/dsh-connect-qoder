@@ -313,17 +313,21 @@ Qoder 的每日窗口是一个**固定的绝对时刻**：当天 10:00 → 次�
 
 ```bash
 cd ~/.dsh/profiles/desktop
-pnpm exec dsh-connect-qoder doctor    # PAT 来源 + cosy 指纹派生 + pi-ai 代际 + 心跳 + vault 计数（纯本地，不发请求）
-pnpm exec dsh-connect-qoder status    # 每区域凭据来源 + 上游模型目录可达性 + 剩余积分（需 PAT）
+pnpm exec dsh-connect-qoder doctor --region cn   # CLI 可见 PAT 来源 + cosy 指纹 + pi-ai 代际 + 心跳 + vault 计数（离线）
+pnpm exec dsh-connect-qoder status --region cn   # 每区域 CLI 可见凭据 + 上游模型目录可达性 + 剩余积分
 pnpm exec dsh-connect-qoder logout --region cn   # 清除指定区域的 vault 账号与账号池测量副本
-pnpm exec dsh-connect-qoder doctor --json        # 机器可读输出
+pnpm exec dsh-connect-qoder doctor --json        # 机器可读输出（含 patSource / deviceRisk / issues / ok）
 ```
 
-`status` 会真实交换一次 jobToken 并拉取模型目录（随后只读查询一次用量），因此需要对应区域的环境变量或 vault PAT；`doctor` 完全离线。
+`doctor` / `status` 只读取 **CLI 可见来源**（环境变量 + vault）；**设置页里的 PAT 对 CLI 不可见**。`status` 会真实交换一次 jobToken 并拉取模型目录（随后只读查询一次用量），因此需要对应区域的 CLI 可见 PAT；`doctor` 完全离线。`--region cn|global` 对 `doctor` 与 `status` 都生效。
+
+**退出码**：`0` = 健康；`1` = 无 CLI 可见 PAT / 积分读取失败 / doctor 健康检查失败；`2` = 参数错误。`--json` 输出新增 `credentialScope`、`ok`；`doctor` 的 `issues` / `patSource` / `deviceRisk`（`required` / `component`）与 `status` 的 `creditsError` 供脚本判断。`status` 的积分读取失败会写入 `creditsError`，不会静默消失。
+
+**真实上游 live 测试**（可选、手动）：设 `QODER_LIVE_TESTS=1` 时，用 `QODER_LIVE_DSH_HOME` 指向真实 DSH home，或直接提供 `QODER_LIVE_PAT_CN` / `QODER_LIVE_PAT_GLOBAL`；只开开关而不给凭据会**失败**，不会空跑通过。默认 `pnpm test` 不需要这些变量。
 
 > **两条实测过的注意事项**：
 > 1. **别用 `node node_modules/dsh-connect-qoder/lib/bin.js` 这种裸路径**——0.3.0 起包名带作用域，软链在 `node_modules/@dmh2002/dsh-connect-qoder`，写旧路径只会得到 `MODULE_NOT_FOUND`（缺的是**入口文件**，不是 peer）。
-> 2. CLI 依赖宿主提供的 peer 包（`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`）。本机实测：pnpm 会随包把它们装进 profile 的依赖树，`pnpm exec` 与 npm 装的 tarball 都能跑通。但这**取决于 pnpm 版本与 `auto-install-peers` 配置**——如果在你机器上报 `Cannot find package '@deepseek-ai/dsh-atomic-write'`，那是这一层没装上；设置页与 provider **不受影响**（它们在宿主进程内，宿主自己解析这些名字）。同族 workbuddy 的 issue #47 是同一个形状，其修复方案（宿主优先、按需回落自带实现）适用于本项目，尚未移植。
+> 2. CLI 依赖宿主提供的 peer 包（`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`）。本机实测：pnpm 会随包把它们装进 profile 的依赖树，`pnpm exec` 与本地 tarball 都能跑通。但这**取决于 pnpm 版本与 `auto-install-peers` 配置**——如果在你机器上报 `Cannot find package '@deepseek-ai/dsh-atomic-write'`，那是这一层没装上；设置页与 provider **不受影响**（它们在宿主进程内，宿主自己解析这些名字）。同族 workbuddy 的 issue #47 是同一个形状，其修复方案（宿主优先、按需回落自带实现）适用于本项目，尚未移植。
 
 ## 平台支持
 

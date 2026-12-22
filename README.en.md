@@ -312,17 +312,21 @@ Run **inside the profile directory that has the plugin installed** (recommended,
 
 ```bash
 cd ~/.dsh/profiles/desktop
-pnpm exec dsh-connect-qoder doctor    # PAT source + cosy fingerprint + pi-ai generation + heartbeat + vault counts (offline)
-pnpm exec dsh-connect-qoder status    # per region: credential source + upstream model-list reachability + remaining credits (needs PAT)
+pnpm exec dsh-connect-qoder doctor --region cn   # CLI-visible PAT source + cosy fingerprint + pi-ai generation + heartbeat + vault counts (offline)
+pnpm exec dsh-connect-qoder status --region cn   # per region: CLI-visible credential + upstream model-list reachability + remaining credits
 pnpm exec dsh-connect-qoder logout --region cn   # clear that region's vault accounts and pool measurements
-pnpm exec dsh-connect-qoder doctor --json        # machine-readable output
+pnpm exec dsh-connect-qoder doctor --json        # machine-readable output (includes patSource / deviceRisk / issues / ok)
 ```
 
-`status` really exchanges a jobToken and fetches the model catalog (then reads usage once, read-only), so it needs that region's environment or vault PAT; `doctor` is fully offline.
+`doctor` and `status` read only **CLI-visible sources** (environment variables + vault); **a PAT stored on the settings page is invisible to the CLI**. `status` really exchanges a jobToken and fetches the model catalog (then reads usage once, read-only), so it needs that region's CLI-visible PAT; `doctor` is fully offline. `--region cn|global` works for both `doctor` and `status`.
+
+**Exit codes**: `0` = healthy; `1` = no CLI-visible PAT / usage read failure / doctor health check failure; `2` = argument error. `--json` adds `credentialScope` and `ok`; `doctor` adds `issues` / `patSource` / `deviceRisk` (`required` / `component`) and `status` adds `creditsError` for scripts. A failed usage read is reported in `creditsError` instead of silently disappearing.
+
+**Live upstream tests** (optional, manual): with `QODER_LIVE_TESTS=1`, point `QODER_LIVE_DSH_HOME` at a real DSH home or provide `QODER_LIVE_PAT_CN` / `QODER_LIVE_PAT_GLOBAL`; setting only the switch without credentials **fails** instead of passing with zero requests. Plain `pnpm test` needs none of these.
 
 > **Two things measured on a real machine**:
 > 1. **Do not use a bare path like `node node_modules/dsh-connect-qoder/lib/bin.js`** — as of 0.3.0 the package name is scoped, so the symlink lives at `node_modules/@dmh2002/dsh-connect-qoder`; the old path just gives `MODULE_NOT_FOUND` (a missing **entry file**, not a missing peer).
-> 2. The CLI depends on the host-provided peers (`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`). Locally, pnpm installs them into the profile's dependency tree, and both `pnpm exec` and an npm-installed tarball work. But that **depends on your pnpm version and `auto-install-peers` setting** — if you see `Cannot find package '@deepseek-ai/dsh-atomic-write'`, that layer did not get installed. Provider registration, the settings page and chat are **unaffected** (they run inside the host, which resolves those names). The sibling workbuddy's issue #47 is the same shape; its fix (host-first, fall back to a built-in copy on demand) applies here too and has not been ported yet.
+> 2. The CLI depends on the host-provided peers (`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`). Locally, pnpm installs them into the profile's dependency tree, and both `pnpm exec` and a locally packed tarball work. But that **depends on your pnpm version and `auto-install-peers` setting** — if you see `Cannot find package '@deepseek-ai/dsh-atomic-write'`, that layer did not get installed. Provider registration, the settings page and chat are **unaffected** (they run inside the host, which resolves those names). The sibling workbuddy's issue #47 is the same shape; its fix (host-first, fall back to a built-in copy on demand) applies here too and has not been ported yet.
 
 ## Platform support
 

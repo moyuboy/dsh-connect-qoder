@@ -163,4 +163,13 @@ describe('README 与当前发布事实一致', () => {
       expect(doc, `${name} 缺待重拍说明`).toMatch(/截图状态|Screenshot status/)
     }
   })
+
+  it('CLI 诊断说明列出 CLI 可见来源、退出码与 live 测试凭据', () => {
+    for (const [name, doc] of [['zh', zh], ['en', en]] as const) {
+      expect(doc, `${name} 缺 CLI 可见来源说明`).toMatch(/CLI 可见来源|CLI-visible sources/)
+      expect(doc, `${name} 缺退出码说明`).toMatch(/退出码|Exit codes/)
+      expect(doc, `${name} 缺 creditsError`).toContain('creditsError')
+      expect(doc, `${name} 缺 live 测试凭据变量`).toContain('QODER_LIVE_DSH_HOME')
+    }
+  })
 })

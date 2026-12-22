@@ -80,12 +80,14 @@ export QODERCN_PERSONAL_ACCESS_TOKEN=pt-xxxxxxxx
 设置卡片的 PAT  >  环境变量 PAT  >  保险库（vault）账号
 ```
 
-三者按账号去重合并，不是互相覆盖。谁在生效可以用命令行看：
+三者按账号去重合并，不是互相覆盖。**`status` / `doctor` 只读取 CLI 可见来源（环境变量 + vault），设置页里的 PAT 对它们不可见**；因此如果只在设置页配了 PAT，CLI 可能报「无 CLI 可见 PAT」，这不代表宿主不可用。
 
 ```bash
-dsh-connect-qoder status      # 各区域当前凭据来源与上游可达性
-dsh-connect-qoder doctor      # PAT 是否就位、指纹派生、账号数（不联网）
+dsh-connect-qoder status --region cn   # 各区域 CLI 可见凭据来源与上游可达性
+dsh-connect-qoder doctor --region cn   # CLI 可见 PAT、指纹派生、设备风控、账号数（不联网）
 ```
+
+退出码：`0` 健康；`1` 无 CLI 可见 PAT / 积分读取失败 / doctor 健康检查失败；`2` 参数错误。`status` 的积分读取失败会写入 `creditsError`；`doctor --json` 含 `patSource`、`deviceRisk`、`issues`、`ok`，`status --json` 含 `creditsError`、`credentialScope`。
 
 ## 四、常见问题
 
