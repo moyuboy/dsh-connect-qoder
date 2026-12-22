@@ -57,9 +57,24 @@ export function displayPath(path: string, home: string = homedir()): string {
   const absolute = resolve(path)
   const homeAbsolute = resolve(home)
   const fold = (text: string): string => process.platform === 'win32' ? text.toLowerCase() : text
-  if (fold(absolute) === fold(homeAbsolute)) return '~'
-  const prefix = homeAbsolute.endsWith(sep) ? homeAbsolute : `${homeAbsolute}${sep}`
-  if (fold(absolute).startsWith(fold(prefix))) return `~${absolute.slice(homeAbsolute.length)}`
+  const shortenUnder = (root: string): string | undefined => {
+    if (fold(absolute) === fold(root)) return '~'
+    const prefix = root.endsWith(sep) ? root : `${root}${sep}`
+    return fold(absolute).startsWith(fold(prefix)) ? `~${absolute.slice(root.length)}` : undefined
+  }
+  const underHome = shortenUnder(homeAbsolute)
+  if (underHome !== undefined) return underHome
+  // DSH_HOME can be moved outside the user's home (CI and custom deployments);
+  // showing that absolute path would still leak the operator's filesystem.
+  // Only consult it when the caller did not pass an explicit home, so direct
+  // displayPath(path, home) tests keep their precise contract.
+  if (home === homedir()) {
+    const dshHome = process.env.DSH_HOME
+    if (dshHome !== undefined && dshHome !== '') {
+      const underDshHome = shortenUnder(resolve(dshHome))
+      if (underDshHome !== undefined) return underDshHome
+    }
+  }
   return path
 }
 

@@ -226,6 +226,20 @@ describe('displayPath', () => {
     const outside = join(tmpdir(), 'qoder-display-outside')
     expect(displayPath(outside, home)).toBe(outside)
   })
+
+  it('shortens a DSH_HOME outside the user home when no explicit home is passed', () => {
+    const previous = process.env.DSH_HOME
+    const dshHome = join(tmpdir(), 'qoder-display-dsh-home')
+    process.env.DSH_HOME = dshHome
+    try {
+      const shown = displayPath(join(dshHome, '.qoder-accounts.cn.json'))
+      expect(shown.startsWith('~')).toBe(true)
+      expect(shown.endsWith(`.qoder-accounts.cn.json`)).toBe(true)
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+    }
+  })
 })
 
 describe('status diagnostics', () => {
