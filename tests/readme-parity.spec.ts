@@ -112,3 +112,55 @@ describe('issue #31 / #32：两份 README 都要解释这两处语义', () => {
     }
   })
 })
+
+// ==========================================================================
+// 2026-12-22 评审后的文档事实守卫
+//
+// 这些事实改源码/测试都不会变红：README 的“推荐安装”还指向不发布到 npm 的
+// 上游旧包、受支持宿主表少了 0.3.0 分支、PAT 安全说明与代码相反、截图停在
+// 1.19.2。把关键结论钉住，避免下次版本升级又把它们改回去。
+// ==========================================================================
+describe('README 与当前发布事实一致', () => {
+  it('安装主路径是本地 tarball，不再推荐 npm 包或 link: 安装', () => {
+    for (const [name, doc] of [['zh', zh], ['en', en]] as const) {
+      expect(doc, `${name} 缺本地 tarball 主路径`).toContain('pack:local')
+      expect(doc, `${name} 缺 verify:installed`).toContain('verify:installed')
+      expect(doc, `${name} 仍把 npm 安装标为推荐`).not.toMatch(/从发布包安装（推荐）|From a published package \(recommended\)/)
+      expect(doc, `${name} 仍含 npm add 命令`).not.toContain('dsh plugin --profile desktop add @dmh2002/dsh-connect-qoder')
+    }
+  })
+
+  it('受支持宿主表含 0.3.0 线，并注明当前基线 0.3.0-rc.4 与 legacy 旧线', () => {
+    for (const [name, doc] of [['zh', zh], ['en', en]] as const) {
+      expect(doc, `${name} 缺 0.3.0 分支`).toContain('>=0.3.0-rc.1 <0.4.0-0')
+      expect(doc, `${name} 缺当前基线`).toContain('0.3.0-rc.4')
+      expect(doc, `${name} 缺 legacy 说明`).toMatch(/legacy/i)
+    }
+  })
+
+  it('正文栏目是四栏：账号 / 模型 / 能力 / 诊断', () => {
+    expect(zh).toContain('账号 / 模型 / 能力 / 诊断')
+    expect(en).toContain('Accounts / Models / Capabilities / Diagnostics')
+    expect(zh).not.toContain('账号 / 模型 / 诊断')
+    expect(en).not.toContain('Accounts / Models / Diagnostics')
+  })
+
+  it('PAT 安全说明与真实流向一致：只发往 Qoder jobToken 交换端点', () => {
+    for (const [name, doc] of [['zh', zh], ['en', en]] as const) {
+      expect(doc, `${name} 仍写 PAT 不进任何网络请求`).not.toMatch(/从不进入任何网络请求|never enters any network request|never leaves the process except/)
+      expect(doc, `${name} 缺 jobToken 交换说明`).toMatch(/jobToken 交换端点|jobToken exchange endpoint/)
+    }
+  })
+
+  it('导出文件含明文 PAT 的警告在双语 README 都在', () => {
+    expect(zh).toContain('导出文件包含明文 PAT')
+    expect(en).toContain('exported file contains plaintext PATs')
+  })
+
+  it('旧截图已移除并标明待重拍，README 不再引用过期截图', () => {
+    for (const [name, doc] of [['zh', zh], ['en', en]] as const) {
+      expect(doc, `${name} 仍引用旧截图`).not.toContain('docs/assets/dsh-connect-qoder-')
+      expect(doc, `${name} 缺待重拍说明`).toMatch(/截图状态|Screenshot status/)
+    }
+  })
+})
