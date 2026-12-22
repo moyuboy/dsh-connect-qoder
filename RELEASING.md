@@ -14,6 +14,18 @@
 > AI 不要代跑**。0.4.3 发布当天 AI 试了 4 次全部失败（含用 `script` 伪造 pty），原因是 npm 的
 > 2FA 授权窗口**只有约 5 分钟**，人工往返转述链接赶不上；用户在自己终端跑的那一次 **49 秒**完成。
 > 该文档还记着发布状态的三态判别、`prepack` 会重新构建、以及核验产物的实操坑。
+## 本仓库实际发布清单（本地 tarball）
+
+本仓库不发布 npm。每次发版的真实步骤：
+
+1. `pnpm install` + `pnpm run check` 全绿。
+2. 按下方「隐私审查」一节的清单核对本次 diff，并由维护者之外的人复核。
+3. 改版本号与 `CHANGELOG.md`（仅当版本升级），`pnpm run pack:local` 产出 `dist/dsh-connect-qoder-<version>-<timestamp>.tgz`。
+4. 用 DSH `plugin_manager` 的 `install_bundle`，target 填 `file:<tarball 绝对路径>`；安装后 `pnpm run verify:installed`。
+5. 需要分享时把 tarball 附到 GitHub Release；不要 `npm publish`。
+6. commit + tag + push；CI 通过后再宣布发布。
+
+> **下面从「前置条件」开始的 npm 登录、npm publish、GitHub Release 创建等步骤是上游 npm 流程的存档。** 本仓库当前不执行其中的 `npm` 命令；通用审查（隐私审查、检查、溯源、宿主范围）仍然适用。
 
 ## 前置条件
 

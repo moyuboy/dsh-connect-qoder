@@ -56,10 +56,8 @@
 
 ## 四、发布
 
-完整流程见 [`RELEASING.md`](RELEASING.md)，两条不能忘：
+本仓库是 moyuboy 的私有衍生版，**不发布到 npm**。当前唯一的发布路径见 [`RELEASING.md`](RELEASING.md)：
 
-1. **`npm login` 与 `npm publish` 交给维护者在自己终端跑**，AI 不代跑
-   （2FA 授权窗口只有约 5 分钟，转述链路必然赶不上）。AI 负责跑检查、改版本号、
-   写 CHANGELOG、commit、打 tag、push、核验结果。
-2. **发包前必须有人（或一次独立的代理审查）把「本次 diff 里有没有私货」过一遍**，
-   并且核验 `npm pack --dry-run` 的清单里没有 `tests/`、`scripts/`、`docs/audit/`。
+1. `pnpm run check` 全绿后 `pnpm run pack:local` 打出 `dist/*.tgz`，用 `plugin_manager` 的 `install_bundle` 以 `file:` spec 安装，再跑 `pnpm run verify:installed`；需要给别人时把 tarball 附到 GitHub Release。
+2. **发布前必须有人（或一次独立的代理审查）把「本次 diff 里有没有私货」过一遍**，并按 `RELEASING.md` 的隐私清单核对；核验 `npm pack --dry-run` 的清单里没有 `tests/`、`scripts/`、`docs/audit/`。
+3. 版本号、CHANGELOG、commit、tag、push 仍由维护者（或按授权代跑的 AI）负责；**不要执行 `npm publish`**，上游的 npm 流程仅存档在 `RELEASING.md` 后半。
