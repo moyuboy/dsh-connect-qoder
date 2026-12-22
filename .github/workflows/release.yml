@@ -56,8 +56,18 @@ jobs:
         # Requires an npm Trusted Publisher for @moyuboy/dsh-connect-qoder
         # pointing at this repository and this workflow file. npm authenticates
         # the runner through OIDC and attests provenance; the published tarball
-        # is the one just verified above.
-        run: npm publish dist/*.tgz --access public --provenance
+        # is the one just verified above. The bootstrap (first) release may be
+        # published manually by the maintainer; keep the job idempotent so the
+        # tag workflow still uploads the Release for that same version.
+        run: |
+          set -euo pipefail
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "${NAME}@${VERSION} is already published on npm; skipping publish."
+          else
+            npm publish dist/*.tgz --access public --provenance
+          fi
 
       - name: Publish GitHub Release
         env:
