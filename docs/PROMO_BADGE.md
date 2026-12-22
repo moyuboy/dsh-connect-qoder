@@ -206,12 +206,12 @@ parsed models: 11   carrying a rule: 2
    一刻有效**——白天取到的 `false` 不会因为到了夜里就自己变。
 2. **两枚徽标在真实时钟下真的画出来了。** 用宿主 `/usage` 的真实返回喂卡片组件渲染
    （数据、组件、CSS 都是生产代码），`Qwen3.8-Max (0.20x)` 旁出现「错峰 4 折」、
-   `Qwen3.7-Plus (0.10x)` 旁出现「错峰4折」，位置在名字之外、倍率之后。截图存为
-   `docs/assets/dsh-connect-qoder-promo-badge.png`（README 双语引用、`screenshots.json`
-   登记）。
+   `Qwen3.7-Plus (0.10x)` 旁出现「错峰4折」，位置在名字之外、倍率之后。
 
-> 这张图是**窗口内真机数据 + 真实组件渲染**截的，不是摆拍：`promotion` 取自运行中宿主的
-> `/usage`，启用状态、倍率、上下文都来自同一份真实目录。
+> 旧截图（`docs/assets/dsh-connect-qoder-promo-badge.png`）对应 1.19.2 界面，已在
+> 2026-12-22 的文档整理中移除（界面过期，避免误导），待用假数据重拍。上述记录来自当时
+> （1.19.2 前）的真机复跑：`promotion` 取自运行中宿主的 `/usage`，启用状态、倍率、上下文
+> 都来自同一份真实目录；本段保留为历史取证记录。
 
 顺带确认：`quest-ultimate` / `experts-ultimate` 只出现在 `quest` / `experts` 分组里，
 而插件目录只读 `chat`，所以国际区实际能画的是 `chat` 分组里的三条：`ultimate`、
