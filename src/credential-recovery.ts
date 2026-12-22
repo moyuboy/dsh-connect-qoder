@@ -96,9 +96,13 @@ export function createAccountUsabilityProbe(
     try {
       // fetchUsage is the cheapest authenticated read that exercises the same
       // cosy bearer header set as the billing APIs, so "it answers" is real
-      // evidence about the credential.
-      await options.client.fetchUsage(credential.pat)
-      usable = true
+      // evidence about the credential. Its contract is subtle: 401/403 throw,
+      // while timeouts/5xx/network failures deliberately return undefined
+      // ("this read proved nothing"). Only a defined result counts as proof;
+      // treating undefined as usable would recommend a broken account as the
+      // verified switch target.
+      const usage = await options.client.fetchUsage(credential.pat)
+      usable = usage !== undefined
     } catch {
       usable = false
     }

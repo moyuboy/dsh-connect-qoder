@@ -46,6 +46,31 @@ describe('createAccountUsabilityProbe', () => {
     expect(await probe('cn', BETA)).toBe(false)
   })
 
+  it('reports unusable when the usage read returns no result (timeout / transient upstream failure)', async () => {
+    // `fetchUsage` deliberately returns undefined for timeouts and 5xx. That is
+    // "this read proved nothing", not "the credential works"; recommending the
+    // account as a verified switch would send the user to another broken one.
+    const probe = createAccountUsabilityProbe({
+      store: () => storeOf([ALPHA.id, BETA.id]),
+      client: { fetchUsage: async () => undefined } as never,
+    })
+    expect(await probe('cn', BETA)).toBe(false)
+  })
+
+  it('reports unusable when the usage read rejects with a timeout', async () => {
+    const probe = createAccountUsabilityProbe({
+      store: () => storeOf([ALPHA.id, BETA.id]),
+      client: {
+        fetchUsage: async () => {
+          const error = new Error('The operation was aborted due to timeout')
+          error.name = 'TimeoutError'
+          throw error
+        },
+      } as never,
+    })
+    expect(await probe('cn', BETA)).toBe(false)
+  })
+
   it('reports unusable for an account absent from the store', async () => {
     const probe = createAccountUsabilityProbe({
       store: () => storeOf([ALPHA.id]),
