@@ -17,10 +17,7 @@ import { QODER_SETTINGS_NAMESPACE_CANDIDATES, QODER_SETTINGS_NS, QODER_SIDEBAR_P
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-// 刻意用包根而不是宿主新约定的 `/client` 子路径：0.3.0-rc.1 的两个入口
-// （`.` 与 `./client`）指向同一份 `lib/types/client/index.d.ts`，而本仓库
-// devDependencies 仍钉在 0.2.x 的 ui-slots 上（只有根入口）——写根路径两边都能编译。
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { createElement as h } from 'react'
 import type { ReactElement } from 'react'
@@ -42,7 +39,7 @@ export type QoderClientContext = Context & {
   locale: Context['locale']
 }
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Qoder plugin card copy. */
     'settings.qoder': QoderSettingsKey

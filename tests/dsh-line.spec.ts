@@ -66,7 +66,7 @@ const DECLARED_RANGE = `${LOWER_BOUND} <0.2.0-0 || ${BRANCH_0_2} ${UPPER_BOUND} 
  * 注意 semver 的**元组规则**：预发布版本只有在其 `major.minor.patch` 元组上
  * 存在一个「带预发布标签的比较符」时才会被放行。所以：
  *
- * - `0.2.0-rc.*`（当前 `latest` / `next`）必须有分支放行——这是本文件的回归重点；
+ * - `0.2.0-rc.*`（旧宿主线）必须有分支放行——这是本文件的回归重点；
  * - `0.2.1-rc.*` **也必须放行**：桌面端 0.2.1-rc.1 已经发布并在用，而
  *   `>=0.2.0-rc.1` 这一支只对 `0.2.0` 元组开口，`0.2.1-rc.1` 会被**静默**判 false
  *   （既有缺陷在 0.2.1 上继续暴露，不是本次升级引入）。所以补了第三条分支；
@@ -118,13 +118,17 @@ const ADMITTED_PRERELEASES = [
   // 0.2.2-rc.3（2026-11-13）：同上。这一条是**第二次**实证同一个判断，不是
   // 又一个待办 —— 同一元组内再开分支会与第四支重复，反而不说明任何事。
   '0.2.2-rc.3',
-  // 0.2.2-rc.4 / rc.5（2026-11-19）：**第三次**实证同一个判断。当前宿主是 rc.5，
+  // 0.2.2-rc.4 / rc.5（2026-11-19）：**第三次**实证同一个判断。旧宿主线曾停在 rc.5，
   // 同样不需要新分支（0.2.2 元组已被第四支整段放行）。
   '0.2.2-rc.4',
   '0.2.2-rc.5',
   // 0.3.0 线（2026-12-14）：桌面端升到 0.3.0-rc.1。**这次不是同元组补丁**，
   // 所以必须新开一条 `>=0.3.0-rc.1 <0.4.0-0` 分支才放行 —— 实测见 DECLARED_RANGE 注释。
+  // rc.2 → rc.4 在同一元组内继续发布，由这一支整段放行；当前实测基线是 rc.4。
   '0.3.0-rc.1',
+  '0.3.0-rc.2',
+  '0.3.0-rc.3',
+  '0.3.0-rc.4',
 ]
 
 /** Published, but deliberately outside the declared range. */
@@ -217,10 +221,24 @@ describe('declared DSH host line', () => {
   it('all dsh-* peer ranges are identical', () => {
     const ranges = new Set(dshPeers('peerDependencies').map(([, range]) => range))
     expect([...ranges]).toEqual([DECLARED_RANGE])
-    // devDependencies 必须与 peer 同口径，否则仓库自身装依赖时会与发布出去的
-    // 声明分叉（两处漂移过一次，故一并钉住）。
-    const devRanges = new Set(dshPeers('devDependencies').map(([, range]) => range))
-    expect([...devRanges]).toEqual([DECLARED_RANGE])
+    // peer 声明的是兼容范围；devDependencies 则是**当前实际验证的宿主版本**。
+    // 0.3.0-rc.4 起主树必须钉在实测宿主上（否则「兼容范围」会被误读成
+    // 「所有旧线都验证过」；旧线支持是兼容声明，不是当前测试基线）。
+    for (const [name, range] of dshPeers('devDependencies')) {
+      expect(range, `${name} must pin the tested host`).toBe('0.3.0-rc.4')
+    }
+  })
+
+  it('devDependencies pin the tested host stack (0.3.0-rc.4 / Node 24.22.3)', () => {
+    const dev = manifest().devDependencies ?? {}
+    expect(dev['@deepseek-ai/cordis']).toBe('4.2.1')
+    expect(dev['@deepseek-ai/schemastery']).toBe('3.20.1')
+    expect(dev['@earendil-works/pi-ai']).toBe('1.9.0')
+    expect(dev['react']).toBe('19.3.1')
+    expect(dev['react-dom']).toBe('19.3.1')
+    expect(dev['@types/react']).toMatch(/^~?19\.3\./)
+    expect(dev['@types/react-dom']).toMatch(/^~?19\.3\./)
+    expect(satisfiesRange('24.22.3', manifest().engines?.['node'] ?? '')).toBe(true)
   })
 
   it('engines.dsh declares the same line as the peers', () => {
@@ -321,6 +339,8 @@ describe('declared DSH host line', () => {
       semver.satisfies(v, declaredRange(), { includePrerelease: true })
     expect(hostAdmits('0.3.0-rc.1')).toBe(true)
     expect(hostAdmits('0.3.0-rc.2')).toBe(true)
+    expect(hostAdmits('0.3.0-rc.3')).toBe(true)
+    expect(hostAdmits('0.3.0-rc.4')).toBe(true)
     expect(hostAdmits('0.3.0')).toBe(true)
   })
 
@@ -365,8 +385,10 @@ describe('declared DSH host line', () => {
  *   `>=1.0.0   <2.0.0` → 1.0.0-rc.1 reject（要这个）
  */
 describe('declared pi-ai line', () => {
-  it('peer and dev declare the identical range', () => {
-    expect(piAiRange('devDependencies')).toBe(piAiRange('peerDependencies'))
+  it('dev pins the tested pi-ai (1.9.0), which the peer range admits', () => {
+    const dev = piAiRange('devDependencies')
+    expect(dev).toBe('1.9.0')
+    expect(satisfiesRange(dev, piAiRange('peerDependencies'))).toBe(true)
   })
 
   it('admits the whole 0.85 legacy line', () => {
@@ -377,7 +399,7 @@ describe('declared pi-ai line', () => {
 
   it('admits the 1.x major the 0.2.1 host ships', () => {
     // 回归：旧范围 `<0.88.0` 把整条 1.x 判 false。宿主 0.2.1-rc.1 装的是 1.x。
-    for (const version of ['1.0.0', '1.0.2', '1.1.0', '1.3.0', '1.99.0']) {
+    for (const version of ['1.0.0', '1.0.2', '1.1.0', '1.3.0', '1.9.0', '1.99.0']) {
       expect(satisfiesRange(version, piAiRange('peerDependencies')), version).toBe(true)
     }
   })

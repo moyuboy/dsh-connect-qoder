@@ -10,10 +10,12 @@
  * 重跑 `node scripts/extract-host-classifier.mjs` 即可（`--check` 只比对不写）；
  * 若宿主改了判据顺序（也就是本缺陷的成因），这些用例会立刻变红。
  *
- * 提取的是**三段**，不是两个函数：0.2.2-rc.2 起 `classifyPiAiError` 先取报文
+ * 提取的是**四段**，不是两个函数：0.2.2-rc.2 起 `classifyPiAiError` 先取报文
  * 开头那个状态码（`const LEADING_HTTP_STATUS = /^[45]\d\d\b/`），漏了它
  * `new Function` 会当场 `ReferenceError`。这也是脚本按签名截取、而不是手抄的
- * 原因 —— 手抄已经漏过一次。
+ * 原因 —— 手抄已经漏过一次。0.3.0 起 `classifyPiAiError` 增加
+ * `(message, status, rawStopReason)` 签名，并把传输/超时措辞的识别拆成
+ * `transportCode(message)`，所以夹具也同步多了一段。
  *
  * 出处：DeepSeek Harness.app/Contents/Resources/app.asar，`classifyPiAiError`
  * 全 asar 仅一处定义（已核对；`isQuotaExceededError` 有两份，取第一份即 pi-ai
@@ -27,6 +29,8 @@ interface HostFixture {
   /** 0.2.2-rc.2 起分类器先取报文**开头**的状态码，`classifyPiAiError` 引用这个常量。 */
   leadingHttpStatus: string
   isQuotaExceededError: string
+  /** 0.3.0 起传输/超时措辞的识别从分类器正文拆成了这个函数。 */
+  transportCode: string
   classifyPiAiError: string
 }
 
@@ -42,6 +46,7 @@ export type HostCode =
   | 'SERVER'
   | 'TIMEOUT'
   | 'TRANSPORT'
+  | 'EMPTY_RESPONSE'
   | 'PI_AI_ERROR'
 
 export const hostFixture: HostFixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as HostFixture
@@ -75,7 +80,8 @@ export function verifyFixtureAgainstInstalledHost(): { ok: boolean, reason?: str
   for (const [name, signature, snippet] of [
     ['LEADING_HTTP_STATUS', 'const LEADING_HTTP_STATUS =', `const LEADING_HTTP_STATUS = ${hostFixture.leadingHttpStatus}`],
     ['isQuotaExceededError', 'function isQuotaExceededError(detail) {', hostFixture.isQuotaExceededError],
-    ['classifyPiAiError', 'function classifyPiAiError(message) {', hostFixture.classifyPiAiError],
+    ['transportCode', 'function transportCode(message) {', hostFixture.transportCode],
+    ['classifyPiAiError', 'function classifyPiAiError(message, status, rawStopReason) {', hostFixture.classifyPiAiError],
   ] as const) {
     const at = raw.indexOf(signature)
     if (at < 0) return { ok: false, reason: `装机宿主里找不到 ${name}（已改名或结构变了？）` }
@@ -100,8 +106,9 @@ export function verifyFixtureAgainstInstalledHost(): { ok: boolean, reason?: str
  * 前者是第三方 provider/API key 这一档，也就是本插件所在的档；两者在宿主渲染端
  * 都映射到同一句 `message.failure.quota`）。这里绑成 `QUOTA`。
  */
-export const classifyPiAiError: (message: string) => HostCode = (() => {
+export const classifyPiAiError: (message: string, status?: number, rawStopReason?: string) => HostCode = (() => {
   const quotaCode = 'QUOTA'
+  const emptyResponseCode = 'EMPTY_RESPONSE'
   // `leadingHttpStatus` 缺席时**不拼**那行常量：0.1.7–0.2.2-rc.1 的夹具里没有它，
   // 那时的 `classifyPiAiError` 也真的不引用它。写成「缺席就填空」会让 `new Function`
   // 拿到一句 `const LEADING_HTTP_STATUS = `，报的是语法错而不是「夹具该更新了」。
@@ -111,9 +118,10 @@ export const classifyPiAiError: (message: string) => HostCode = (() => {
   // eslint-disable-next-line no-new-func
   const factory = new Function(
     'QUOTA_EXCEEDED_CODE',
-    `${leading}${hostFixture.isQuotaExceededError}\n${hostFixture.classifyPiAiError}\nreturn classifyPiAiError`,
-  ) as (code: string) => (message: string) => HostCode
-  return factory(quotaCode)
+    'EMPTY_RESPONSE_CODE',
+    `${leading}${hostFixture.isQuotaExceededError}\n${hostFixture.transportCode}\n${hostFixture.classifyPiAiError}\nreturn classifyPiAiError`,
+  ) as (quotaCode: string, emptyResponseCode: string) => (message: string, status?: number, rawStopReason?: string) => HostCode
+  return factory(quotaCode, emptyResponseCode)
 })()
 
 /**
