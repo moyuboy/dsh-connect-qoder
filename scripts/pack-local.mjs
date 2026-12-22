@@ -22,8 +22,9 @@
  */
 
 import { execSync } from 'node:child_process'
-import { mkdir, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -75,7 +76,11 @@ const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').sl
 const bare = name.startsWith('@') ? name.split('/')[1] : name
 const finalPath = join(DIST, `${bare}-${version}-${stamp}.tgz`)
 await rm(finalPath, { force: true })
+await rm(`${finalPath}.sha256`, { force: true })
 await rename(packed, finalPath)
+const tarballHash = createHash('sha256').update(await readFile(finalPath)).digest('hex')
+const shaPath = `${finalPath}.sha256`
+await writeFile(shaPath, `${tarballHash}  ${basename(finalPath)}\n`, 'utf8')
 
 // 只留最近 KEEP 个，其余删掉。但**绝不动 profile 正在引用的那个**：profile 的
 // package.json 里写着 `file:` 绝对路径，把那个文件删了，下一次 pnpm install 会直接
@@ -86,7 +91,10 @@ const all = (await readdir(DIST))
   .sort()
   .reverse()
 const stale = all.slice(KEEP).filter((file) => !referenced.has(join(DIST, file).replace(/\\/g, '/')))
-for (const file of stale) await rm(join(DIST, file), { force: true })
+for (const file of stale) {
+  await rm(join(DIST, file), { force: true })
+  await rm(join(DIST, `${file}.sha256`), { force: true })
+}
 
 /** 扫所有 profile 的 package.json，收集本包以 `file:` 引用的 tarball 绝对路径。 */
 async function referencedLocalTarballs() {
@@ -112,6 +120,7 @@ async function referencedLocalTarballs() {
 }
 
 console.log(`tarball  ${finalPath}`)
+console.log(`sha256   ${tarballHash}  (${basename(shaPath)})`)
 if (stale.length > 0) console.log(`已清理  ${stale.length} 个更早的 tarball（保留最近 ${KEEP} 个）`)
 console.log('')
 console.log('下一步：让 DSH 以 file: spec 安装它（plugin_manager，需 Full access）：')

@@ -87,13 +87,15 @@
     "install:local": "node scripts/install-local.mjs",
     "pack:local": "node scripts/pack-local.mjs",
     "verify:installed": "node scripts/verify-installed.mjs",
+    "verify:packed": "node scripts/verify-packed.mjs",
+    "verify:release-tag": "node scripts/verify-release-tag.mjs",
     "probe:vault": "node scripts/dump-vault.mjs",
     "probe:cache": "node scripts/probe-cache-usage.mjs",
     "probe:admission": "node scripts/probe-admission.mjs",
     "probe:models": "node scripts/probe-models.mjs",
     "probe:credits": "node scripts/probe-credits.mjs",
     "fixture:host-classifier": "node scripts/extract-host-classifier.mjs",
-    "fixture:pi-ai-modern": "npm install --prefix tests/fixtures/pi-ai-modern --no-audit --no-fund",
+    "fixture:pi-ai-modern": "npm ci --prefix tests/fixtures/pi-ai-modern --no-audit --no-fund",
     "preview:client": "vitest run --config scripts/vitest.preview.config.ts"
   },
   "dsh": {

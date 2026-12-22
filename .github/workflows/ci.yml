@@ -63,4 +63,8 @@ jobs:
         run: pnpm exec vitest run tests/privacy.spec.ts
 
       - name: Verify package contents
-        run: npm pack --dry-run
+        # 不只是打印清单：解开刚打出的 tarball，确认文件集合 = files 清单，
+        # 且字节与仓库（已经过 privacy.spec.ts 扫描）一致。
+        run: |
+          pnpm pack --pack-destination dist
+          node scripts/verify-packed.mjs

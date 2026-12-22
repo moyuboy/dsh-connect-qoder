@@ -11,7 +11,9 @@
  *
  * - **本地 tarball 模式（推荐，spec 形如 `file:D:/…/xxx-1.27.5-<时间戳>.tgz`）**：
  *   由 `pnpm run pack:local` 打包、`plugin_manager install_bundle` 安装。判据是
- *   「装的版本 = 仓库版本」+「lib 文件名集合一致」+「实现标记在场」。
+ *   「装的版本 = 仓库版本」+「lib 文件名集合一致」+「逐文件 SHA-256 一致」+
+ *   「实现标记在场」。哈希是 1.30.0 补上的：只比文件名与 marker 时，同名文件
+ *   被换掉（仍有 marker）也能过。
  * - **覆盖模式（spec 是精确 npm 版本，如 `"1.27.1"`）**：由 `pnpm run install:local`
  *   把 `lib/` 覆盖进去，包内 `.local-build.json` 记着构建版本。判据多一条：
  *   磁盘 version 必须等于 spec（不等的下一刻，管理器就会按 spec 重装，本地改动静默消失）。
@@ -25,6 +27,7 @@
  */
 
 import { readdir, readFile, stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
@@ -130,6 +133,33 @@ if (missing.length > 0) {
   problems.push(`profile 的 lib/ 里缺 ${missing.length} 个本仓库的文件：${missing.slice(0, 4).join(', ')}${missing.length > 4 ? ' …' : ''}`)
 }
 
+const extra = installedNames.filter((file) => !repoNames.includes(file))
+if (extra.length > 0) {
+  problems.push(`profile 的 lib/ 里多出 ${extra.length} 个本仓库没有的文件：${extra.slice(0, 4).join(', ')}${extra.length > 4 ? ' …' : ''}`)
+}
+
+async function hashOf(path) {
+  try {
+    return createHash('sha256').update(await readFile(path)).digest('hex')
+  } catch {
+    return undefined
+  }
+}
+
+let hashMatches = 0
+const differing = []
+for (const file of repoNames.filter(name => installedNames.includes(name))) {
+  const [sourceHash, targetHash] = await Promise.all([hashOf(join(sourceLib, file)), hashOf(join(targetLib, file))])
+  if (sourceHash !== undefined && sourceHash === targetHash) {
+    hashMatches += 1
+  } else {
+    differing.push(file)
+  }
+}
+if (differing.length > 0) {
+  problems.push(`profile 的 lib/ 有 ${differing.length} 个文件与仓库构建的 SHA-256 不一致：${differing.slice(0, 4).join(', ')}${differing.length > 4 ? ' …' : ''}（需要重新打包并安装当前构建）`)
+}
+
 const markerHits = []
 for (const file of installedNames) {
   if (!file.endsWith('.js')) continue
@@ -152,6 +182,6 @@ if (problems.length > 0) {
 
 const source = localSpec ? `来源 file:（本地 tarball，${declaredSpec.replace(/^file:/, '')}）` : `来源 npm（spec ${exactVersionOf(declaredSpec) ?? '(范围)'}，覆盖安装）`
 console.log(
-  `✓ ${profile} 里是 ${installedManifest.name}@${installedManifest.version}，与本仓库 ${repoManifest.version} 一致；${source}；标记 ${marker} 命中 ${markerHits.length} 个产物文件。`,
+  `✓ ${profile} 里是 ${installedManifest.name}@${installedManifest.version}，与本仓库 ${repoManifest.version} 一致；${source}；逐文件 SHA-256 ${hashMatches}/${repoNames.length} 一致；标记 ${marker} 命中 ${markerHits.length} 个产物文件。`,
 )
 console.log('提示：磁盘一致不代表进程里已是这份 —— 装完之后没重启 DSH 的话，还得重启一次。')
