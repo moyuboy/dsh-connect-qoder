@@ -1205,12 +1205,12 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
           ? undefined
           : { accountId: serving.id, accountName: serving.accountName, pat: serving.pat }
       },
-      failoverAccount: async tried => nextFailoverCredential(region, tried),
+      failoverAccount: async (tried, modelKey) => nextFailoverCredential(region, tried, modelKey),
       // 上游说「排队中、等 N 秒」时，在这一层等掉（issue #29）：
       // 宿主的重试阶梯是递增的（5s → 10s → 20s），前两次一定短于上游申报的
       // 30 秒；`pi-ai` 路由又没有 `providerRetryAfterMs` 通道，插件只能自己等。
       queueWaitMaxMs: queueWaitMsOf(config, region) ?? 0,
-      onServingFailure: (accountId, kind, message, context) => {
+      onServingFailure: (accountId, kind, message, context, modelKey) => {
         // 区域级通知先记（与池无关）：池关着时这是 code 110 唯一的 UI 出口。
         const exhaustion = liveQuotaExhaustion(kind, message, context, Date.now())
         if (exhaustion !== undefined) quotaExhaustionByRegion[region] = exhaustion
@@ -1221,7 +1221,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         // 报文里没有等待时长，此前这条路径只能落一条没有 `retryAtMs` 的记录，
         // 池子按 30 分钟兜底 —— 一个要等到次日窗口才恢复的号被每 30 分钟试探
         // 一次。探测路径早就接了这个值（`probeThrough`），这里此前没接。
-        const probe = liveRequestProbe(kind, message, undefined, {
+        const probe = liveRequestProbe(kind, message, modelKey, {
           ...context,
           // 进程内快照 → 其次磁盘（issue #32 第三条：重启不该让兜底必然生效）。
           ...quotaRefreshOfStored(checkinSnapshots[region], persistedWindows[region], accountId),
@@ -1242,11 +1242,12 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       },
       // 已知被排除（例如当日用尽、次日才恢复）的换号候选不再重试：过去这里会
       // 先睡 2 秒、再拿同一个请求撞一次必然失败的上游。
-      isAccountExcluded: (accountId) => {
+      isAccountExcluded: (accountId, modelKey) => {
         const probe = poolProbesOf(region)[accountId]
         if (probe === undefined) return false
-        const targetModelId = poolTargetOf(region).modelId
-        const excluded = exclusionOf(probe, Date.now(), targetModelId) !== undefined
+        // 请求路径一定带当前请求模型；缺席的旧/直接调用退回无作用域判据，
+        // 而不是拿「测试用模型」顶替（这两个模型在 Qoder 上各有独立额度）。
+        const excluded = exclusionOf(probe, Date.now(), modelKey === '' ? undefined : modelKey) !== undefined
         /**
          * 只有「从被排除回到可用」这一次**翻转**才清播报记录。此前对每个未排除
          * 的账号都清一次：正常候选的每次判定都会把上一轮登记抹掉，于是同一条
@@ -1319,8 +1320,21 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     return stacks[region].store.resolve(sourcesOf(region), selectedAccountId(config, region))
   }
 
-  /** Next usable PAT for failover: rankPool over members, skip tried. */
-  async function nextFailoverCredential(region: QoderRegion, tried: readonly string[]): Promise<QoderServingAccount | undefined> {
+  /**
+   * Next usable PAT for failover: rankPool over members, skip tried.
+   *
+   * `requestModelId` is the model the failed request was actually for. Never
+   * substitute `poolTargetOf(region).modelId`: that is the separate "test
+   * target" chosen for one-click testing (often the free model), while Qoder
+   * limits/quotas are per model. A probe for model A must not exclude an
+   * account serving model B. An empty/absent key keeps the legacy unscoped
+   * reading for callers that genuinely cannot name the model.
+   */
+  async function nextFailoverCredential(
+    region: QoderRegion,
+    tried: readonly string[],
+    requestModelId?: string,
+  ): Promise<QoderServingAccount | undefined> {
     const store = stacks[region].store
     const prefs = poolPreferencesOf(config, region)
     if (!poolAllowsFailover(prefs)) return undefined
@@ -1344,14 +1358,15 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         ...probe === undefined ? {} : { probe },
       })
     }
-    // 换号按同一个目标模型判：一条「模型 A 能用」的探针，不能替模型 B
-    // 担保。目标模型解析不出来时传 undefined，退回修复前的无作用域行为。
+    // 换号按当前请求模型判：一条「模型 A 能用/被限」的探针，不能替模型 B
+    // 担保。请求模型缺席时传 undefined，退回修复前的无作用域行为 —— 不能
+    // 用 `poolTargetOf` 的测试模型顶替（模型级限流/配额彼此独立）。
     // 用户排定的优先级（`orderAccountIds`）压过积分策略，但可用性与临期积分
     // 仍然优先（见 `rankPool` 的注释）。没排过就完全按积分策略。
     const chosen = rankPool(
       candidates,
       now,
-      poolTargetOf(region).modelId,
+      requestModelId === undefined || requestModelId === '' ? undefined : requestModelId,
       prefs.orderAccountIds,
     )[0]
     if (chosen === undefined || chosen.excludedBy !== undefined) return undefined

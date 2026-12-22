@@ -121,10 +121,10 @@ export interface QoderPoolProbe {
    * same instant.
    *
    * ABSENT means the writer did not record a model (records written before the
-   * field existed, and the live-request path, which knows the failure kind but
-   * not reliably which model was being asked for). Readers must treat absent
-   * as "applies to anything" — that is the old, coarser behaviour, not a
-   * claim that every model agrees.
+   * field existed, and old live-request callers that could not name the model).
+   * The live-request path now records the current request model when known.
+   * Readers must treat absent as "applies to anything" — that is the old,
+   * coarser behaviour, not a claim that every model agrees.
    */
   modelId?: string
 }

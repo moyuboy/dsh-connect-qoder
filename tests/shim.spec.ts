@@ -674,6 +674,35 @@ describe('Qoder shim pool failover', () => {
     expect(Date.now() - started).toBeLessThan(100)
   })
 
+  it('passes the current request model key to failover, exclusion and failure callbacks', async () => {
+    const seenFailover: Array<{ tried: readonly string[], modelKey: string | undefined }> = []
+    const seenExcluded: Array<{ accountId: string, modelKey: string | undefined }> = []
+    const seenFailure: Array<{ accountId: string, modelKey: string | undefined }> = []
+    const shim = await poolShim({
+      upstream: stubUpstream({ 'pt-a': 'rate-limited' }),
+      // The shim resolves the display name once and must carry this key through
+      // all three pool callbacks. Without it the host cannot scope its probe to
+      // the model this request is actually using.
+      modelKeyOf: () => 'request-model-key',
+      failoverAccount: async (tried, modelKey) => {
+        seenFailover.push({ tried: [...tried], modelKey })
+        return tried.includes('acc-b') ? undefined : accountB
+      },
+      isAccountExcluded: (accountId, modelKey) => {
+        seenExcluded.push({ accountId, modelKey })
+        return false
+      },
+      onServingFailure: (accountId, _kind, _message, _context, modelKey) => {
+        seenFailure.push({ accountId, modelKey })
+      },
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    expect(seenFailover).toEqual([{ tried: ['acc-a'], modelKey: 'request-model-key' }])
+    expect(seenExcluded).toEqual([{ accountId: 'acc-b', modelKey: 'request-model-key' }])
+    expect(seenFailure).toEqual([{ accountId: 'acc-a', modelKey: 'request-model-key' }])
+  })
+
   it('waits the failover gap between attempts', async () => {
     const shim = await poolShim({
       upstream: stubUpstream({ 'pt-a': 'rate-limited' }),

@@ -69,8 +69,13 @@ export interface QoderShimOptions {
    * The next account to try after `triedIds` all failed before the first byte.
    * Undefined means failover is exhausted; the request then reports the last
    * failure.
+   *
+   * `modelKey` is the internal key of the model this request is actually for.
+   * It is deliberately passed through: Qoder rate-limits and quotas per model,
+   * so the host must not judge an account for this request with a probe that
+   * belongs to the separate "test target" model.
    */
-  failoverAccount?: (triedIds: readonly string[]) => Promise<QoderServingAccount | undefined>
+  failoverAccount?: (triedIds: readonly string[], modelKey: string) => Promise<QoderServingAccount | undefined>
   /**
    * Record one serving account's pre-first-byte failure (pool measurement).
    *
@@ -100,6 +105,8 @@ export interface QoderShimOptions {
        */
       queue?: QoderQueueState | undefined
     },
+    /** 当前请求的模型 key；与请求本身同一个事实，live-request 探针按它记作用域。 */
+    modelKey?: string | undefined,
   ) => void
   /**
    * 判定「这条换号通知是否已经对用户说过」，说过就把这条并入上一次、不再重复写。
@@ -129,7 +136,7 @@ export interface QoderShimOptions {
    * 知道这件事。由宿主用池状态回答，已知被排除时直接回错（或直接放行，取决于
    * `failoverAccount` 返回什么），不再空跑一次上游。
    */
-  isAccountExcluded?: (accountId: string) => boolean
+  isAccountExcluded?: (accountId: string, modelKey?: string | undefined) => boolean
   /**
    * 换号成功后，把「哪个账号、因为什么、换成了谁」交给宿主措辞。
    *
@@ -815,11 +822,11 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
             // 没递，于是真实请求撞到排队时，池子把它记成「连不上上游」。
             ...error.retryAfterMs === undefined ? {} : { retryAfterMs: error.retryAfterMs },
             ...error.queue === undefined ? {} : { queue: error.queue },
-          })
+          }, key)
           tried.push(serving.accountId)
           let next: QoderServingAccount | undefined
           try {
-            next = options.failoverAccount ? await options.failoverAccount(tried) : undefined
+            next = options.failoverAccount ? await options.failoverAccount(tried, key) : undefined
           } catch {
             next = undefined
           }
@@ -829,7 +836,7 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
           // 宿主愿意换号，只是候选恰好又被池标记为排除。没有候选时什么都不改变，
           // 失败照常按原路径回给宿主。等待放在守卫**之后**——过去这里先睡 2 秒
           // 再重试，一个用尽的日子 = 每轮白等 2 秒 + 一次必然失败的上游调用。
-          if (next !== undefined && options.isAccountExcluded?.(next.accountId) === true) {
+          if (next !== undefined && options.isAccountExcluded?.(next.accountId, key) === true) {
             logger(`shim: failover candidate ${next.accountId} is already excluded; not retrying it`)
             next = undefined
           }
