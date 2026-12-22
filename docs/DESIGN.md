@@ -250,11 +250,10 @@ workbuddy 用独立的 `imageModelIds`；本项目早期把图片勾选**耦合�
 
 ## 七、安全
 
-- **PAT 只用于换取 jobToken**：PAT 只发往 Qoder 官方网关的 jobToken 交换端点；pi-ai 只与本地 shim 对话，shim 用 cosy 会话（jobToken）做上游请求。
+- **PAT 只用于换取 jobToken**：PAT 只发往 Qoder 官方端点（网关与开放平台的 jobToken 交换端点）；pi-ai 只与本地 shim 对话，shim 用 cosy 会话（jobToken）做上游请求。
 - **shim 入站校验**：先查 Host / Origin（仅接受 `127.0.0.1`）/ Content-Type，
   再做 `timingSafeEqual` bearer 比对；body 有大小上限。
-- **脱敏**：任何上游文本在落盘/回传前经 `redactUpstreamText`
-  （`key=secret` 保留键名抹值；裸 `pt-` token 整段替换）。
+- **脱敏**：上游文本在落盘/回传前必须经脱敏（`key=secret` 保留键名抹值；裸 `pt-` 等 token 整段替换）；当前实现仍分散在几处，待统一。
 - **vault 权限**：`0600`（目录 `0700`），写入走原子替换 + 文件锁。
 - **导出文件含明文 PAT**：账号转移导出的 JSON 中 `access_token` 就是凭据本体，等同于账号钥匙；文档与 UI 必须警示用户妥善保管、不要分享，使用后删除。
 - **不读桌面端登录文件**：与 workbuddy 不同，本插件不接触、不修改 Qoder 桌面端

@@ -78,7 +78,7 @@ DSH PiAiAdapter（每个 provider 一套）
 
 国内版与国际版各持一套完整的运行时栈——上游客户端、模型 catalog、回环 shim、adapter——按区域配置（网关 / openapi / 目录路径）隔离，所以**两个区域的模型可以同时可选、被不同会话使用**。
 
-凭据是 PAT（设置页 `regions.<region>.pat` 或环境变量，见[配置](#配置)），设置项优先。每次会话按需惰性交换 **jobToken**：PAT 只在这个交换请求里使用一次，之后的对外请求全部携带 cosy bearer（自定义 Base64 载荷 + MD5 签名）与「机器指纹」会话头。**PAT 只发往 Qoder 官方网关的 jobToken 交换端点（这是它唯一离开插件进程的地方），从不进入 pi-ai；本插件不读不写 Qoder 桌面端的本地登录文件。**
+凭据是 PAT（设置页 `regions.<region>.pat` 或环境变量，见[配置](#配置)），设置项优先。每次会话按需惰性交换 **jobToken**：PAT 只在这个交换请求里使用一次，之后的对外请求全部携带 cosy bearer（自定义 Base64 载荷 + MD5 签名）与「机器指纹」会话头。**PAT 只发往 Qoder 官方端点（网关与开放平台的 jobToken 交换端点；这是它唯一离开插件进程的地方），从不进入 pi-ai；本插件不读不写 Qoder 桌面端的本地登录文件。**
 
 模型的 cosy 编码与签名细节（自定义字母表、`n/3` 重排、`cosy&<SECRET>&<date>` 签名、RSA/AES 会话封装）见 `src/cosy.ts` 的头部注释；错误分类（内容审核 / 限流 / 额度耗尽 / 瞬时故障）与 DSH 重试语义的对应见 `src/upstream.ts`。
 
@@ -144,7 +144,7 @@ pnpm run pack:local   # 生成 tarball；改码后重新打包，再用上面的
 | 国内版（qoder.com.cn） | 控制台 → 设置 → API 令牌 | 卡片「国内版」tab → 添加 PAT | `QODERCN_PERSONAL_ACCESS_TOKEN` |
 | 国际版（qoder.sh） | 控制台 → Settings → Personal Access Tokens | 卡片「国际版」tab → 添加 PAT | `QODER_PERSONAL_ACCESS_TOKEN` |
 
-- PAT 保存到本地插件配置（`regions.<region>.pat`）；它只作为请求体发往 Qoder 官方网关的 jobToken 交换端点，换取会话令牌。之后的上游请求只用 jobToken，PAT 不再出现。
+- PAT 保存到本地插件配置（`regions.<region>.pat`）；它只作为请求体发往 Qoder 官方端点（网关与开放平台的 jobToken 交换端点），换取会话令牌。之后的上游请求只用 jobToken，PAT 不再出现。
 - 未配置 PAT 的区域不列出任何模型；`doctor` 命令会指出哪个区域缺 PAT。
 - **逐步操作说明见 [`docs/PAT.md`](docs/PAT.md)**（含创建流程、验证机制、优先级与常见问题）。
 
@@ -428,7 +428,7 @@ schemastery（`3.19.0`）还是没换，rc.3 的内容几乎全部来自一个 c
 
 ## 安全说明
 
-- PAT 只写入本地插件配置（或环境变量）。它会作为请求体发往 Qoder 官方网关的 jobToken 交换端点（这是唯一一次离开插件进程，由 Qoder 官方接收），之后对外请求一律使用 cosy 会话令牌（jobToken）+ 机器指纹头。除用户显式导出外，PAT 不进入 pi-ai、页面或会话记录。
+- PAT 只写入本地插件配置（或环境变量）。它会作为请求体发往 Qoder 官方端点（网关与开放平台的 jobToken 交换端点；这是唯一一次离开插件进程，由 Qoder 官方接收），之后对外请求一律使用 cosy 会话令牌（jobToken）+ 机器指纹头。除用户显式导出外，PAT 不进入 pi-ai、页面或会话记录。
 - 本地 shim 用随机端口的 loopback 服务 + 进程内 secret 鉴权，并校验 Host / Origin / Content-Type，请求体有 64MB 上限。
 - 本插件只读你显式提供的 PAT；**不读取、不修改** Qoder 桌面端的本地登录/凭据文件。
 - 诊断输出会脱敏令牌样式字符串，但不是全量脱敏：`doctor` / `status` 会显示路径、设备标识或余额，卡片诊断栏会显示服务账号名、错误原文与积分读数。分享前请检查并打码；不要把整段输出直接贴到 issue。
@@ -456,11 +456,11 @@ schemastery（`3.19.0`）还是没换，rc.3 的内容几乎全部来自一个 c
 - **每日签到**是 Qoder 面向**个人用户**的运营活动（企业版账号不参与），规则与额度以官方为准；国际版的签到活动要求请求带本机 Qoder 客户端的设备身份，因此**未安装 Qoder 客户端的机器上国际版签到不可用**（插件如实报错，不静默降级）。
 - 图片输入按**已核实**的清单给出：清单外的模型一律不预勾选，因此某些其实可用的模型可能需要你手动勾一次。**图片开关是白名单**——保存过一次选择后，未勾的模型就是关着的；把勾全部取消再保存，它们会保持关闭，不会被默认值重新打开。「可关闭思考」按上游声明给出（见「诚实的模型能力」），实测被拒绝的模型可按 model id 撤回。
 - 模型可用性测试与批量测试**都会发出真实请求**，会消耗少量上游额度；没有「测试已勾选」这类批量按钮，批量动作只作用于你显式勾选进池的账号。
-- **独立 CLI 依赖宿主提供的 peer 包**（`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`）。本机实测：pnpm 会随包把它们装进 profile 的依赖树，`pnpm exec dsh-connect-qoder …` 与 npm 装的 tarball 都跑得通；但这取决于 pnpm 版本与 `auto-install-peers` 配置，若报 `Cannot find package '@deepseek-ai/dsh-atomic-write'` 就是这一层没装上。provider 注册、设置页与对话**都不受影响**（它们在宿主进程内，宿主负责解析这些名字）。同族 workbuddy 的修复方案（宿主优先、按需回落自带实现）适用于本项目，尚未移植。
+- **独立 CLI 依赖宿主提供的 peer 包**（`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`）。本机实测：pnpm 会随包把它们装进 profile 的依赖树，`pnpm exec dsh-connect-qoder …` 与本地 tarball 都跑得通；但这取决于 pnpm 版本与 `auto-install-peers` 配置，若报 `Cannot find package '@deepseek-ai/dsh-atomic-write'` 就是这一层没装上。provider 注册、设置页与对话**都不受影响**（它们在宿主进程内，宿主负责解析这些名字）。同族 workbuddy 的修复方案（宿主优先、按需回落自带实现）适用于本项目，尚未移植。
 
 ## 隐私与截图
 
-**仓库与 npm 包里不出现任何真实账号数据。** 这一条是硬约束，规则与操作细则见 [docs/PRIVACY.md](docs/PRIVACY.md)：
+**仓库与分发包里不出现任何真实账号数据。** 这一条是硬约束，规则与操作细则见 [docs/PRIVACY.md](docs/PRIVACY.md)：
 
 - README 与 `docs/` 里的截图**一律用假数据拍**：账号名是 `acct-demo`，邮箱是 `account-a@example.com`，余额是整数。**遮挡用不透明白块或直接换成假值，模糊 / 马赛克 / 半透明色块都不算脱敏**——它们保留了字符宽度与亮暗分布。
 - 代码、注释、CHANGELOG 里记录「用户实拍」现象时，同样只保留现象、换掉身份。

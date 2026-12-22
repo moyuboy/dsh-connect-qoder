@@ -21,7 +21,7 @@ PAT  ──(一次性)──>  Qoder 网关 /jobToken 交换  ──>  jobToken
                                           （PAT 此后不再出现）
 ```
 
-PAT 只发往 Qoder 官方网关的 jobToken 交换端点（这是它唯一离开插件进程的地方，由 Qoder 官方接收）；换得 jobToken 后，后续请求只用会话令牌。PAT 不进入 pi-ai 的请求，不写进会话记录，也不发往任何非 Qoder 主机。
+PAT 只发往 Qoder 官方端点（网关与开放平台的 jobToken 交换端点；这是它唯一离开插件进程的地方，由 Qoder 官方接收）；换得 jobToken 后，后续请求只用会话令牌。PAT 不进入 pi-ai 的请求，不写进会话记录，也不发往任何非 Qoder 主机。
 
 ## 二、从哪里拿 PAT
 

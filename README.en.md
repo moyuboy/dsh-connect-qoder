@@ -77,7 +77,7 @@ DSH PiAiAdapter (one set per provider)
 
 The CN and international editions each own a full runtime stack — upstream client, model catalog, loopback shim, adapter — isolated by region configuration (gateway / openapi / catalog paths), so **models from both regions can be available at the same time and used by different sessions**.
 
-Credentials are PATs (settings page `regions.<region>.pat`, or environment variables — see [Configuration](#configuration)); the settings value wins. Sessions lazily exchange a **jobToken** on demand: the PAT is used once in that exchange, and every subsequent request carries a cosy bearer (custom Base64 payload + MD5 signature) plus "machine fingerprint" session headers. **The PAT is sent only to Qoder's official jobToken exchange endpoint and never reaches pi-ai; this plugin neither reads nor writes Qoder desktop sign-in files.**
+Credentials are PATs (settings page `regions.<region>.pat`, or environment variables — see [Configuration](#configuration)); the settings value wins. Sessions lazily exchange a **jobToken** on demand: the PAT is used once in that exchange, and every subsequent request carries a cosy bearer (custom Base64 payload + MD5 signature) plus "machine fingerprint" session headers. **The PAT is sent only to Qoder's official jobToken exchange endpoints (gateway / open platform) and never reaches pi-ai; this plugin neither reads nor writes Qoder desktop sign-in files.**
 
 Encoding and signing details (custom alphabet, `n/3` rearrangement, `cosy&<SECRET>&<date>` signature, RSA/AES session wrapping) are documented at the top of `src/cosy.ts`; the error taxonomy (content policy / rate limit / quota exhausted / transient) and how it maps onto DSH retry semantics live in `src/upstream.ts`.
 
@@ -143,7 +143,7 @@ Create a PAT (`pt-…`) in your Qoder account settings. Two ways to provide it �
 | CN (qoder.com.cn) | Console → Settings → API Tokens | Card "CN" tab → Add PAT | `QODERCN_PERSONAL_ACCESS_TOKEN` |
 | Global (qoder.sh) | Console → Settings → Personal Access Tokens | Card "Global" tab → Add PAT | `QODER_PERSONAL_ACCESS_TOKEN` |
 
-- The PAT is stored in the local plugin configuration (`regions.<region>.pat`); it is sent only as the request body to Qoder's official jobToken exchange endpoint. After that, upstream requests use only the jobToken.
+- The PAT is stored in the local plugin configuration (`regions.<region>.pat`); it is sent only as the request body to Qoder's official jobToken exchange endpoints (gateway / open platform). After that, upstream requests use only the jobToken.
 - A region without a PAT lists no models; the `doctor` command points out which region is missing one.
 - **Step-by-step walkthrough in [`docs/PAT.md`](docs/PAT.md)** (issuing, verification, precedence, troubleshooting).
 
@@ -420,7 +420,7 @@ The host moved to `0.2.2-rc.5` (across rc.4 and rc.5). **No runtime code changed
 
 ## Security notes
 
-- The PAT is stored in the local plugin configuration (or an environment variable). It is sent as the request body only to Qoder's official jobToken exchange endpoint (the one time it leaves the plugin process, and only to Qoder), after which external calls use cosy session tokens (jobToken) plus machine-fingerprint headers. Apart from an explicit user export, the PAT does not reach pi-ai, the page or session logs.
+- The PAT is stored in the local plugin configuration (or an environment variable). It is sent as the request body only to Qoder's official jobToken exchange endpoints (gateway / open platform; the one time it leaves the plugin process, and only to Qoder), after which external calls use cosy session tokens (jobToken) plus machine-fingerprint headers. Apart from an explicit user export, the PAT does not reach pi-ai, the page or session logs.
 - The local shim is a random-port loopback service with an in-process secret, verifying Host / Origin / Content-Type, with a 64 MB request-body cap.
 - The plugin only reads PATs you explicitly provide; it **never reads or modifies** Qoder desktop sign-in/credential files.
 - Diagnostic output redacts token-like strings but is **not fully redacted**: `doctor` / `status` can show paths, device identifiers or balances, and the card's diagnostics panel shows the serving account name, raw error text and credit readings. Check and mask them before sharing; do not paste the whole output into an issue.
@@ -452,7 +452,7 @@ Market screenshots and GitHub README badges are two different mechanisms:
 
 ## Privacy & screenshots
 
-**No real account data ever appears in the repository or the npm tarball.** This is a hard rule; the details live in [docs/PRIVACY.md](docs/PRIVACY.md):
+**No real account data ever appears in the repository or a distributed tarball.** This is a hard rule; the details live in [docs/PRIVACY.md](docs/PRIVACY.md):
 
 - Every screenshot in the README and `docs/` is **captured with fake data**: the account name is `acct-demo`, addresses are `account-a@example.com`, balances are round numbers. **Redaction means an opaque block or a replaced value — blur, mosaic and translucent overlays do not count**, because they preserve character widths and the light/dark distribution.
 - Code comments and CHANGELOG entries that record "what the user saw" keep the observation and drop the identity.
