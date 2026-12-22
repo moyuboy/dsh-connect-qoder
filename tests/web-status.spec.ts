@@ -1140,12 +1140,8 @@ describe('pool route (test|remove)', () => {
 })
 
 describe('transfer route', () => {
-  it('answers export with the region and no account-selection requirement', async () => {
+  it('requires explicit accountIds for export — never falls back to the whole vault', async () => {
     const handled: string[] = []
-    // The export answer must carry the TRANSFER-FILE shape (access_token / uid /
-    // nickname / domain). It used to echo the vault's internal fields
-    // (pat / accountName / id), which is what made every exported file
-    // unimportable — see the round-trip regression in transfer.spec.ts.
     const transfer = transferDeps({ exportAccounts: async (region) => {
       handled.push(region)
       return { accounts: [{ access_token: 'pt-x', uid: 'pat-x', nickname: 'A', domain: 'qoder.sh' }] }
@@ -1154,9 +1150,9 @@ describe('transfer route', () => {
     const handler = findHandler(captured, QODER_TRANSFER_PATH)
     const { res, status, body } = response()
     await handler(reqWithBody('POST', `${QODER_TRANSFER_PATH}?region=global&action=export`, {}), res)
-    expect(status()).toBe(200)
-    expect(body()).toMatchObject({ accounts: [{ access_token: 'pt-x', uid: 'pat-x', nickname: 'A', domain: 'qoder.sh' }] })
-    expect(handled).toEqual(['global'])
+    expect(status()).toBe(400)
+    expect(body()).toMatchObject({ error: 'accountIds is required (an array of account ids)' })
+    expect(handled).toEqual([])
   })
 
   it('accountIds 只导出选中子集；零匹配回空数组而非全量；非法形状回 400', async () => {

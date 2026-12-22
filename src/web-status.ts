@@ -585,7 +585,7 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
           })
         }
       }
-      const dispose = ctx.webServer.register({ kind: 'exact', path, handler: guarded })
+      const dispose = ctx.webServer.register({ kind: 'exact', path, auth: 'required', handler: guarded })
       if (typeof dispose === 'function') disposers.push(dispose)
     } catch {
       // A route already registered (e.g. re-inject) is fine; watch for it at shutdown.
@@ -889,19 +889,22 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
   const TRANSFER_EXPORT_MAX_ACCOUNT_IDS = 500
 
   /**
-   * 解析导出请求的账号选择。返回三种析取：
-   *   - `{ kind: 'all' }`：请求里没有 `accountIds`（老客户端兼容分支，整区导出）；
-   *   - `{ kind: 'ids', ids }`：合法选择（空集表示零选择，回 `{ accounts: [] }`，
-   *     绝不回退全量）；
-   *   - `{ kind: 'invalid', error }`：形状/格式不符，路由回 400。
+   * 解析导出请求的账号选择。导出必须显式给出 `accountIds`：
+   *   - `{ kind: 'ids', ids }`：合法选择（空集表示零选择，回 `{ accounts: [] }`）；
+   *   - `{ kind: 'invalid', error }`：缺字段、形状/格式不符，路由回 400。
+   *
+   * 以前缺少 `accountIds` 会回退为“整区导出”。即使有同源门禁，这也会把
+   * 一次误调用从“零条/所选条”放大成“整库明文 PAT”——所以兼容分支已删除，
+   * 不再提供任何隐式全量导出的入口。
    */
   function transferExportSelectionOf(parsed: unknown):
-    | { kind: 'all' }
     | { kind: 'ids', ids: ReadonlySet<string> }
     | { kind: 'invalid', error: string } {
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { kind: 'all' }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { kind: 'invalid', error: 'accountIds is required (an array of account ids)' }
+    }
     const raw = (parsed as { accountIds?: unknown }).accountIds
-    if (raw === undefined) return { kind: 'all' }
+    if (raw === undefined) return { kind: 'invalid', error: 'accountIds is required (an array of account ids)' }
     if (!Array.isArray(raw)) return { kind: 'invalid', error: 'accountIds must be an array of account ids' }
     if (raw.length > TRANSFER_EXPORT_MAX_ACCOUNT_IDS) {
       return { kind: 'invalid', error: `accountIds is limited to ${TRANSFER_EXPORT_MAX_ACCOUNT_IDS} entries` }
@@ -943,8 +946,6 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
       const selection = transferExportSelectionOf(request)
       if (selection.kind === 'invalid') return json(res, 400, { error: selection.error })
       const answer = await transfer.exportAccounts(region)
-      /** 兼容分支：请求里没有 accountIds（老客户端）→ 整区导出，与改动前同形。 */
-      if (selection.kind === 'all') return json(res, 200, answer)
       /**
        * 按 id 取子集；匹配不到就是 `{ accounts: [] }`，**绝不回退全量**。记录形状
        * 来自 transferRecordsFor，账号 id 放在 `uid`（= vault 的 id）。
