@@ -2,6 +2,101 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.30.0 — 2026-12-22
+
+> **按 2026-12-22 的六视角评审报告落地：P0 五项全部完成，并完成若干 P1 / P2。**
+> 核心是先把“说得对、验证得对”补齐：安装与宿主说明对齐真实发布链路和 0.3.0-rc.4
+> 测试栈；自动换号按当前请求模型判定；积分浮层的“刷新”不再暗中触发收费探测；
+> 凭据/诊断沟通与导出边界收紧。测试与发布门禁也补了构建产物、pi-ai 契约和
+> tarball 校验。未完成项见本节末尾。
+
+### 文档、安装与隐私沟通
+
+- **安装主路径改为本地 tarball**：README 双语不再把 `dsh plugin add @dmh2002/dsh-connect-qoder`
+  与插件市场标为“推荐”（npm 最新是上游 1.27.1，不含本仓库修复且不兼容 0.3.0），改为
+  `pnpm run check` → `pnpm run pack:local` → `install_bundle file:` → `pnpm run verify:installed`；
+  源码构建章节撤下会破坏 peer 解析的 `link:` 推荐。
+- **修正文档漂移**：受支持宿主表补 `>=0.3.0-rc.1 <0.4.0-0` 并写明 CI/实测基线为 **0.3.0-rc.4**；
+  更新四栏结构（账号 / 模型 / 能力 / 诊断）、能力栏、自动签到、推理档位、排序、平台表与旧 PAT
+  导航；DESIGN、PAT、PRIVACY、RELEASING、AGENTS 同步。Node.js 引擎下限对齐 `>=24.22.3`。
+- **PAT 与导出说明改为事实**：PAT 会作为请求体发往 Qoder 官方网关/开放平台换取 jobToken；
+  除用户显式导出外，不进 pi-ai 或页面。导出文件是明文 PAT；文档与导出弹窗都加了警示。
+- **诊断默认脱敏**：卡片账号名只留首字符，令牌、邮箱与主目录路径隐藏，并新增
+  「复制脱敏诊断」；`doctor` / `status` 仍可能显示路径或余额，文档提醒分享前检查。
+- 旧 1.19.2 截图与当前 UI 不符，已移除并从 `screenshots.json` 换成待重拍占位图；README 事实
+  守卫测试新增对安装路径、0.3.0 宿主线、四栏、PAT 流向与截图的断言。
+
+### 宿主兼容、测试与发布
+
+- **开发/测试栈对齐实际宿主 0.3.0-rc.4**：devDependencies 与 overrides 升级到 dsh-* 0.3.0-rc.4、
+cordis 4.2.1、schemastery 3.20.1、pi-ai 1.9.0、react/react-dom 19.3.1 与对应类型；
+`dependencies` 的 schemastery 与 override 一致。保留既有宽 peer 范围作为 legacy 声明，
+但主测试面与文档基线明确为 0.3.0-rc.4。
+- **CI 改序与补真实契约**：`typecheck → build → test`，构建产物守卫（plugin-id）不再在干净
+checkout 中跳过；测试前安装 pi-ai modern fixture；Node 升到 24.22.3。`dsh-line` 测试补
+rc.2/rc.3/rc.4 与 devDeps 版本断言；宿主失败分类器夹具从本机 0.3.0-rc.4 重新提取。
+- **测试稳定性**：vitest 限制 `maxWorkers` 并提高超时（应多 worktree / 低配 runner 的并发争用）；
+live 测试改用显式 `QODER_LIVE_DSH_HOME` / `QODER_LIVE_PAT_*`，`QODER_LIVE_TESTS=1` 却无凭据时
+直接失败而非静默空跑通过。
+- **发布校验闭环**：新增 tag 触发的 release workflow、`verify-packed.mjs`（tarball 清单与字节
+校验）、`verify-release-tag.mjs`（tag / package version / HEAD 一致）、`pack:local` 输出
+`.tgz.sha256`；`verify:installed` 改为逐文件 SHA-256 校验并报告缺失/多余文件。
+
+### 账号池与核心
+
+- **换号/实时探针按当前请求模型判定**：`failoverAccount(triedIds, modelKey)`、
+`isAccountExcluded(accountId, modelKey)`、`onServingFailure(..., modelKey)` 贯通 shim → 宿主；
+`nextFailoverCredential` 不再用 `poolTargetOf(...).modelId`（测试目标，常为免费模型）代替
+当前请求模型；旧的无 `modelId` 探针仍按全模型兼容。新增真实请求链路回归。
+- **统一三处选号并持久化积分快照**：`pickPoolAccount` / `pickPoolAccountId` 共用同一选择函数，
+`nextFailoverCredential`、`accountCreditsOf`、`buildPoolView` 使用同一份新鲜快照；池文档新增
+`creditSnapshot`（仅账号 id 与数值，无凭据/账号名/上游文本）。池开启时每 `max(5 分钟, pollMinutes)`
+后台合流刷新并落盘，启动恢复，UI 关闭也能按积分策略排序；快照读取有 in-flight 合流。
+- **导出收紧（P2）**：`POST /transfer?action=export` 现在强制显式 `accountIds`，不再有
+“缺省即整库导出”的兼容分支；所有 web 路由注册显式声明 `auth: 'required'`。
+- **凭据恢复探测不再把 undefined 当可用**：`fetchUsage` 的超时/5xx/网络失败返回 undefined 时，
+`createAccountUsabilityProbe` 不再把候选账号标成“已验证可切换”；补 undefined / timeout 用例。
+
+### 客户端体验与无障碍
+
+- **Composer 页头拆分**：免费「重读余额」（只读 `/usage` + `/account-credits`，不消耗积分）与
+显式「重测账号」（真实探测，常驻显示目标模型、账号数、成本；付费/未知价模型或放大 probe 时先确认；
+自动免费模型且默认 probe 时直接执行并注明不扣费）。
+- **首次配置与错误态可恢复**：零凭据首屏显示三步接入引导替代活动区报错，添加 PAT 入口可见；
+用户未手选 tab 时自动落到有数据的区域；usage 读取失败保留上次成功文档、账号池/模型/诊断与
+重试按钮（首次失败也显示脱敏诊断 + 重试）；Composer 增加加载中 / 失败可重试 / 真无账号三态。
+- **无障碍关键路径**：账号池两个开关绑定可见名称并加 focus-visible；两套 tablist 支持
+roving tabindex + ←/→/Home/End；AddAccount / AccountTransfer 弹窗打开聚焦、Tab 循环、Esc 关闭并归还
+焦点；输入框有真正 label；逐模型控件 aria-label 带模型名；隐藏 file input 移出 Tab 序；
+关键触控目标 ≥24px、10px 小字升到 11px。
+
+### CLI 诊断
+
+- **只报 CLI 可见凭据**：doctor/status 的 JSON 加 `credentialScope: "cli-env-vault"`、`ok`、
+`patSource`、`issues`、`deviceRisk`；文档明确设置页 PAT 对 CLI 不可见。
+- **不再吞积分错误、不再空挂 exit 0**：`status` 的 usage 失败写入 `creditsError`；无 CLI 可见 PAT、
+积分读取失败或 doctor health 失败返回退出码 1，参数错仍为 2；`--region` 对 doctor/status 生效；
+doctor 检查设备风控组件是否存在（不读取/打印设备身份）；家目录路径缩成 `~`。
+
+### 验证
+
+- 主线程合并后（装好 pi-ai modern fixture）`pnpm run check` 通过：**1705 passed / 14 skipped**
+（75 passed 文件 / 1 skipped 文件），typecheck、build、privacy 与 docs 守卫通过。
+- 发布脚本本机验证：`verify-packed.mjs`、`verify-release-tag.mjs`、`pack:local` 的 tarball/校验和
+均通过；`fixture:pi-ai-modern` 的 5 条 modern 契约通过。
+
+### 未完成（如实记录）
+
+- **P1-8** 用量/成本账本与临期/低余额预警（新功能，未做）。
+- **P1-9 其余部分**：宿主级批量测试/签到单飞与取消、写盘失败透传/可见，未做；本轮只做了
+凭据恢复探测修复。
+- **P1-10** 签到活动卡一键领取 / 国际版设备风控前置状态，未做。
+- **P1-13 余项**：legacy pi-ai 0.85 fixture 仍缺，4 条 legacy outgoing-body 用例仍跳过；
+macOS CI runner 未加。
+- **P2-14** 模型目录搜索/筛选/批量启用、**P2-15** 模型级配额耗尽 fallback 链、
+**P2-16** 请求预算/隐藏 ticker 优化、**P2-17** 同名账号消歧/改名，均未做。
+- 旧截图已移除占位，尚未用假数据重拍；真实上游 live 测试未运行（无凭据）。
+
 ## 1.29.1 — 2026-12-16
 
 > **多轮审查后的修复与合并缺口补齐。** 两轮独立审查确认：1.29.0 的积分口径与大部分
