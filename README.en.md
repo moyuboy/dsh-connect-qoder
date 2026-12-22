@@ -423,7 +423,7 @@ The host moved to `0.2.2-rc.5` (across rc.4 and rc.5). **No runtime code changed
 - The PAT is stored in the local plugin configuration (or an environment variable). It is sent as the request body only to Qoder's official jobToken exchange endpoints (gateway / open platform; the one time it leaves the plugin process, and only to Qoder), after which external calls use cosy session tokens (jobToken) plus machine-fingerprint headers. Apart from an explicit user export, the PAT does not reach pi-ai, the page or session logs.
 - The local shim is a random-port loopback service with an in-process secret, verifying Host / Origin / Content-Type, with a 64 MB request-body cap.
 - The plugin only reads PATs you explicitly provide; it **never reads or modifies** Qoder desktop sign-in/credential files.
-- Diagnostic output redacts token-like strings but is **not fully redacted**: `doctor` / `status` can show paths, device identifiers or balances, and the card's diagnostics panel shows the serving account name, raw error text and credit readings. Check and mask them before sharing; do not paste the whole output into an issue.
+- The card's diagnostics panel is redacted by default (the account name keeps only its first character; tokens, emails and home paths are hidden) and offers a **Copy redacted diagnostics** button. `doctor` / `status` can still show paths, device identifiers or balances, so review them before sharing; do not paste an unredacted dump into an issue.
 - **Account-transfer exports contain plaintext PATs** (`access_token`), equivalent to the account key; keep them in a trusted place only, do not share or commit them, and delete them when done.
 
 ## Market listing and presentation
