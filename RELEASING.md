@@ -1,39 +1,40 @@
 # 发布流程（Release Flow）
 
-> **本仓库是 moyuboy 的私有衍生版，不发布到 npm。** 它的「发布」只有一条路：
-> `pnpm run pack:local` 产出 `dist/*.tgz` → `plugin_manager` 的 `install_bundle`（`file:`）
-> → `pnpm run verify:installed`。需要给别人时，把 tarball 附到 GitHub Release 即可。
+> **本仓库发布到公共 npm registry，包名 `@moyuboy/dsh-connect-qoder`**。发版只从
+> `v<version>` tag 触发的 `.github/workflows/release.yml` 执行：校验 tag → `pnpm run check`
+> → `pnpm pack` → `verify-packed` → **npm Trusted Publishing（GitHub OIDC）发布已验证的
+> `dist/*.tgz`** → 上传 GitHub Release 附件（tarball + SHA256SUMS）。
 >
-> 下面关于 `npm publish` 的步骤是**上游流程的存档**，仅在本仓库将来改了自己的 scope
-> 并决定公开发布时才适用；在那之前，凡是提到 `dmh2002` scope 的命令都**不要执行**。
+> npm 首次发布需维护者在本机完成一次 `npm login`（或提供发布 token），随后在 npmjs.com
+> 为该包配置 GitHub Trusted Publisher：Owner `moyuboy`、Repository `dsh-connect-qoder`、
+> Workflow `release.yml`。配置之后每次 tag 发布自动进行，无需长期 NPM_TOKEN。
+> 本地 `file:` tarball 仅用于开发验证，不参与 DSH 的自动更新。
 
 > 本文档是 `dsh-connect-qoder` 的**唯一权威发布流程**。发布前请通读一遍。
->
-> 🤖 **由 AI 助手代跑发布时，请先读 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md)**：
-> 其中 §1 记着一条硬规矩 —— **`npm login` 与 `npm publish` 交给用户在自己的交互式终端执行，
-> AI 不要代跑**。0.4.3 发布当天 AI 试了 4 次全部失败（含用 `script` 伪造 pty），原因是 npm 的
-> 2FA 授权窗口**只有约 5 分钟**，人工往返转述链接赶不上；用户在自己终端跑的那一次 **49 秒**完成。
-> 该文档还记着发布状态的三态判别、`prepack` 会重新构建、以及核验产物的实操坑。
-## 本仓库实际发布清单（本地 tarball）
+> `docs/RELEASE_EXPERIENCE.md` 中关于 npm 2FA、暂存待批准、发布时间线的记录属于上游历史，
+> 本仓库的发布由 tag 工作流与 Trusted Publisher 完成。
 
-本仓库不发布 npm。每次发版的真实步骤：
+## 本仓库实际发布清单（npm + GitHub Release）
+
+每次发版的真实步骤：
 
 1. `pnpm install` + `pnpm run check` 全绿。
 2. 按下方「隐私审查」一节的清单核对本次 diff，并由维护者之外的人复核。
-3. 改版本号与 `CHANGELOG.md`（仅当版本升级），`pnpm run pack:local` 产出 `dist/dsh-connect-qoder-<version>-<timestamp>.tgz`。
-4. 用 DSH `plugin_manager` 的 `install_bundle`，target 填 `file:<tarball 绝对路径>`；安装后 `pnpm run verify:installed`。
-5. 需要分享时把 tarball 附到 GitHub Release；不要 `npm publish`。
-6. commit + tag + push；CI 通过后再宣布发布。
+3. 改版本号与 `CHANGELOG.md`（仅当版本升级），本地 `pnpm run pack:local` 产出 `dist/*.tgz` 并 `node scripts/verify-packed.mjs` 自检。
+4. 本地开发安装用 `plugin_manager` 的 `install_bundle`（`file:` tarball），或从 npm 安装已发布版本，再用 `pnpm run verify:installed` 对照仓库构建。
+5. commit + `git tag v<version>` + push tag。`release.yml` 会跑检查、打包、npm 发布并上传 GitHub Release；之后在 npm 页面核对 `@moyuboy/dsh-connect-qoder@<version>` 已上架。
+6. 首次发布前在 npmjs.com 配置 Trusted Publisher（见文首）；之后 `v*` tag 自动发布。
 
-> **下面从「前置条件」开始的 npm 登录、npm publish、GitHub Release 创建等步骤是上游 npm 流程的存档。** 本仓库当前不执行其中的 `npm` 命令；通用审查（隐私审查、检查、溯源、宿主范围）仍然适用。
+> 新版用户从 npm registry 安装 `@moyuboy/dsh-connect-qoder`；DSH 刷新插件页发现新版本后
+> 点更新。下文提到的 `dmh2002` 是上游包名，相关命令仅作历史参考，不要用于本仓库发布。
 
 ## 前置条件
 
-- npm 已登录：`npm whoami` 应显示 `dmh2002`（若报 `need auth`，先 `npm login`）。**发布前务必重新敲一次**：token 会在后台被作废，1.3.0 发布前它就已是 401，而 1.2.1 七小时前还用同一枚发成功（见 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md) §9.1）。
+- npm 发布由 GitHub Actions 的 OIDC 短期凭据完成；首次引导时维护者需在本机 `npm login` 并发布首个版本、配置 Trusted Publisher。之后不需要长期 NPM_TOKEN。
 - 账号若开启 2FA（两步验证）：`npm publish` 时需**在浏览器确认一步**（见第 7 步）。**这一步请在
   自己的交互式终端里做**，理由见 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md) §1。
 - GitHub 仓库：`https://github.com/moyuboy/dsh-connect-qoder`（私有，默认分支 `main`）。
-- `gh` 已登录且带 `repo` 权限：`gh auth status` 应显示 `Logged in to github.com account dingminhua`、scope 含 `repo`（第 9 步要用）。
+- `gh` 已登录且带 `repo` 权限（发布 GitHub Release 用）；`gh auth status` 的账号应为 `moyuboy`。
 
 ## 每次发布的完整步骤
 

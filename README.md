@@ -24,9 +24,9 @@
 > 上游：[dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder)（MIT，`Copyright (c) 2026 LaoDing`），作者已停止更新。本仓库自 2026-12 起由 [moyuboy](https://github.com/moyuboy) 作为**私有衍生版**维护，改动集中在两件事：
 >
 > 1. **适配 DeepSeek Harness 0.3.0-rc.1**：`engines.dsh` 与 dsh-* peer 加 `>=0.3.0-rc.1 <0.4.0-0` 一线、移除 0.3.0 已不存在的 `@deepseek-ai/dsh-client-ui-settings-plugins`、补齐图片预算字段（`requestImageBudgetCount` 必填、`requestImageMaxBytes` → `maxImageBytes`）、react peer 放宽到 18/19。
-> 2. **本地安装链路**：`pack:local` 打 tarball + `install_bundle file:` 安装 + `verify:installed` 校验，避免被按 npm spec 静默回退到上游旧版。
+> 2. **npm 发布与可更新安装**：以 `@moyuboy/dsh-connect-qoder` 发布到 npm registry，DSH 插件管理器刷新即可发现新版本并更新；开发时仍可用 `pack:local` + `install_bundle file:` + `verify:installed` 校验本地构建。
 >
-> 包名仍是上游的 `@dmh2002/dsh-connect-qoder`（本仓库不发布到 npm，包名只影响安装与配置标识，不改动它可让已有配置与数据继续生效）。许可证与上游版权声明保持不变，见 [LICENSE](LICENSE) 末尾的修改声明。上游同步方式见文末「上游同步」。
+> npm 包名是 `@moyuboy/dsh-connect-qoder`，与上游的 `@dmh2002/dsh-connect-qoder` 是不同包，不会互相覆盖。插件在 DSH 内的配置标识仍是**不带作用域**的 entry id `dsh-connect-qoder`，所以切换包名后已有配置、账号库与账户池数据继续生效。许可证与上游版权声明保持不变，见 [LICENSE](LICENSE) 末尾的修改声明。上游同步方式见文末「上游同步」。
 
 > Qoder 官方不提供 OpenAI 兼容端点（其官方 SDK 只是 agent 启动器），因此本插件直连 Qoder 的 cosy 网关，实现了协议的最小客户端，无需在 Qoder 桌面端登录——只需一个 PAT（Personal Access Token）。
 
@@ -84,25 +84,15 @@ DSH PiAiAdapter（每个 provider 一套）
 
 ## 安装
 
-> **本仓库是 moyuboy 的私有衍生版，不发布到 npm。** 公开 npm 上的 `@dmh2002/dsh-connect-qoder` 是上游旧包（latest 1.27.1），不含本仓库的修复，且其 peer 范围不覆盖 DSH 0.3.0；不要从 npm 或插件市场安装。唯一支持的路径是本地 tarball。
+> **本仓库的发布包是 npm 上的 `@moyuboy/dsh-connect-qoder`。** 本包与上游旧包 `@dmh2002/dsh-connect-qoder`（latest 1.27.1）不同：上游旧包不含本仓库的修复，且其 peer 范围不覆盖 DSH 0.3.0，不要安装上游旧包。运行基线：DSH `>=0.3.0-rc.1 <0.4.0-0`（实测 0.3.0-rc.4），Node.js `>=24.22.3`（DSH 桌面端自带运行时满足）。
 
-### 从本地 tarball 安装（推荐）
+### 从 npm 安装（推荐）
 
-```bash
-git clone https://github.com/moyuboy/dsh-connect-qoder.git
-cd dsh-connect-qoder
-pnpm install
-pnpm run check
-pnpm run pack:local   # 构建并输出 dist/dsh-connect-qoder-<version>-<stamp>.tgz
-```
+在 DSH 的「插件」页添加插件，安装 spec 填 `@moyuboy/dsh-connect-qoder`（或固定版本 `@moyuboy/dsh-connect-qoder@1.30.1`）。也可以让插件管理器执行 `install_bundle`，target 填同一个 spec；底层走 profile 的 pnpm，从 npm registry 安装。npm 包页：<https://www.npmjs.com/package/@moyuboy/dsh-connect-qoder>。
 
-在 DSH 的插件管理器里用 `file:` spec 安装脚本打印的 tarball（`install_bundle`，`target: file:<...>.tgz`），然后**重启该 profile 的 DSH 进程**。安装后在仓库目录运行：
+### 更新
 
-```bash
-pnpm run verify:installed
-```
-
-看到 `✓ desktop 里是 ... 与本仓库 ... 一致` 才算装对。需要给别人时，把 `pnpm run pack:local` 生成的 tarball 附到 GitHub Release；**不要 `npm publish`**。完整清单见 [`RELEASING.md`](RELEASING.md)。
+发布新版本时向 npm 发布 `@moyuboy/dsh-connect-qoder` 的新 semver 版本（见 [RELEASING.md](RELEASING.md)）。DSH 刷新插件页看到新版本后可点更新，由插件管理器把 profile 依赖替换成新版本；DSH 不会后台静默升级。自动更新只对 npm registry 来源生效——本地 tarball / `link:` 来源不会被 DSH 识别为可更新。`.github/workflows/release.yml` 在 `v*` tag 推送时完成校验、打包、GitHub Release 上传与 npm 发布。
 
 > **`dsh` 命令报 `Cannot find module .../DSH NEXT.app/...`？** 那是宿主换代留下的旧 shim：宿主 app 目录名已从 `DSH NEXT.app` 变为 `DeepSeek Harness.app`，而 `~/.local/bin/dsh` 仍指向被移除的旧路径。把 shim 改指新宿主自带的 CLI 入口即可：
 >
@@ -112,23 +102,23 @@ pnpm run verify:installed
 >
 > 新入口内部以 `ELECTRON_RUN_AS_NODE` 运行 `app.asar` 里的 `dsh/lib/bin.js`，profile 仍由 `--profile` 决定。
 
-> 包名带 `@dmh2002/` 作用域。插件在 DSH 内的**配置标识不带作用域**——设置命名空间、`/plugins/dsh-connect-qoder/…` 路由与命令行程序名都仍是 `dsh-connect-qoder`，所以 0.2.0 之前装过的用户升级后配置照旧生效，不用重填 PAT。设置页的寻址也不再依赖包名：它是 `settings.section`，键是**不带作用域**的 entry id。但**浏览器 bundle 的模块 id、模型选择器标签与「设置」按钮退回插件市场时用的包名**仍按带作用域的包名建，这几处由构建期从 `package.json` 注入，改包名不会漏下它们。
+> 包名带 `@moyuboy/` 作用域。插件在 DSH 内的**配置标识不带作用域**——设置命名空间、`/plugins/dsh-connect-qoder/…` 路由与命令行程序名都仍是 `dsh-connect-qoder`，所以此前装过上游包或本地 tarball 的用户升级到本包后配置照旧生效，不用重填 PAT。设置页的寻址也不再依赖包名：它是 `settings.section`，键是**不带作用域**的 entry id。但**浏览器 bundle 的模块 id、模型选择器标签与「设置」按钮退回插件市场时用的包名**仍按带作用域的包名建，这几处由构建期从 `package.json` 注入，改包名不会漏下它们。
 
-### 从源码构建（开发）
+### 从源码构建 / 本地 tarball（开发）
 
 ```bash
 git clone https://github.com/moyuboy/dsh-connect-qoder.git
 cd dsh-connect-qoder
 pnpm install
 pnpm run check        # typecheck + test + build 全绿后再打包
-pnpm run pack:local   # 生成 tarball；改码后重新打包，再用上面的 file: 路径覆盖安装
+pnpm run pack:local   # 生成 tarball；改码后重新打包，再用 file: spec 覆盖安装
 ```
 
-> **不要用 `dsh plugin add <仓库目录>` / `link:` 安装。** 目录会被装成 `link:`，而本插件的 peer 依赖（`@deepseek-ai/dsh-llm` 等）必须由 profile 解析；link 后 Node 会从仓库自己的 `node_modules` 取到另一份宿主包，激活可能直接失败。改码后请重新 `pnpm run pack:local`，再按上面的 tarball 路径安装。
+在 DSH 的插件管理器里对 `pnpm run pack:local` 打印的 tarball 使用 `install_bundle`，`target` 填 `file:<...>.tgz`；这是开发时验证构建产物用的路径，不会进入 DSH 的自动更新。**不要用 `dsh plugin add <仓库目录>` / `link:` 安装**：目录会被装成 `link:`，而本插件的 peer 依赖（`@deepseek-ai/dsh-llm` 等）必须由 profile 解析；link 后 Node 会从仓库自己的 `node_modules` 取到另一份宿主包，激活可能直接失败。改码后请重新 `pnpm run pack:local`，再安装新的 tarball。
 
 ### 验证安装
 
-- 在仓库目录跑 `pnpm run verify:installed`，确认 profile 中的版本与本仓库一致、来源是 `file:` tarball。
+- 在仓库目录跑 `pnpm run verify:installed`（先 `pnpm run build`），确认 profile 中的包名/版本与本仓库一致、`lib/` 逐文件 SHA-256 一致；来源可以是 npm registry 或开发用 `file:` tarball。
 - 打开「设置」（侧边栏那颗齿轮，或 `Cmd/Ctrl + ,`）→ 左侧导航最下方的 **Qoder** → 应看到配置页（国内版 / 国际版两个 tab）。
 - 在该 profile 目录里 `pnpm exec dsh-connect-qoder doctor` 应输出两个区域的 PAT 状态与指纹派生。
 - 配置 PAT 后，「从 Qoder 刷新」应拉出该区域的真实模型清单；模型选择器出现 `Qoder` / `Qoder Global` 两个分组。
@@ -326,7 +316,7 @@ pnpm exec dsh-connect-qoder doctor --json        # 机器可读输出（含 patS
 **真实上游 live 测试**（可选、手动）：设 `QODER_LIVE_TESTS=1` 时，用 `QODER_LIVE_DSH_HOME` 指向真实 DSH home，或直接提供 `QODER_LIVE_PAT_CN` / `QODER_LIVE_PAT_GLOBAL`；只开开关而不给凭据会**失败**，不会空跑通过。默认 `pnpm test` 不需要这些变量。
 
 > **两条实测过的注意事项**：
-> 1. **别用 `node node_modules/dsh-connect-qoder/lib/bin.js` 这种裸路径**——0.3.0 起包名带作用域，软链在 `node_modules/@dmh2002/dsh-connect-qoder`，写旧路径只会得到 `MODULE_NOT_FOUND`（缺的是**入口文件**，不是 peer）。
+> 1. **别用 `node node_modules/dsh-connect-qoder/lib/bin.js` 这种裸路径**——0.3.0 起包名带作用域，软链在 `node_modules/@moyuboy/dsh-connect-qoder`，写旧路径只会得到 `MODULE_NOT_FOUND`（缺的是**入口文件**，不是 peer）。
 > 2. CLI 依赖宿主提供的 peer 包（`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`）。本机实测：pnpm 会随包把它们装进 profile 的依赖树，`pnpm exec` 与本地 tarball 都能跑通。但这**取决于 pnpm 版本与 `auto-install-peers` 配置**——如果在你机器上报 `Cannot find package '@deepseek-ai/dsh-atomic-write'`，那是这一层没装上；设置页与 provider **不受影响**（它们在宿主进程内，宿主自己解析这些名字）。同族 workbuddy 的 issue #47 是同一个形状，其修复方案（宿主优先、按需回落自带实现）适用于本项目，尚未移植。
 
 ## 平台支持

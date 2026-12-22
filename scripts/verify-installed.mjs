@@ -7,16 +7,16 @@
  * 旧版拉了回来，出站脱敏（`scrubOutgoingBody`）与 QBot 过滤从磁盘消失，症状要等到
  * 下一个请求才暴露。所以给一条能在 0.3 秒里回答「现在磁盘上是不是我改的那份」的命令。
  *
- * 现在 profile 有两种合法装法，脚本都认：
+ * 现在 profile 的合法装法，脚本都认：
  *
- * - **本地 tarball 模式（推荐，spec 形如 `file:D:/…/xxx-1.27.5-<时间戳>.tgz`）**：
- *   由 `pnpm run pack:local` 打包、`plugin_manager install_bundle` 安装。判据是
- *   「装的版本 = 仓库版本」+「lib 文件名集合一致」+「逐文件 SHA-256 一致」+
- *   「实现标记在场」。哈希是 1.30.0 补上的：只比文件名与 marker 时，同名文件
- *   被换掉（仍有 marker）也能过。
- * - **覆盖模式（spec 是精确 npm 版本，如 `"1.27.1"`）**：由 `pnpm run install:local`
- *   把 `lib/` 覆盖进去，包内 `.local-build.json` 记着构建版本。判据多一条：
- *   磁盘 version 必须等于 spec（不等的下一刻，管理器就会按 spec 重装，本地改动静默消失）。
+ * - **npm registry 模式（主路径，spec 形如 `^1.30.1` 或精确 `1.30.1`）**：由 DSH
+ *   插件管理器从 `@moyuboy/dsh-connect-qoder` 安装。DSH 的自动更新只认这种来源或
+ *   固定在 commit 上的 Git 安装。
+ * - **本地 tarball 模式（开发，spec 形如 `file:D:/…/xxx-1.30.1-<时间戳>.tgz`）**：
+ *   由 `pnpm run pack:local` 打包、`plugin_manager install_bundle` 安装。两种方式的
+ *   判据都是「装的包名/版本 = 仓库」+「lib 文件名集合一致」+「逐文件 SHA-256 一致」+
+ *   「实现标记在场」。哈希是 1.30.0 补上的：只比文件名与 marker 时，同名文件被换掉
+ *   （仍有 marker）也能过。
  *
  * 用法：
  *   node scripts/verify-installed.mjs                 # 默认 profile=desktop
@@ -32,11 +32,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 
-import { exactVersionOf, versionDrift } from './local-install-plan.mjs'
-
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
-const PKG_NAME = '@dmh2002/dsh-connect-qoder'
+const PKG_NAME = '@moyuboy/dsh-connect-qoder'
 
 const argv = process.argv.slice(2)
 const profileArgIndex = argv.indexOf('--profile')
@@ -91,7 +89,7 @@ try {
   process.exit(1)
 }
 
-// 装法先分清：file: spec = 本地 tarball；精确 npm 版本 = 覆盖模式。
+// 装法先分清：file: spec = 本地 tarball；其余以仓库版本为基准核对。
 const profileRoot = dirname(dirname(dirname(target)))
 let declaredSpec
 try {
@@ -103,29 +101,14 @@ try {
 const localSpec = typeof declaredSpec === 'string' && declaredSpec.startsWith('file:')
 
 const problems = []
-if (localSpec) {
-  if (installedManifest.version !== repoManifest.version) {
-    problems.push(`装的版本 ${installedManifest.version ?? '(无)'} ≠ 仓库 ${repoManifest.version}：重新跑 pnpm run pack:local 并安装新 tarball`)
-  }
-} else {
-  // 覆盖模式：磁盘 version 必须等于 profile 的精确 spec，否则管理器下一次 install 会重装。
-  const drift = versionDrift(declaredSpec, installedManifest.version)
-  if (drift !== null) {
-    problems.push(
-      `磁盘 version ${drift.diskVersion ?? '(无)'} ≠ profile 声明的 spec ${drift.declaredSpec}：管理器下一次 install 会按 spec 重装，本地改动会消失`,
-    )
-  }
-  let buildInfo = null
-  try {
-    buildInfo = JSON.parse(await readFile(join(target, '.local-build.json'), 'utf8'))
-  } catch {
-    // 没有这个文件 = 装着的是 npm 原件（或旧脚本装的副本），下面报出来。
-  }
-  if (buildInfo === null) {
-    problems.push('包内没有 .local-build.json：装着的是 npm 原件或旧脚本装的副本，不是本仓库这次构建')
-  } else if (buildInfo.buildVersion !== repoManifest.version) {
-    problems.push(`构建版本不一致：仓库 ${repoManifest.version} ≠ 装进去的 ${buildInfo.buildVersion}`)
-  }
+if (installedManifest.name !== repoManifest.name) {
+  problems.push(`装的包名 ${installedManifest.name ?? '(无)'} ≠ 仓库 ${repoManifest.name}`)
+}
+if (installedManifest.version !== repoManifest.version) {
+  problems.push(
+    `装的版本 ${installedManifest.version ?? '(无)'} ≠ 仓库 ${repoManifest.version}：` +
+    (localSpec ? '重新跑 pnpm run pack:local 并安装新 tarball' : '等 DSH 更新到该版本，或先发布并更新到本仓库版本'),
+  )
 }
 
 const missing = repoNames.filter((file) => !installedNames.includes(file))
@@ -176,11 +159,13 @@ if (markerHits.length === 0) {
 if (problems.length > 0) {
   console.error(`✗ ${profile} 里的插件不是本仓库的构建产物：`)
   for (const problem of problems) console.error(`  - ${problem}`)
-  console.error('处理：本地 tarball 模式先 `pnpm run pack:local` 再装新的 tarball；覆盖模式先 `pnpm run build` 再 `pnpm run install:local`；随后**重启 DSH**（进程里是启动时读入的模块）。')
+  console.error('处理：本地 tarball 模式先 `pnpm run pack:local` 再装新的 tarball；registry 模式用 DSH 的更新入口升级到对应版本；随后确认 DSH 已加载新版本。')
   process.exit(1)
 }
 
-const source = localSpec ? `来源 file:（本地 tarball，${declaredSpec.replace(/^file:/, '')}）` : `来源 npm（spec ${exactVersionOf(declaredSpec) ?? '(范围)'}，覆盖安装）`
+const source = localSpec
+  ? `来源 file:（本地 tarball，${declaredSpec.replace(/^file:/, '')}）`
+  : `来源 registry（spec ${typeof declaredSpec === 'string' ? declaredSpec : '(未知)'}）`
 console.log(
   `✓ ${profile} 里是 ${installedManifest.name}@${installedManifest.version}，与本仓库 ${repoManifest.version} 一致；${source}；逐文件 SHA-256 ${hashMatches}/${repoNames.length} 一致；标记 ${marker} 命中 ${markerHits.length} 个产物文件。`,
 )

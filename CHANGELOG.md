@@ -2,6 +2,29 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.30.1 — 2026-12-23
+
+### 发布与更新
+
+- **发布包改名并上架公共 npm registry**：包名由 `@dmh2002/dsh-connect-qoder` 改为
+  **`@moyuboy/dsh-connect-qoder`**（`publishConfig.access: public`）。上游的
+  `@dmh2002/dsh-connect-qoder` 是另一个包（latest 1.27.1），不会与本包互相覆盖。
+- **插件标识保持不变**：entry id / 设置命名空间 / `/plugins/dsh-connect-qoder/…` 路由
+  / CLI 程序名仍是不带作用域的 `dsh-connect-qoder`；`cordis.patch.yml` 只改了模块
+  `name`。已有配置、凭据库、账户池与签到数据继续生效。
+- **DSH 刷新即可发现更新**：从 npm registry 安装后，`listBundles` 会标出
+  `update: 'registry'`，DSH 刷新插件页可查询新版本并由 `updateBundle` 更新；此前
+  的 `file:` 本地 tarball / `link:` 来源不被 DSH 的更新机制识别。DSH 仍需显式点击
+  更新，不会后台静默升级。
+- **Release workflow 增加 npm 发布**：`.github/workflows/release.yml` 在 `v*` tag 上
+  依次校验 tag、运行 `pnpm run check`、打包校验、以 npm Trusted Publishing（GitHub
+  OIDC，`id-token: write`，无需长期 NPM_TOKEN）发布已验证的 `dist/*.tgz`，并保留
+  GitHub Release 的 tarball 与 SHA256SUMS 附件。
+- **安装文档与校验脚本同步**：README 双语把 npm 安装列为推荐路径、保留本地 tarball
+  作为开发路径；`scripts/verify-installed.mjs` 支持 registry 安装，按包名/版本与
+  逐文件 SHA-256 对照仓库构建；`install-local` / `style-injector` / `settings-rebind`
+  的包名引用与 README 守卫测试同步更新。
+
 ## 1.30.0 — 2026-12-22
 
 > **按 2026-12-22 的六视角评审报告落地：P0 五项全部完成，并完成若干 P1 / P2。**

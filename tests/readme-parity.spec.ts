@@ -121,12 +121,14 @@ describe('issue #31 / #32：两份 README 都要解释这两处语义', () => {
 // 1.19.2。把关键结论钉住，避免下次版本升级又把它们改回去。
 // ==========================================================================
 describe('README 与当前发布事实一致', () => {
-  it('安装主路径是本地 tarball，不再推荐 npm 包或 link: 安装', () => {
+  it('安装主路径是 npm registry 的 @moyuboy/dsh-connect-qoder，并保留开发用本地 tarball 校验路径', () => {
     for (const [name, doc] of [['zh', zh], ['en', en]] as const) {
-      expect(doc, `${name} 缺本地 tarball 主路径`).toContain('pack:local')
+      expect(doc, `${name} 缺 npm 安装的包名`).toContain('@moyuboy/dsh-connect-qoder')
+      expect(doc, `${name} 缺 npm 包页`).toContain('https://www.npmjs.com/package/@moyuboy/dsh-connect-qoder')
+      expect(doc, `${name} 缺刷新更新说明`).toMatch(/刷新.*(更新|升级)|refresh.*(update|upgrade)/iu)
+      expect(doc, `${name} 缺开发用本地 tarball 路径`).toContain('pack:local')
       expect(doc, `${name} 缺 verify:installed`).toContain('verify:installed')
-      expect(doc, `${name} 仍把 npm 安装标为推荐`).not.toMatch(/从发布包安装（推荐）|From a published package \(recommended\)/)
-      expect(doc, `${name} 仍含 npm add 命令`).not.toContain('dsh plugin --profile desktop add @dmh2002/dsh-connect-qoder')
+      expect(doc, `${name} 仍称不发布到 npm`).not.toMatch(/不发布到 npm|private fork and is not published to npm/)
     }
   })
 

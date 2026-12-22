@@ -1,8 +1,8 @@
 {
-  "name": "@dmh2002/dsh-connect-qoder",
-  "displayName": "DSH Connect Qoder · 本地构建",
+  "name": "@moyuboy/dsh-connect-qoder",
+  "displayName": "DSH Connect Qoder · moyuboy 维护版",
   "description": "把 Qoder（通义灵码国内版 / 国际版）接入 DeepSeek Harness：PAT 多账号池、每日签到、积分读数与模型管理。",
-  "version": "1.30.0",
+  "version": "1.30.1",
   "author": {
     "name": "moyuboy",
     "url": "https://github.com/moyuboy"
@@ -27,7 +27,8 @@
   ],
   "type": "module",
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "engines": {
     "node": ">=24.22.3",

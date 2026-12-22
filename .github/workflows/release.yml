@@ -7,6 +7,9 @@ on:
 
 permissions:
   contents: write
+  # npm Trusted Publishing exchanges this GitHub Actions OIDC token for a
+  # short-lived npm credential; no long-lived NPM_TOKEN is stored in secrets.
+  id-token: write
 
 jobs:
   release:
@@ -48,6 +51,13 @@ jobs:
           node scripts/verify-packed.mjs
           cd dist
           sha256sum *.tgz > SHA256SUMS
+
+      - name: Publish to npm
+        # Requires an npm Trusted Publisher for @moyuboy/dsh-connect-qoder
+        # pointing at this repository and this workflow file. npm authenticates
+        # the runner through OIDC and attests provenance; the published tarball
+        # is the one just verified above.
+        run: npm publish dist/*.tgz --access public --provenance
 
       - name: Publish GitHub Release
         env:

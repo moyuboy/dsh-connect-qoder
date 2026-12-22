@@ -56,8 +56,10 @@
 
 ## 四、发布
 
-本仓库是 moyuboy 的私有衍生版，**不发布到 npm**。当前唯一的发布路径见 [`RELEASING.md`](RELEASING.md)：
+本仓库由 moyuboy 维护，发布到公共 npm 的包名是 **`@moyuboy/dsh-connect-qoder`**（与上游
+`@dmh2002/dsh-connect-qoder` 是两个包；entry id 仍是 `dsh-connect-qoder`）。用户从 npm
+registry 安装后，DSH 插件管理器刷新即可发现并安装新版本；本地 `file:` tarball 仅作开发验证。
 
-1. `pnpm run check` 全绿后 `pnpm run pack:local` 打出 `dist/*.tgz`，用 `plugin_manager` 的 `install_bundle` 以 `file:` spec 安装，再跑 `pnpm run verify:installed`；需要给别人时把 tarball 附到 GitHub Release。
+1. `pnpm run check` 全绿、`pnpm run verify:release-tag` 通过后，推送 `v<version>` tag；`.github/workflows/release.yml` 负责 `pnpm pack`、校验 tarball、发布到 npm（Trusted Publishing）并上传 GitHub Release 附件。首次发布前须在 npmjs.com 为包配置 GitHub Trusted Publisher（仓库 `moyuboy/dsh-connect-qoder`，workflow `release.yml`）；首次手工 `npm publish` 需要维护者先在自己终端完成 npm 登录或提供 NPM token，AI 不代填密码/验证码。
 2. **发布前必须有人（或一次独立的代理审查）把「本次 diff 里有没有私货」过一遍**，并按 `RELEASING.md` 的隐私清单核对；核验 `npm pack --dry-run` 的清单里没有 `tests/`、`scripts/`、`docs/audit/`。
-3. 版本号、CHANGELOG、commit、tag、push 仍由维护者（或按授权代跑的 AI）负责；**不要执行 `npm publish`**，上游的 npm 流程仅存档在 `RELEASING.md` 后半。
+3. 版本号、CHANGELOG、commit、tag、push 由维护者（或按授权代跑的 AI）负责；发布到 npm 的只能是经过检查的构建产物（`dist/*.tgz`），且发版前必须完成隐私审查。`release.yml` 的 npm 步骤用 OIDC 短期凭据，不在仓库或 CI secret 中保存长期令牌。
