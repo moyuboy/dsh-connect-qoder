@@ -14,7 +14,7 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
-import type { QoderPoolProbe, QoderPoolProbeSource } from './account-pool.ts'
+import type { QoderPoolCredits, QoderPoolProbe, QoderPoolProbeSource } from './account-pool.ts'
 import type { QoderRegion } from './upstream.ts'
 
 /** On-disk format version; readers reject anything else. */
@@ -48,6 +48,12 @@ interface PoolDocument {
    * （今天可能已经过了），而窗口时刻本身就是上游给的一个绝对时间点。
    */
   windows?: Record<string, number>
+  /**
+   * The last numeric pool-credit snapshot used by ranking. No credential,
+   * account name, or upstream text — only account ids and the four numeric
+   * fields {@link QoderPoolCredits} defines.
+   */
+  creditSnapshot?: QoderPoolCreditSnapshot
 }
 
 /** 落盘的一批签到积分（issue #31）。 */
@@ -58,6 +64,18 @@ export interface QoderStoredCheckinBatch {
   validityDays: number
   /** 这一批的数额（`benefit.amount`），缺席 = 上游没说。 */
   amount?: number
+}
+
+/**
+ * The credential-free numeric snapshot the ranking rule consumes. Persisting
+ * it lets a restart (or a process where no settings/composer UI ever opened)
+ * rank by the same balances the last successful refresh saw.
+ */
+export interface QoderPoolCreditSnapshot {
+  /** When these readings were taken (epoch ms). */
+  atMs: number
+  /** Account id → the numeric credit view used by `rankPool`. */
+  readings: Record<string, QoderPoolCredits>
 }
 
 /** Whether a parsed value looks like a stored probe. */
@@ -94,6 +112,26 @@ function knownBatch(value: unknown): QoderStoredCheckinBatch | undefined {
   }
 }
 
+function knownPoolCredits(value: unknown): QoderPoolCredits | undefined {
+  if (!isPlainRecord(value)) return undefined
+  const total = value['total']
+  const expiringSoon = value['expiringSoon']
+  const nearestExpiryMs = value['nearestExpiryMs']
+  const planExpiresAtMs = value['planExpiresAtMs']
+  if (typeof total !== 'number' || !Number.isFinite(total)) return undefined
+  if (typeof expiringSoon !== 'number' || !Number.isFinite(expiringSoon)) return undefined
+  if (nearestExpiryMs !== undefined
+    && (typeof nearestExpiryMs !== 'number' || !Number.isFinite(nearestExpiryMs))) return undefined
+  if (planExpiresAtMs !== undefined
+    && (typeof planExpiresAtMs !== 'number' || !Number.isFinite(planExpiresAtMs))) return undefined
+  return {
+    total,
+    expiringSoon,
+    ...(nearestExpiryMs === undefined ? {} : { nearestExpiryMs }),
+    ...(planExpiresAtMs === undefined ? {} : { planExpiresAtMs }),
+  }
+}
+
 /** One region's path for measured pool facts. */
 export function qoderPoolStorePath(region: QoderRegion): string {
   return join(resolveDshHome(), `${POOL_STORE_PREFIX}.${region}.json`)
@@ -118,6 +156,8 @@ export interface QoderPoolDocument {
   credits: Record<string, QoderStoredCheckinBatch[]>
   /** 账号 id → 当日窗口结束时刻（issue #32 第三条）；缺席 = 从没拿到过。 */
   windows: Record<string, number>
+  /** 上一次供排名使用的纯数值积分快照；缺席 = 还没落过盘。 */
+  creditSnapshot?: QoderPoolCreditSnapshot
 }
 
 /**
@@ -165,7 +205,26 @@ export async function readPoolDocument(region: QoderRegion): Promise<QoderPoolDo
       windows[accountId] = atMs
     }
   }
-  return { probes, credits, windows }
+  let creditSnapshot: QoderPoolCreditSnapshot | undefined
+  if (isPlainRecord(document.creditSnapshot)
+    && typeof document.creditSnapshot.atMs === 'number'
+    && Number.isFinite(document.creditSnapshot.atMs)
+    && document.creditSnapshot.atMs > 0
+    && isPlainRecord(document.creditSnapshot.readings)) {
+    const readings: Record<string, QoderPoolCredits> = {}
+    for (const [accountId, reading] of Object.entries(document.creditSnapshot.readings)) {
+      if (accountId === '') continue
+      const known = knownPoolCredits(reading)
+      if (known !== undefined) readings[accountId] = known
+    }
+    if (Object.keys(readings).length > 0) creditSnapshot = { atMs: document.creditSnapshot.atMs, readings }
+  }
+  return {
+    probes,
+    credits,
+    windows,
+    ...(creditSnapshot === undefined ? {} : { creditSnapshot }),
+  }
 }
 
 /** Keep only the fields of a probe this build understands (lenient read view). */
@@ -266,7 +325,29 @@ async function readPoolDocumentForWrite(region: QoderRegion): Promise<QoderPoolD
       windows[accountId] = atMs
     }
   }
-  return { probes, credits, windows }
+  let creditSnapshot: QoderPoolCreditSnapshot | undefined
+  const rawSnapshot = parsed['creditSnapshot']
+  if (rawSnapshot !== undefined) {
+    if (!isPlainRecord(rawSnapshot)) throw poolWriteRefused(path, 'has unusable creditSnapshot')
+    if (typeof rawSnapshot['atMs'] !== 'number' || !Number.isFinite(rawSnapshot['atMs']) || rawSnapshot['atMs'] <= 0) {
+      throw poolWriteRefused(path, 'has unusable creditSnapshot')
+    }
+    if (!isPlainRecord(rawSnapshot['readings'])) throw poolWriteRefused(path, 'has unusable creditSnapshot')
+    const readings: Record<string, QoderPoolCredits> = {}
+    for (const [accountId, reading] of Object.entries(rawSnapshot['readings'])) {
+      const known = knownPoolCredits(reading)
+      if (accountId === '' || known === undefined) throw poolWriteRefused(path, 'has unusable creditSnapshot')
+      // Preserve the validated raw object (future optional fields survive a rewrite).
+      readings[accountId] = reading as QoderPoolCredits
+    }
+    creditSnapshot = { atMs: rawSnapshot['atMs'], readings }
+  }
+  return {
+    probes,
+    credits,
+    windows,
+    ...(creditSnapshot === undefined ? {} : { creditSnapshot }),
+  }
 }
 
 /**
@@ -357,14 +438,17 @@ export async function writePoolDocument(
     probes?: Readonly<Record<string, QoderPoolProbe>>
     credits?: Readonly<Record<string, readonly QoderStoredCheckinBatch[]>>
     windows?: Readonly<Record<string, number>>
+    creditSnapshot?: QoderPoolCreditSnapshot | undefined
   },
 ): Promise<void> {
   const probes = updates.probes ?? {}
   const credits = updates.credits ?? {}
   const windows = updates.windows ?? {}
+  const creditSnapshot = updates.creditSnapshot
   if (Object.keys(probes).length === 0
     && Object.keys(credits).length === 0
-    && Object.keys(windows).length === 0) return
+    && Object.keys(windows).length === 0
+    && creditSnapshot === undefined) return
   const path = qoderPoolStorePath(region)
   try {
     // `withFileLock` creates `<path>.lock` with `wx` and requires the parent
@@ -387,6 +471,9 @@ export async function writePoolDocument(
         probes: { ...existing.probes, ...probes },
         credits: mergedCredits,
         windows: { ...existing.windows, ...windows },
+        ...(creditSnapshot ?? existing.creditSnapshot) === undefined
+          ? {}
+          : { creditSnapshot: creditSnapshot ?? existing.creditSnapshot },
       }
       await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, {
         mode: 0o600,

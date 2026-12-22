@@ -76,8 +76,8 @@ import { QODER_CONNECT_VERSION } from './version.ts'
 import {
   exclusionOf,
   fallbackCooldownOf,
+  pickPoolAccount,
   poolModelOf,
-  rankPool,
   resolvePoolTarget,
   type QoderPoolCredits,
   type QoderPoolProbe,
@@ -1180,6 +1180,16 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       // 内存里已经有的（本次进程刚签过）优先，磁盘的只补空缺。
       creditBatches[region] = { ...document.credits, ...creditBatches[region] }
       persistedWindows[region] = { ...document.windows, ...persistedWindows[region] }
+      // 不能只靠 UI 打开时才量到的余额：把上次落盘的纯数值快照装回内存，
+      // 排名与面板共用这一份；比内存里已有的旧读数新才覆盖。
+      if (document.creditSnapshot !== undefined
+        && (poolCreditsSnapshotAt[region] ?? 0) < document.creditSnapshot.atMs) {
+        const restored = new Map<string, QoderPoolCredits>()
+        for (const [accountId, reading] of Object.entries(document.creditSnapshot.readings)) restored.set(accountId, reading)
+        poolCreditsSnapshot[region] = restored
+        poolCreditsSnapshotAt[region] = document.creditSnapshot.atMs
+        poolCreditsRequested[region] = Object.keys(document.creditSnapshot.readings).join('\u0000')
+      }
     })
     // 换号播报去重：与 `poolRuntime` 同生命周期、每区域一份。
     const announcedFailovers = new Map<string, number>()
@@ -1321,33 +1331,28 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   }
 
   /**
-   * Next usable PAT for failover: rankPool over members, skip tried.
+   * Shared ranking input for every "who would serve next" answer: failover
+   * (current request model), the composer account table and the settings pool
+   * view (test target model). All three read the SAME fresh snapshot, skip
+   * credentials that no longer resolve, and share the selection rule.
    *
-   * `requestModelId` is the model the failed request was actually for. Never
-   * substitute `poolTargetOf(region).modelId`: that is the separate "test
-   * target" chosen for one-click testing (often the free model), while Qoder
-   * limits/quotas are per model. A probe for model A must not exclude an
-   * account serving model B. An empty/absent key keeps the legacy unscoped
-   * reading for callers that genuinely cannot name the model.
+   * `excludeAccountIds` is only used by failover (ids already tried on this
+   * request). A ghost member stays out of every path's candidates.
    */
-  async function nextFailoverCredential(
+  async function poolRankCandidates(
     region: QoderRegion,
-    tried: readonly string[],
-    requestModelId?: string,
-  ): Promise<QoderServingAccount | undefined> {
+    excludeAccountIds: readonly string[] = [],
+  ): Promise<QoderPoolMember[]> {
     const store = stacks[region].store
     const prefs = poolPreferencesOf(config, region)
-    if (!poolAllowsFailover(prefs)) return undefined
-    const memberIds = prefs.memberAccountIds
     const probes = poolProbesOf(region)
-    const now = Date.now()
-    // 请求路径不能上网，积分取卡片路由写入的快照（workbuddy 的 creditsSnapshot
-    // 同规）：新鲜时用真实余额参与排名，过期则退回「只有探针」的排名。
-    const fresh = now - (poolCreditsSnapshotAt[region] ?? 0) <= POOL_CREDITS_SNAPSHOT_MS
-    const snapshot = fresh ? poolCreditsSnapshot[region] : undefined
+    const snapshot = freshPoolCreditsSnapshot(region)
+    const excluded = new Set(excludeAccountIds)
+    const seen = new Set<string>()
     const candidates: QoderPoolMember[] = []
-    for (const accountId of memberIds) {
-      if (tried.includes(accountId)) continue
+    for (const accountId of prefs.memberAccountIds) {
+      if (seen.has(accountId) || excluded.has(accountId)) continue
+      seen.add(accountId)
       const credit = await store.credentialFor(accountId, sourcesOf(region))
       if (credit === undefined) continue
       const probe = probes[accountId]
@@ -1358,28 +1363,71 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         ...probe === undefined ? {} : { probe },
       })
     }
-    // 换号按当前请求模型判：一条「模型 A 能用/被限」的探针，不能替模型 B
-    // 担保。请求模型缺席时传 undefined，退回修复前的无作用域行为 —— 不能
-    // 用 `poolTargetOf` 的测试模型顶替（模型级限流/配额彼此独立）。
-    // 用户排定的优先级（`orderAccountIds`）压过积分策略，但可用性与临期积分
-    // 仍然优先（见 `rankPool` 的注释）。没排过就完全按积分策略。
-    const chosen = rankPool(
+    return candidates
+  }
+
+  /**
+   * The single answer to "which member would serve next for this model".
+   * An empty/absent `modelId` keeps the legacy unscoped reading; do NOT fall
+   * back to the test target — Qoder limits/quotas are per model.
+   */
+  async function pickPoolAccountId(
+    region: QoderRegion,
+    modelId?: string,
+    excludeAccountIds: readonly string[] = [],
+  ): Promise<string | undefined> {
+    const prefs = poolPreferencesOf(config, region)
+    if (!poolAllowsFailover(prefs)) return undefined
+    const candidates = await poolRankCandidates(region, excludeAccountIds)
+    return pickPoolAccount(
       candidates,
-      now,
-      requestModelId === undefined || requestModelId === '' ? undefined : requestModelId,
+      Date.now(),
+      modelId === undefined || modelId === '' ? undefined : modelId,
       prefs.orderAccountIds,
-    )[0]
-    if (chosen === undefined || chosen.excludedBy !== undefined) return undefined
-    const credit = await store.credentialFor(chosen.account.id, sourcesOf(region))
+    )?.id
+  }
+
+  /**
+   * Next usable PAT for failover: the shared picker over members, skipping
+   * tried ids. `requestModelId` is the model the failed request was actually
+   * for; never substitute `poolTargetOf`'s test target (per-model limits).
+   */
+  async function nextFailoverCredential(
+    region: QoderRegion,
+    tried: readonly string[],
+    requestModelId?: string,
+  ): Promise<QoderServingAccount | undefined> {
+    const chosen = await pickPoolAccountId(region, requestModelId, tried)
+    if (chosen === undefined) return undefined
+    const credit = await stacks[region].store.credentialFor(chosen, sourcesOf(region))
     return credit === undefined ? undefined : { accountId: credit.id, accountName: credit.accountName, pat: credit.pat }
   }
 
-  /** 成员积分快照：请求路径不能上网，排名用卡片路由最近一次的读数。 */
+  /**
+   * 成员积分快照：请求路径不能上网，排名只能用最近一次读数。
+   *
+   * 来源统一为三处：`/usage` 完整文档、输入框账号表、池开启后的后台刷新；
+   * 进程重启时还会从 `.qoder-pool.<region>.json` 的 `creditSnapshot` 恢复
+   * （仅账号 id 与数值，无任何凭据）。这样「按余额/临期选号」不依赖设置页
+   * 或 composer 是否打开。
+   */
   const poolCreditsSnapshot: Partial<Record<QoderRegion, ReadonlyMap<string, QoderPoolCredits>>> = {}
   const POOL_CREDITS_SNAPSHOT_MS = 10 * 60_000
   const poolCreditsSnapshotAt: Partial<Record<QoderRegion, number>> = {}
   /** 这份快照是「问哪几个账号」问出来的：请求的成员集合变了就不能复用。 */
   const poolCreditsRequested: Partial<Record<QoderRegion, string>> = {}
+  /** 同一组账号的成员 usage 读合并成一个 Promise（卡片/后台/并发首屏共用）。 */
+  const poolCreditsInflight: Partial<Record<QoderRegion, {
+    requested: string
+    promise: Promise<ReadonlyMap<string, QoderPoolCredits>>
+  }>> = {}
+  /**
+   * 后台刷新周期：不低于 5 分钟。`pollMinutes` 是 UI（设置页 + composer）
+   * 的轮询档位（1/5/10/30/60）；后台取 `max(5, pollMinutes)`，避免 1 分钟档位
+   * 把每个成员各一次 usage 读变成整分钟的常驻上游压力。
+   */
+  const POOL_CREDITS_BACKGROUND_MS = 5 * 60_000
+  const poolCreditsRefreshTimers: Partial<Record<QoderRegion, ReturnType<typeof setTimeout>>> = {}
   /**
    * 卡片读数的复用窗口。
    *
@@ -1391,42 +1439,119 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    */
   const POOL_CREDITS_CARD_TTL_MS = 15_000
 
+  /** 新鲜快照（或 undefined）。所有选号/展示路径共用这一个判据。 */
+  function freshPoolCreditsSnapshot(
+    region: QoderRegion,
+    now = Date.now(),
+  ): ReadonlyMap<string, QoderPoolCredits> | undefined {
+    if (now - (poolCreditsSnapshotAt[region] ?? 0) > POOL_CREDITS_SNAPSHOT_MS) return undefined
+    return poolCreditsSnapshot[region]
+  }
+
+  function poolCreditsRefreshIntervalMs(): number {
+    return Math.max(POOL_CREDITS_BACKGROUND_MS, pollMinutesOf(config) * 60_000)
+  }
+
+  function schedulePoolCreditsRefresh(region: QoderRegion, delayMs: number): void {
+    if (stopped) return
+    const existing = poolCreditsRefreshTimers[region]
+    if (existing !== undefined) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      if (poolCreditsRefreshTimers[region] === timer) delete poolCreditsRefreshTimers[region]
+      void poolCreditsRefreshTick(region)
+    }, delayMs)
+    timer.unref?.()
+    poolCreditsRefreshTimers[region] = timer
+  }
+
   /**
-   * 池成员的最新积分（每成员一次 usage 读数）。由卡片路由付费——卡片正在看的
-   * 数字与排名快照同一次读取（workbuddy 的 poolMembersOf 同规），单个账号失败
-   * 只让那一行显示「—」，不拖垮整张表。
+   * 后台一拍：池开启且成员非空时，为全部成员读一次 usage 并写入共享快照。
+   * 失败只丢这一拍；定时器无论成败都按周期重挂，不因一次上游抖动停摆。
    */
-  async function poolMemberCredits(region: QoderRegion, accountIds: readonly string[]): Promise<ReadonlyMap<string, QoderPoolCredits>> {
+  async function poolCreditsRefreshTick(region: QoderRegion): Promise<void> {
+    if (stopped) return
+    const prefs = poolPreferencesOf(config, region)
+    if (!poolAllowsFailover(prefs) || prefs.memberAccountIds.length === 0) return
+    try {
+      await poolMemberCredits(region, prefs.memberAccountIds)
+    } catch { /* best effort: keep the previous snapshot; retry next interval */ }
+    if (stopped) return
+    const after = poolPreferencesOf(config, region)
+    if (!poolAllowsFailover(after) || after.memberAccountIds.length === 0) return
+    schedulePoolCreditsRefresh(region, poolCreditsRefreshIntervalMs())
+  }
+
+  /** 按当前配置挂上/撤掉后台刷新。配置更新时重复调用是幂等的。 */
+  function syncPoolCreditsRefresh(): void {
+    if (stopped) return
+    for (const region of QODER_REGIONS) {
+      const prefs = poolPreferencesOf(config, region)
+      const wanted = poolAllowsFailover(prefs) && prefs.memberAccountIds.length > 0
+      if (!wanted) {
+        const timer = poolCreditsRefreshTimers[region]
+        if (timer !== undefined) clearTimeout(timer)
+        delete poolCreditsRefreshTimers[region]
+        continue
+      }
+      if (poolCreditsRefreshTimers[region] === undefined) {
+        // 首拍不从 0 开始：挂载期不额外打上游（UI/测试的请求计数保持原样），
+        // 重启后先恢复落盘快照；一个周期后即便没开过设置页也会开始续读。
+        schedulePoolCreditsRefresh(region, poolCreditsRefreshIntervalMs())
+      }
+    }
+  }
+
+  /**
+   * 池成员的最新积分（每成员一次 usage 读数）。由卡片/后台付费——卡片正在看的
+   * 数字与排名快照同一次读取（workbuddy 的 poolMembersOf 同规），单个账号失败
+   * 只让那一行显示「—」，不拖垮整张表。同一组账号的并发调用合流为一个 Promise。
+   */
+  function poolMemberCredits(region: QoderRegion, accountIds: readonly string[]): Promise<ReadonlyMap<string, QoderPoolCredits>> {
     const requested = accountIds.join('\u0000')
     const cached = poolCreditsSnapshot[region]
     if (cached !== undefined
       && poolCreditsRequested[region] === requested
       && Date.now() - (poolCreditsSnapshotAt[region] ?? 0) <= POOL_CREDITS_CARD_TTL_MS) {
-      return cached
+      return Promise.resolve(cached)
     }
-    const store = stacks[region].store
-    const now = Date.now()
-    const entries = await Promise.all(accountIds.map(async accountId => {
-      const credit = await store.credentialFor(accountId, sourcesOf(region)).catch(() => undefined)
-      if (credit === undefined) return undefined
-      const usage = await stacks[region].upstream.fetchUsage(credit.pat).catch(() => undefined)
-      if (usage === undefined) return undefined
-      // issue #31：临期金额只有一个来源 —— 签到批次。上游 usage 报文不带批次的
-      // 到期时刻，而那个伪装成 `packages[].expiresAtMs` 的 `expiresAt` 其实是
-      // 账号套餐到期，不该在这里被当成积分紧急度。
-      const view = creditsWithExpiry(creditsOf(usage), creditBatches[region]?.[accountId] ?? [], now)
-      return [accountId, {
-        total: view.total,
-        expiringSoon: view.expiringSoon,
-        ...(view.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: view.nearestExpiryMs }),
-        ...(view.planExpiresAtMs === undefined ? {} : { planExpiresAtMs: view.planExpiresAtMs }),
-      }] as const
-    }))
-    const map = new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined))
-    poolCreditsSnapshot[region] = map
-    poolCreditsSnapshotAt[region] = Date.now()
-    poolCreditsRequested[region] = requested
-    return map
+    const running = poolCreditsInflight[region]
+    if (running !== undefined && running.requested === requested) return running.promise
+    const promise = (async (): Promise<ReadonlyMap<string, QoderPoolCredits>> => {
+      const store = stacks[region].store
+      const now = Date.now()
+      const entries = await Promise.all(accountIds.map(async accountId => {
+        const credit = await store.credentialFor(accountId, sourcesOf(region)).catch(() => undefined)
+        if (credit === undefined) return undefined
+        const usage = await stacks[region].upstream.fetchUsage(credit.pat).catch(() => undefined)
+        if (usage === undefined) return undefined
+        // issue #31：临期金额只有一个来源 —— 签到批次。上游 usage 报文不带批次的
+        // 到期时刻，而那个伪装成 `packages[].expiresAtMs` 的 `expiresAt` 其实是
+        // 账号套餐到期，不该在这里被当成积分紧急度。
+        const view = creditsWithExpiry(creditsOf(usage), creditBatches[region]?.[accountId] ?? [], now)
+        return [accountId, {
+          total: view.total,
+          expiringSoon: view.expiringSoon,
+          ...(view.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: view.nearestExpiryMs }),
+          ...(view.planExpiresAtMs === undefined ? {} : { planExpiresAtMs: view.planExpiresAtMs }),
+        }] as const
+      }))
+      const map = new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined))
+      const atMs = Date.now()
+      poolCreditsSnapshot[region] = map
+      poolCreditsSnapshotAt[region] = atMs
+      poolCreditsRequested[region] = requested
+      if (map.size > 0) {
+        const readings: Record<string, QoderPoolCredits> = {}
+        for (const [accountId, reading] of map) readings[accountId] = reading
+        // 只落账号 id 与数值，不落凭据/名称/上游文本；写失败由 store 吞掉。
+        void writePoolDocument(region, { creditSnapshot: { atMs, readings } })
+      }
+      return map
+    })().finally(() => {
+      if (poolCreditsInflight[region]?.promise === promise) delete poolCreditsInflight[region]
+    })
+    poolCreditsInflight[region] = { requested, promise }
+    return promise
   }
 
   /**
@@ -1441,9 +1566,8 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    * 返回 `undefined` 表示这一区还什么都没量过。
    */
   function cachedMemberCredits(region: QoderRegion, accountIds: readonly string[]): ReadonlyMap<string, QoderPoolCredits> | undefined {
-    const snapshot = poolCreditsSnapshot[region]
+    const snapshot = freshPoolCreditsSnapshot(region)
     if (snapshot === undefined) return undefined
-    if (Date.now() - (poolCreditsSnapshotAt[region] ?? 0) > POOL_CREDITS_SNAPSHOT_MS) return undefined
     // 快照是多问出来的那批 id 的答案；只挑这次要的那几个，避免把已退出成员
     // 的旧读数算进去。
     const picked = new Map<string, QoderPoolCredits>()
@@ -2032,6 +2156,9 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     invalidateCatalog()
     syncRegionRegistration(value)
     for (const region of QODER_REGIONS) void refreshUsageCoalesced(region)
+    // 池开启时把「成员积分采样」从 UI 轮询的副作用变成后台自有节奏；
+    // 关闭池/清空成员时撤掉定时器（sync 函数幂等）。
+    syncPoolCreditsRefresh()
   }
 
   applySelection(config)
@@ -2333,6 +2460,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       batchProgress: region => poolBatches[region],
       memberCredits: (region, accountIds) => poolMemberCredits(region, accountIds),
       cachedMemberCredits: (region, accountIds) => cachedMemberCredits(region, accountIds),
+      pickAccount: (region, modelId) => pickPoolAccountId(region, modelId),
       credentialFor: (region, accountId) => stacks[region].store.credentialFor(accountId, sourcesOf(region)),
       probeOne: (region, credit, modelId) => probeThrough(region, credit, modelId),
       test: (region, modelId) => poolFor(region).test(region, modelId),
@@ -2516,46 +2644,12 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     const now = Date.now()
     const targetModelId = poolTargetOf(region).modelId
     const selectedId = selectedAccountId(config, region)
-    /**
-     * 池开启时的**接管候选**（`rankPool` 第一个可用的成员）。
-     *
-     * 与 `nextFailoverCredential` 同一条判据（同一个 `rankPool`、同一个
-     * `orderAccountIds`、同一个目标模型作用域）——但它只在第一发被硬拒时
-     * 才真正接管线；第一发本来就是选中号。池关闭时缺席——没有换号机制。
-     */
-    let priorityId: string | undefined
-    if (poolAllowsFailover(prefs)) {
-      const candidates: QoderPoolMember[] = []
-      const seenMembers = new Set<string>()
-      const sources = sourcesOf(region)
-      for (const accountId of prefs.memberAccountIds) {
-        if (seenMembers.has(accountId)) continue
-        seenMembers.add(accountId)
-        // 幽灵成员（配置里留着、凭据却已解析不出来）不参与接管候选：请求路径
-        // `nextFailoverCredential` 会跳过它们，面板若把它算进排名就会显示一个
-        // 不存在的 priorityAccountId，掩盖「其实没人能接管」。
-        if (await store.credentialFor(accountId, sources) === undefined) continue
-        const probe = probes[accountId]
-        candidates.push({
-          account: { id: accountId, accountName: accountId },
-          ...probe === undefined ? {} : { probe },
-        })
-      }
-      priorityId = rankPool(candidates, now, targetModelId, prefs.orderAccountIds)
-        .find(row => row.excludedBy === undefined)?.account.id
-    }
-    /**
-     * 每一发的第一击打给谁 —— 直接调 `resolveServing`，与 `src/shim.ts` 的
-     * 请求路径逐字同判（同一个 `store.resolve`）。「在用」跟着第一击走，
-     * 而不是跟着 rankPool 名次；只有第一击被排除**且池开着**时，实际买单的
-     * 才是接管者 `priorityId`（全灭时无人 current）。
-     */
-    const firstShotId = (await resolveServing(region))?.id
-    const firstShotExcluded = firstShotId !== undefined
-      && exclusionOf(probes[firstShotId], now, targetModelId) !== undefined
+    const sources = sourcesOf(region)
     const out: QoderWebAccountCredit[] = []
+    /** 本次已经付过费的逐号 usage 读数：同步给共享排名快照，不再重复拉取。 */
+    const readings = new Map<string, QoderPoolCredits>()
     for (const account of accounts) {
-      const credit = await store.credentialFor(account.id, sourcesOf(region))
+      const credit = await store.credentialFor(account.id, sources)
       const pat = credit?.pat
       if (!pat) continue
       let usage: QoderUsage | undefined
@@ -2568,16 +2662,19 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       const excludedBy = exclusionOf(probe, now, targetModelId)
       const selected = account.id === selectedId || (account.source !== 'vault' && selectedId === undefined)
       const credits = usage === undefined ? undefined : creditsOf(usage)
+      if (credits !== undefined) {
+        const view = creditsWithExpiry(credits, creditBatches[region]?.[account.id] ?? [], now)
+        readings.set(account.id, {
+          total: view.total,
+          expiringSoon: view.expiringSoon,
+          ...(view.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: view.nearestExpiryMs }),
+          ...(view.planExpiresAtMs === undefined ? {} : { planExpiresAtMs: view.planExpiresAtMs }),
+        })
+      }
       out.push({
         id: account.id,
         accountName: account.accountName || account.source,
         selected,
-        // 与 `web-status.ts` 行循环的 `isCurrent` 逐字同判（src/shim.ts 的
-        // 请求路径就是这条）：池开且第一发被排除 → 接管者；其余 → 第一发
-        // 本人（池关时即使被排除也是他——没有第二个人）。
-        current: poolAllowsFailover(prefs) && firstShotExcluded
-          ? priorityId === account.id
-          : firstShotId === account.id,
         ...excludedBy === undefined ? {} : { excludedBy },
         // 原始探针结论（不做目标模型过滤，与 AccountPool.tsx 的 stateColor
         // 吃到同一事实）——面板把「能不能用」折算成绿/红两种颜色。
@@ -2597,6 +2694,40 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         ...credits === undefined ? {} : credits.baseExpiresAtMs === undefined ? {} : { baseExpiresAtMs: credits.baseExpiresAtMs },
         ...credits === undefined ? {} : credits.dedicatedPackages === undefined ? {} : { dedicatedPackages: credits.dedicatedPackages },
       })
+    }
+    // 输入框面板的逐号余额是真实读到的：立刻写回三处共用的快照。否则这里刚
+    // 显示的新数字要等到下一次后台/设置页刷新才影响选号，而面板可能正用旧
+    // 快照的优先级标记「当前」。
+    if (readings.size > 0) {
+      const atMs = Date.now()
+      poolCreditsSnapshot[region] = readings
+      poolCreditsSnapshotAt[region] = atMs
+      poolCreditsRequested[region] = [...readings.keys()].join('\u0000')
+      const stored: Record<string, QoderPoolCredits> = {}
+      for (const [accountId, reading] of readings) stored[accountId] = reading
+      void writePoolDocument(region, { creditSnapshot: { atMs, readings: stored } })
+    }
+    /**
+     * 池开启时的**接管候选**：与请求路径/设置页共享同一个 picker 与同一份
+     * 快照（requestModelId 用测试目标模型，因为这张表按它标记 excludedBy）。
+     * 第一发仍打给选中号；只有第一发被排除时接管者才计费。
+     */
+    const priorityId = poolAllowsFailover(prefs)
+      ? await pickPoolAccountId(region, targetModelId)
+      : undefined
+    /**
+     * 每一发的第一击打给谁 —— 直接调 `resolveServing`，与 `src/shim.ts` 的
+     * 请求路径逐字同判（同一个 `store.resolve`）。「在用」跟着第一击走，
+     * 而不是跟着 picker 名次；只有第一击被排除**且池开着**时，实际买单的
+     * 才是接管者 `priorityId`（全灭时无人 current）。
+     */
+    const firstShotId = (await resolveServing(region))?.id
+    const firstShotExcluded = firstShotId !== undefined
+      && exclusionOf(probes[firstShotId], now, targetModelId) !== undefined
+    for (const row of out) {
+      row.current = poolAllowsFailover(prefs) && firstShotExcluded
+        ? priorityId === row.id
+        : firstShotId === row.id
     }
     return out
   }
@@ -2710,6 +2841,11 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     if (disposed) return
     disposed = true
     stopped = true
+    for (const region of QODER_REGIONS) {
+      const timer = poolCreditsRefreshTimers[region]
+      if (timer !== undefined) clearTimeout(timer)
+      delete poolCreditsRefreshTimers[region]
+    }
     for (const region of QODER_REGIONS) void stacks[region].shim.close()
     void clearHostHeartbeat().catch(() => {})
   })

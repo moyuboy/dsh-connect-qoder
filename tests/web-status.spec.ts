@@ -1484,6 +1484,40 @@ describe('buildWebUsage', () => {
     expect(usage.pool?.servingSource).toBe('failover')
   })
 
+  it('delegates the pool takeover pick to the host picker when QoderPoolDeps provides one', async () => {
+    // P1-6: production host supplies `pickAccount` (same helper/snapshot as
+    // failover and composer). The view must not silently compute its own answer
+    // from a different snapshot. A deps object without it keeps the local
+    // fallback covered by the tests above.
+    const picks: Array<{ region: string, modelId: string | undefined }> = []
+    const d = deps({
+      store: () => ({
+        ...baseStore(),
+        accounts: async () => [
+          { id: 'pat-env', accountName: 'Env', source: 'env' },
+          { id: 'pat-other', accountName: 'Other', source: 'vault' },
+        ],
+        resolve: async () => ({ id: 'pat-env', pat: 'pt-env', accountName: 'Env', source: 'env' }),
+      }),
+      credentialSources: () => ({ envPat: 'pt-env' }),
+      pool: poolDeps({
+        preferences: () => ({ enabled: true, targetModelId: '', memberAccountIds: ['pat-env', 'pat-other'] }),
+        poolProbes: () => ({ 'pat-env': { outcome: 'out-of-credit' as const, atMs: Date.now() - 1000 } }),
+        pickAccount: async (region, modelId) => {
+          picks.push({ region, modelId })
+          return 'pat-other'
+        },
+      }),
+    })
+    const usage = await buildWebUsage(d, 'cn')
+    if (usage.status !== 'signed-in') throw new Error('expected signed-in')
+    expect(picks).toHaveLength(1)
+    expect(picks[0]?.region).toBe('cn')
+    expect(usage.pool?.priorityAccountId).toBe('pat-other')
+    expect(usage.pool?.servingSource).toBe('failover')
+    expect(usage.pool?.accounts.filter(row => row.current).map(row => row.accountId)).toEqual(['pat-other'])
+  })
+
   it('does not downgrade when the pool is off (no second account to blame)', async () => {
     // 池关着时不存在「换到别的号」这回事：报「没人在用」只会让标题凭空变空，
     // 而下一个请求确实还会打给它。保持「当前使用」是更准确的说法。

@@ -382,3 +382,78 @@ describe('strict write-path read + missing home', () => {
     expect(Object.keys(await readPoolProbes('cn'))).toEqual(['good'])
   })
 })
+
+// ==========================================================================
+// P1-6: 排名用的纯数值积分快照也要能跨重启 / 无 UI 恢复。
+// 只落账号 id 与数值，不带任何凭据；严格写路径必须拒绝坏形状而不是清空。
+// ==========================================================================
+describe('creditSnapshot 持久化（P1-6）', () => {
+  const snapshot = {
+    atMs: 1_800_000_000_000,
+    readings: {
+      alpha: { total: 888, expiringSoon: 88, nearestExpiryMs: 1_800_000_100_000, planExpiresAtMs: 1_800_500_000_000 },
+      beta: { total: 111, expiringSoon: 0 },
+    },
+  }
+
+  it('round-trips the numeric snapshot and keeps probes/credits/windows on rewrite', async () => {
+    await writePoolProbes('cn', { alpha: { outcome: 'ok', atMs: 1 } })
+    await writePoolDocument('cn', { creditSnapshot: snapshot })
+    let document = await readPoolDocument('cn')
+    expect(document.creditSnapshot).toEqual(snapshot)
+    expect(document.probes['alpha']?.outcome).toBe('ok')
+
+    // Later writes of the other keys must not erase the snapshot, and vice versa.
+    await writePoolDocument('cn', {
+      credits: { alpha: [{ atMs: 2, validityDays: 30, amount: 100 }] },
+      windows: { alpha: 3 },
+    })
+    await writePoolProbes('cn', { beta: { outcome: 'rate-limited', atMs: 4 } })
+    document = await readPoolDocument('cn')
+    expect(document.creditSnapshot).toEqual(snapshot)
+    expect(document.probes['beta']?.outcome).toBe('rate-limited')
+    expect(document.credits['alpha']).toEqual([{ atMs: 2, validityDays: 30, amount: 100 }])
+  })
+
+  it('old files without a snapshot read as absent, and malformed readings are dropped', async () => {
+    await writeFile(qoderPoolStorePath('cn'), JSON.stringify({ version: 1, probes: {} }), 'utf8')
+    expect((await readPoolDocument('cn')).creditSnapshot).toBeUndefined()
+
+    await writeFile(qoderPoolStorePath('cn'), JSON.stringify({
+      version: 1,
+      probes: {},
+      creditSnapshot: {
+        atMs: 5,
+        readings: {
+          good: { total: 10, expiringSoon: 0 },
+          bad: { total: 'lots', expiringSoon: 0 },
+          inf: { total: 1, expiringSoon: 0, nearestExpiryMs: 1e999 },
+        },
+      },
+    }), 'utf8')
+    expect((await readPoolDocument('cn')).creditSnapshot).toEqual({
+      atMs: 5,
+      readings: { good: { total: 10, expiringSoon: 0 } },
+    })
+  })
+
+  it('strict write refuses a malformed snapshot and leaves the file byte-identical', async () => {
+    const path = qoderPoolStorePath('cn')
+    const original = JSON.stringify({
+      version: 1,
+      probes: {},
+      creditSnapshot: { atMs: 5, readings: { alpha: { total: 1 } } },
+    }, null, 2)
+    await writeFile(path, original, 'utf8')
+    await writePoolProbes('cn', { beta: { outcome: 'ok', atMs: 1 } })
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+
+  it('persists only account ids and numbers — no credential material', async () => {
+    await writePoolDocument('cn', { creditSnapshot: snapshot })
+    const raw = await readFile(qoderPoolStorePath('cn'), 'utf8')
+    expect(raw).not.toContain('pt-')
+    expect(raw).not.toMatch(/eyJ[A-Za-z0-9_-]+\./u)
+    expect(raw).not.toContain('accountName')
+  })
+})

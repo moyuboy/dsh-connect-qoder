@@ -66,7 +66,7 @@ import {
 } from './status-paths.ts'
 import type { QoderCampaignFeed, QoderRegion } from './upstream.ts'
 import type { QoderModelInfo } from './catalog.ts'
-import { resolvePoolTarget, poolModelOf, exclusionOf, rankPool } from './account-pool.ts'
+import { resolvePoolTarget, poolModelOf, exclusionOf, pickPoolAccount } from './account-pool.ts'
 import type { QoderPoolCredits, QoderPoolModel, QoderPoolProbe } from './account-pool.ts'
 import type { QoderStoredAccount } from './accounts.ts'
 import { isQoderAccountId } from './credentials.ts'
@@ -160,6 +160,14 @@ export interface QoderPoolDeps {
    * document instead of paying for `memberCredits`; see `buildWebUsage`.
    */
   cachedMemberCredits?(region: QoderRegion, accountIds: readonly string[]): ReadonlyMap<string, QoderPoolCredits> | undefined
+  /**
+   * Host-canonical answer to "which known member would serve next for this
+   * model". It uses the same candidate snapshot and {@link pickPoolAccount}
+   * rule as real failover and the composer table. Absent on old/test deps;
+   * `buildPoolView` then falls back to ranking its local view (kept for unit
+   * tests, not a second production truth).
+   */
+  pickAccount?(region: QoderRegion, modelId?: string): Promise<string | undefined>
   /** Resolve one account's PAT WITHOUT changing selection. */
   credentialFor(region: QoderRegion, accountId: string): Promise<{ pat: string, accountName: string } | undefined>
   /** Probe one model through one specific PAT. */
@@ -1262,35 +1270,6 @@ async function buildPoolView(
   const validMemberAccountIds = prefs.memberAccountIds.filter(id => validMemberIds.has(id))
   const effectiveIds: string[] = []
   const rows: QoderWebPoolAccount[] = []
-  /**
-   * 「serving 号自己是否已被排除」与「池里还有没有人能接管」。
-   *
-   * 这两件事必须在**循环之前**算出来，因为每一行的 `current` 都要用它。
-   * 「还有没有人能接管」按 `prefs.memberAccountIds` 直接算，不等
-   * `effectiveIds` —— 后者要跑完循环才知道，而循环里就要这个答案。
-   * 判据与请求路径一致：成员 ∩ 未被排除（`nextFailoverCredential` 里
-   * `rankPool(...)[0]` 用的同一条 `exclusionOf`）。
-   */
-  const servingExcluded = servingAccountId !== undefined
-    && exclusionOf(probes[servingAccountId], now, target.modelId) !== undefined
-  const anyMemberCanServe = validMemberAccountIds
-    .some(id => exclusionOf(probes[id], now, target.modelId) === undefined)
-  /**
-   * 实际在服务的账号。
-   *
-   * 用户实拍（2026-10-18）：serving 号标着「当前使用」，同一行却写着
-   * 「✗ 用量已达上限」，读起来像自相矛盾。工作簿（workbuddy）对这件事的处理
-   * 是：serving 号被排除且无人接管时直接答 `undefined` —— 注释写明理由是
-   * 「把它报成在用，会和正下方那张写着同一个号被限流的表自相矛盾」。
-   *
-   * 这里照做，但把条件收窄到**真的没人接管**：池开着、且所有成员都被排除。
-   * 只要还有别的号能接管，`current` 就落在接管者身上（见下面的行循环），
-   * 「有人在买单」这句话仍然成立。
-   * 池关着时不做这个降级 —— 没有第二个人，报「没人在用」只会让标题变空。
-   */
-  const liveServing = servingExcluded && prefs.enabled && !anyMemberCanServe
-    ? undefined
-    : servingAccountId
   // 成员积分：卡片路由付费拉取（workbuddy 同规），失败降级为「—」而不是
   // 让整个文档失败。非成员不读（从未测量过，显示「—」是诚实的）。
   //
@@ -1309,36 +1288,66 @@ async function buildPoolView(
     memberCredits = await pool.memberCredits?.(region, validMemberAccountIds).catch(() => undefined)
   }
   /**
-   * 池开启时的**接管候选人**：`rankPool` 第一个可用的成员。
+   * 池开启时的**接管候选人**：共享 picker 选出的第一个可用成员。
    *
    * ⚠️ 它**不是**「每个请求的第一发」——此前这里的注释把方向写反了。真实请求
    * 路径（`src/shim.ts` 的 `handleChat`）每次都先 `resolveServing()`，也就是
    * `store.resolve(sources, selectedAccountId)`：**第一发永远打给用户选中的号**。
    * 只有首字节之前被硬拒（auth / 限流 / 额度 / 瞬时），才走
-   * `nextFailoverCredential` → `rankPool(candidates,...)[0]` 重试。所以这个
+   * `nextFailoverCredential` → `pickPoolAccount(...)` 重试。所以这个
    * 候选人只在「选中号此刻被排除」时才会真正接管；选中号好着时，第一发根本
    * 轮不到它，把它报成「当前使用」同样是假话。
    *
-   * 判据必须与请求路径逐字相同（同一个 `rankPool`、同一个 `orderAccountIds`、
-   * 同一个目标模型作用域），否则接管发生时卡片会指错人。
-   * 取不到候选（没有可用成员）时退回 `undefined` —— 说不出就不说。
+   * 生产路径由 Host 注入 `pickAccount`（与请求/输入框共用 pickPoolAccount 与
+   * 同一份快照）；只有单测/旧 deps 没有该入口时，才在本地候选上复用同一
+   * picker 做兼容求值。取不到候选时退回 `undefined`。
    */
   let livePriorityAccount: string | undefined
   if (prefs.enabled) {
-    const candidates = []
-    for (const accountId of validMemberAccountIds) {
-      const probe = probes[accountId]
-      const reading = memberCredits?.get(accountId)
-      candidates.push({
-        account: { id: accountId, accountName: accountId },
-        ...reading === undefined ? {} : { credits: reading },
-        ...probe === undefined ? {} : { probe },
-      })
+    if (pool.pickAccount !== undefined) {
+      livePriorityAccount = await pool.pickAccount(region, target.modelId).catch(() => undefined)
+    } else {
+      const candidates = []
+      for (const accountId of validMemberAccountIds) {
+        const probe = probes[accountId]
+        const reading = memberCredits?.get(accountId)
+        candidates.push({
+          account: { id: accountId, accountName: accountId },
+          ...reading === undefined ? {} : { credits: reading },
+          ...probe === undefined ? {} : { probe },
+        })
+      }
+      livePriorityAccount = pickPoolAccount(candidates, now, target.modelId, prefs.orderAccountIds)?.id
     }
-    const chosen = rankPool(candidates, now, target.modelId, prefs.orderAccountIds)
-      .find(row => row.excludedBy === undefined)
-    livePriorityAccount = chosen?.account.id
   }
+  /**
+   * 「serving 号自己是否已被排除」与「池里还有没有人能接管」。
+   *
+   * 这两件事必须在**行循环之前**算出来，因为每一行的 `current` 都要用它。
+   * 有 Host picker 时，能接管 ⇔ picker 有答案（与请求路径同一判据）；旧 deps
+   * 退回同一份 exclusionOf 检查，不另造一套规则。
+   */
+  const servingExcluded = servingAccountId !== undefined
+    && exclusionOf(probes[servingAccountId], now, target.modelId) !== undefined
+  const anyMemberCanServe = prefs.enabled
+    ? livePriorityAccount !== undefined
+    : validMemberAccountIds.some(id => exclusionOf(probes[id], now, target.modelId) === undefined)
+  /**
+   * 实际在服务的账号。
+   *
+   * 用户实拍（2026-10-18）：serving 号标着「当前使用」，同一行却写着
+   * 「✗ 用量已达上限」，读起来像自相矛盾。工作簿（workbuddy）对这件事的处理
+   * 是：serving 号被排除且无人接管时直接答 `undefined` —— 注释写明理由是
+   * 「把它报成在用，会和正下方那张写着同一个号被限流的表自相矛盾」。
+   *
+   * 这里照做，但把条件收窄到**真的没人接管**：池开着、且所有成员都被排除。
+   * 只要还有别的号能接管，`current` 就落在接管者身上（见下面的行循环），
+   * 「有人在买单」这句话仍然成立。
+   * 池关着时不做这个降级 —— 没有第二个人，报「没人在用」只会让标题变空。
+   */
+  const liveServing = servingExcluded && prefs.enabled && !anyMemberCanServe
+    ? undefined
+    : servingAccountId
   for (const account of accounts) {
     const member = memberSet.has(account.id)
     const probe = probes[account.id]

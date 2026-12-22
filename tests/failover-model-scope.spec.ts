@@ -11,12 +11,13 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { rm } from 'node:fs/promises'
 import { Context, Service } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import * as Qoder from '../src/index.ts'
 import { QoderAccountStore } from '../src/accounts.ts'
 import { qoderAccountId } from '../src/credentials.ts'
-import { readPoolDocument, writePoolProbes } from '../src/account-pool-store.ts'
+import { qoderPoolStorePath, readPoolDocument, writePoolDocument, writePoolProbes } from '../src/account-pool-store.ts'
 import { QoderUpstreamClient, QoderUpstreamError, type QoderChatDelta } from '../src/upstream.ts'
 
 let context: Context | undefined
@@ -82,6 +83,8 @@ function upstreamStub(url: string): Response {
 beforeEach(async () => {
   await new QoderAccountStore('cn').clear()
   await new QoderAccountStore('global').clear()
+  await rm(qoderPoolStorePath('cn'), { force: true })
+  await rm(qoderPoolStorePath('global'), { force: true })
 })
 
 afterEach(async () => {
@@ -210,6 +213,174 @@ describe('P0-3 failover model scope', () => {
       expect(document.probes[idA]?.modelId).toBe('dfmodel')
     } finally {
       QoderUpstreamClient.prototype.chatStream = originalChatStream
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
+describe('P1-6 shared pool ranking', () => {
+  it('restores the persisted numeric credit snapshot and ranks failover with it without opening any UI', async () => {
+    const patA = 'pt-fixture-ranking-seed-a'
+    const patB = 'pt-fixture-ranking-seed-b'
+    const patC = 'pt-fixture-ranking-seed-c'
+    const store = new QoderAccountStore('cn')
+    await store.add(patA, 'acct-a')
+    await store.add(patB, 'acct-b')
+    await store.add(patC, 'acct-c')
+    const idA = qoderAccountId(patA)
+    const idB = qoderAccountId(patB)
+    const idC = qoderAccountId(patC)
+    // No manual order: without a fresh snapshot the ranker falls through to the
+    // account-id tie-break (lexicographically smaller wins). Give the LARGER id
+    // the big balance so the old (in-memory/UI-only snapshot) wiring picks the
+    // wrong account and this test fails deterministically.
+    const highId = idB < idC ? idC : idB
+    const lowId = highId === idB ? idC : idB
+    const highPat = highId === idB ? patB : patC
+    await writePoolDocument('cn', {
+      creditSnapshot: {
+        atMs: Date.now(),
+        readings: {
+          [highId]: { total: 800, expiringSoon: 0 },
+          [lowId]: { total: 100, expiringSoon: 0 },
+        },
+      },
+    })
+
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request): Promise<Response> => {
+      return upstreamStub(String(input))
+    }) as typeof fetch
+    const originalChatStream = QoderUpstreamClient.prototype.chatStream
+    const chatCalls: Array<{ credential: string, modelKey: string }> = []
+    QoderUpstreamClient.prototype.chatStream = async (
+      ...args: Parameters<QoderUpstreamClient['chatStream']>
+    ): Promise<void> => {
+      const [credential, modelKey, , options] = args
+      chatCalls.push({ credential, modelKey })
+      if (credential === patA) throw new QoderUpstreamError('rate-limited', '429 upstream', 429)
+      options.onDelta({
+        role: 'assistant',
+        content: 'Hello',
+        reasoningContent: '',
+        toolCalls: undefined,
+        inputTokens: 5,
+        outputTokens: 2,
+      })
+    }
+
+    try {
+      const ctx = new Context()
+      context = ctx
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(MemorySettings)
+      ctx.provide('webServer', { register: () => () => {} } as never)
+      Qoder.apply(ctx, {
+        regions: {
+          cn: {
+            pat: '',
+            accountId: idA,
+            enabledModelKeys: ['qfmodel', 'dfmodel'],
+            pool: {
+              enabled: true,
+              targetModelId: 'qfmodel',
+              memberAccountIds: [idA, idB, idC],
+            },
+          },
+        },
+      } as unknown as Qoder.Config)
+      await waitFor(() => ctx.llm.listProviders().some(p => p.id === 'qoder'))
+      await delay(150)
+
+      const internals = ctx.llm as unknown as {
+        adapters: Map<string, {
+          adapter: {
+            config: {
+              profiles: () => Map<string, { piProvider: { getModels: () => Array<{ baseUrl: string }> } }>
+              resolveApiKey: () => Promise<string>
+            }
+          }
+        }>
+      }
+      const adapterConfig = internals.adapters.get('qoder')!.adapter.config
+      const modelBase = adapterConfig.profiles().get('qoder')!.piProvider.getModels()[0]!.baseUrl
+      const secret = await adapterConfig.resolveApiKey()
+      const resp = await realFetch(`${modelBase}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}` },
+        body: JSON.stringify({ model: 'dfmodel', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      })
+      expect(resp.status).toBe(200)
+      await resp.text()
+      expect(chatCalls.map(call => call.credential)).toEqual([patA, highPat])
+    } finally {
+      QoderUpstreamClient.prototype.chatStream = originalChatStream
+      globalThis.fetch = realFetch
+    }
+  })
+
+  it('background refresh persists the shared numeric snapshot without any UI route being opened', async () => {
+    const patA = 'pt-fixture-background-a'
+    const patB = 'pt-fixture-background-b'
+    const store = new QoderAccountStore('cn')
+    await store.add(patA, 'acct-a')
+    await store.add(patB, 'acct-b')
+    const idA = qoderAccountId(patA)
+    const idB = qoderAccountId(patB)
+
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request): Promise<Response> => {
+      return upstreamStub(String(input))
+    }) as typeof fetch
+    // The host schedules a 5-minute background refresh (the same constant as
+    // POOL_CREDITS_BACKGROUND_MS). Capture just that timer and fire its
+    // callback; all small timers (waitFor etc.) stay real.
+    const originalSetTimeout = globalThis.setTimeout
+    const longTimers: Array<() => void> = []
+    globalThis.setTimeout = ((handler: unknown, timeout?: number, ...args: unknown[]) => {
+      if (typeof handler === 'function' && timeout === 5 * 60_000) {
+        longTimers.push(() => (handler as (...a: unknown[]) => void)(...args))
+        return { unref() {}, ref() {}, hasRef: () => false, refresh: () => {} } as unknown as ReturnType<typeof setTimeout>
+      }
+      return originalSetTimeout(handler as (...a: unknown[]) => void, timeout, ...args)
+    }) as typeof setTimeout
+
+    try {
+      const ctx = new Context()
+      context = ctx
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(MemorySettings)
+      ctx.provide('webServer', { register: () => () => {} } as never)
+      Qoder.apply(ctx, {
+        regions: {
+          cn: {
+            pat: '',
+            accountId: idA,
+            enabledModelKeys: ['qfmodel'],
+            pool: { enabled: true, targetModelId: 'qfmodel', memberAccountIds: [idA, idB] },
+          },
+        },
+      } as unknown as Qoder.Config)
+      await waitFor(() => ctx.llm.listProviders().some(p => p.id === 'qoder'))
+      await delay(80)
+      expect(longTimers.length).toBeGreaterThanOrEqual(1)
+      expect((await readPoolDocument('cn')).creditSnapshot).toBeUndefined()
+
+      // Let the tick's follow-up scheduling use real timers (cleared on dispose).
+      globalThis.setTimeout = originalSetTimeout
+      for (const fire of longTimers) fire()
+
+      let document = await readPoolDocument('cn')
+      const deadline = Date.now() + 5_000
+      while (document.creditSnapshot === undefined && Date.now() < deadline) {
+        await delay(20)
+        document = await readPoolDocument('cn')
+      }
+      expect(document.creditSnapshot?.atMs).toEqual(expect.any(Number))
+      expect(document.creditSnapshot?.readings[idA]?.total).toBe(888)
+      expect(document.creditSnapshot?.readings[idB]?.total).toBe(888)
+    } finally {
+      globalThis.setTimeout = originalSetTimeout
       globalThis.fetch = realFetch
     }
   })

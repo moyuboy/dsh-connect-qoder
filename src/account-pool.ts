@@ -449,6 +449,26 @@ export function pickAccount(
   return rankPool(members, nowMs, modelId).find(row => row.excludedBy === undefined)?.account
 }
 
+/**
+ * The first usable member under the COMPLETE pool policy — availability,
+ * expiring credits, the user's manual order, balance, then id. Unlike
+ * {@link pickAccount} this honors `orderAccountIds`.
+ *
+ * One helper for every caller that answers "who would serve next": real
+ * failover, the composer account table, and the settings pool view. They may
+ * pass different `modelId`s (the request's model vs the test target), but for
+ * the same model and the same host snapshot they must agree.
+ */
+export function pickPoolAccount(
+  members: readonly QoderPoolMember[],
+  nowMs: number,
+  modelId?: string,
+  orderAccountIds?: readonly string[],
+): QoderPoolAccount | undefined {
+  return rankPool(members, nowMs, modelId, orderAccountIds)
+    .find(row => row.excludedBy === undefined)?.account
+}
+
 /** The credit figure used for ordering. Absent credits rank as zero. */
 function scoreOf(member: QoderPoolMember): number {
   return member.credits?.total ?? 0
