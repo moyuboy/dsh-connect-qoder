@@ -373,13 +373,15 @@ describe('composer 面板的点色', () => {
     offModelKeys: [],
     imageModelKeys: [],
     credits: { total: 165, packages: [], expiringSoon: 0 },
-    // 玩家池：页头那颗「刷新」判的是**池成员**（宿主侧的 `pool.test` 遍历的
-    // 就是它），不是面板上列出的账号行。
+    // 玩家池：「重测账号」判的是**池成员**（宿主侧的 `pool.test` 遍历的
+    // 就是它），不是面板上列出的账号行。默认给一个免费目标模型，这样只验证
+    // 点色/焦点的用例不会被付费确认拦住；付费确认有独立用例。
     pool: {
       enabled: true,
       checkinSupported: true,
       targetModelId: 'qmodel_38max',
       targetModelSource: 'preferred',
+      catalog: [{ id: 'qmodel_38max', name: 'free-model', creditMultiplier: 0 }],
       memberAccountIds: ['a-cur'],
       effectiveMemberAccountIds: ['a-cur'],
       accounts: [],
@@ -388,16 +390,16 @@ describe('composer 面板的点色', () => {
 
   /**
    * 挂载 → 开面板 → 把面板交给断言回调 → 拆卸。
-   * `counts.accountCredits` 数账号表请求次数、`counts.test` 数页头那颗「刷新」
-   * 的探针请求次数（两者都是既有回归点）。
+   * `counts.accountCredits` 数账号表请求次数、`counts.test` 数「重测账号」的
+   * 探针请求次数、`counts.usage` 数 usage 文档读取次数。
    *
    * `pool` 覆盖 usage 文档里的玩家池段（`undefined` = 宿主不发这一段，例如旧
-   * 宿主）。「刷新」判的是**池成员**（宿主侧的 `pool.test` 遍历的就是它），不是
-   * 面板上列出的账号行 —— 所以这两者必须能分别设定。
+   * 宿主）。「重测账号」判的是**池成员**（宿主侧的 `pool.test` 遍历的就是它），
+   * 不是面板上列出的账号行 —— 所以这两者必须能分别设定。
    */
   async function withPanel(
     rows: Record<string, unknown>[],
-    run: (panel: HTMLElement, counts: { accountCredits: number, test: number }) => Promise<void>,
+    run: (panel: HTMLElement, counts: { accountCredits: number, test: number, usage: number }) => Promise<void>,
     /**
      * `openSettings` 回调。**默认不传** —— 一台没挂 Plugins 页的宿主拿不到
      * `pluginNavigation`，那时这颗按钮根本不该存在，而这个默认值正是那种形态。
@@ -406,7 +408,7 @@ describe('composer 面板的点色', () => {
     /** 覆盖 usage 文档里的 `pool` 段；`undefined` = 用默认那份（有成员）。 */
     pool?: Record<string, unknown> | undefined,
   ): Promise<void> {
-    const counts = { accountCredits: 0, test: 0 }
+    const counts = { accountCredits: 0, test: 0, usage: 0 }
     const document_ = pool === undefined ? doc : { ...doc, pool }
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -424,6 +426,7 @@ describe('composer 面板的点色', () => {
       if (url.includes('/pool') && url.includes('action=progress')) {
         return { ok: true, status: 200, json: async () => ({}) } as Response
       }
+      if (url.includes('/usage')) counts.usage += 1
       return { ok: true, status: 200, json: async () => document_ } as Response
     }))
     const container = document.createElement('div')
@@ -583,7 +586,7 @@ describe('composer 面板的点色', () => {
     })
   })
 
-  it('页头有两颗按钮：左边「刷新」（重测玩家池），右边「设置」（打开插件设置页）', async () => {
+  it('页头是免费「重读余额」+「设置」；会花额度的「重测账号」和成本说明单独成行', async () => {
     let opened = 0
     await withPanel([
       { id: 'a-cur', accountName: 'cur', selected: true, current: true },
@@ -601,29 +604,46 @@ describe('composer 面板的点色', () => {
       // 右对齐靠外壳的 auto margin，不靠按钮自己 —— 按钮缺席时标题不该移位。
       expect(settings.parentElement?.className).toBe('dsm-qoder-composer-panel-actions')
 
-      // 左那颗：刷新。它走的是**玩家池**的批量探针 —— 与设置页账号池工具栏
-      // 那颗「一键测试所有账号」同一条路（POST /pool?action=test），所以两处
-      // 测出来的结论必然一致。
-      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
-      expect(refresh).not.toBeNull()
-      expect(refresh.textContent).toBe(t('composer.refresh'))
-      expect(refresh.disabled).toBe(false)
+      // 左那颗：重读余额。只读 usage 与账号表，绝不发探测请求。
+      const reload = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-reload')!
+      expect(reload).not.toBeNull()
+      expect(reload.textContent).toBe(t('composer.reload'))
+      expect(reload.disabled).toBe(false)
       // 循环箭头同样不被播报。
-      const icon = refresh.querySelector('svg.dsm-qoder-composer-panel-refresh-icon')
+      const icon = reload.querySelector('svg.dsm-qoder-composer-panel-reload-icon')
       expect(icon).not.toBeNull()
       expect(icon!.getAttribute('aria-hidden')).toBe('true')
-      // **顺序**：刷新在左、设置在右（先看结论，再去改配置）。
+      // **顺序**：重读余额在左、设置在右（先看数据，再去改配置）。
       const actions = panel.querySelector('.dsm-qoder-composer-panel-actions')!
       expect(Array.from(actions.children).map(child => child.className)).toEqual([
-        'dsm-qoder-composer-panel-refresh',
+        'dsm-qoder-composer-panel-reload',
         'dsm-qoder-composer-panel-settings',
       ])
 
-      await act(async () => { refresh.click() })
+      // 会花额度的重测不在页头，而在单独一行：紧挨着目标模型 / 账号数 / 成本说明。
+      const note = panel.querySelector('.dsm-qoder-composer-panel-retest-note')!
+      expect(note.textContent).toContain(t('composer.retestSummaryFree', { count: '1', model: 'free-model' }))
+      const retest = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
+      expect(retest).not.toBeNull()
+      expect(retest.textContent).toBe(t('composer.retest'))
+      expect(retest.disabled).toBe(false)
+      expect(retest.getAttribute('aria-describedby')).toBe(note.id)
+
+      const usageBefore = counts.usage
+      const accountCreditsBefore = counts.accountCredits
+      await act(async () => { reload.click() })
       await act(async () => { await new Promise(r => setTimeout(r, 0)) })
-      // 它发的是批量探针请求。
+      expect(counts.usage).toBe(usageBefore + 1)
+      expect(counts.accountCredits).toBe(accountCreditsBefore + 1)
+      expect(counts.test).toBe(0)
+      expect(retest.textContent).toBe(t('composer.retest'))
+
+      // 免费模型且未放大 probe：点「重测账号」直接发一次玩家池批量探针，
+      // 和设置页账号池工具栏是同一条路（POST /pool?action=test）。
+      await act(async () => { retest.click() })
+      await act(async () => { await new Promise(r => setTimeout(r, 0)) })
       expect(counts.test).toBe(1)
-      // 点「刷新」**不**关面板：用户要看的就是圆点一行一行翻新。
+      // 点「重测账号」**不**关面板：用户要看的就是圆点一行一行翻新。
       expect(document.querySelector('.dsm-qoder-composer-panel')).not.toBeNull()
 
       await act(async () => { settings.click() })
@@ -634,38 +654,39 @@ describe('composer 面板的点色', () => {
     }, () => { opened += 1 })
   })
 
-  it('没有池成员时，「刷新」那颗是禁用的（而不是点下去才发现没事可做）', async () => {
-    // 两种「没有可测的东西」：宿主不发 pool 段（旧宿主）、池成员名单空。它们都
-    // 该得到同一颗置灰的按钮。
+  it('没有池成员时，「重测账号」是禁用的并说明原因；免费的「重读余额」仍可用', async () => {
     await withPanel([
       { id: 'a-cur', accountName: 'cur', selected: true, current: true },
     ], async (panel) => {
-      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
-      expect(refresh).not.toBeNull()
-      expect(refresh.disabled).toBe(true)
+      const retest = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
+      expect(retest).not.toBeNull()
+      expect(retest.disabled).toBe(true)
+      expect(panel.querySelector('.dsm-qoder-composer-panel-retest-note')?.textContent).toContain(t('composer.retestNoMembers'))
+      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-reload')!.disabled).toBe(false)
     }, undefined, {
       enabled: true,
       checkinSupported: true,
       targetModelId: 'qmodel_38max',
       targetModelSource: 'preferred',
+      catalog: [{ id: 'qmodel_38max', name: 'free-model', creditMultiplier: 0 }],
       memberAccountIds: [],
       effectiveMemberAccountIds: [],
       accounts: [],
     })
   })
 
-  it('池关着时「刷新」那颗**照样可点**（手动动作不受池开关约束）', async () => {
+  it('池关着时「重测账号」那类手动动作**照样可做**（不受池开关约束）', async () => {
     // 宿主的 `pool.test` 走 `scope = prefs.memberAccountIds`——它**不看**池的开关：
     // 池的开关管的是「插件要不要替用户自动选号/换号」，不是「用户能不能对勾选过
     // 的号点一下测试」（workbuddy 在那边把这条写成了显式理由）。
-    // 若这里按 `pool.enabled` 判定，池关着的用户就点不到那颗按钮，而宿主明明会
-    // 照跑 —— 按钮会「点不动」，但请求其实是能发的。
+    // 若这里按 `pool.enabled` 判定，池关着的用户就点不到那颗按钮，而宿主明明会照跑。
+    // 目标模型给免费模型：这条只断「开关不影响可测性」，不掺付费确认。
     await withPanel([
       { id: 'a-cur', accountName: 'cur', selected: true, current: true },
     ], async (panel, counts) => {
-      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
-      expect(refresh.disabled).toBe(false)
-      await act(async () => { refresh.click() })
+      const retest = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
+      expect(retest.disabled).toBe(false)
+      await act(async () => { retest.click() })
       await act(async () => { await new Promise(r => setTimeout(r, 0)) })
       expect(counts.test).toBe(1)
     }, undefined, {
@@ -673,13 +694,154 @@ describe('composer 面板的点色', () => {
       checkinSupported: true,
       targetModelId: 'qmodel_38max',
       targetModelSource: 'preferred',
+      catalog: [{ id: 'qmodel_38max', name: 'free-model', creditMultiplier: 0 }],
       memberAccountIds: ['a-cur'],
       effectiveMemberAccountIds: ['a-cur'],
       accounts: [],
     })
   })
 
-  it('宿主没挂 Plugins 页时，页头不渲染那颗按钮（而不是渲染一个点了没反应的）', async () => {
+  it('付费模型：常驻说明写清目标模型/账号数/成本，取消或 Esc 不发探测，确认后才发', async () => {
+    const paidPool = {
+      enabled: true,
+      checkinSupported: true,
+      targetModelId: 'paid-model-id',
+      targetModelSource: 'preferred',
+      catalog: [{ id: 'paid-model-id', name: 'paid-model', creditMultiplier: 0.5 }],
+      probeInputTokens: 0,
+      memberAccountIds: ['a-cur', 'a-other'],
+      effectiveMemberAccountIds: ['a-cur', 'a-other'],
+      accounts: [],
+    }
+    await withPanel([
+      { id: 'a-cur', accountName: 'cur', selected: true, current: true },
+    ], async (panel, counts) => {
+      const note = panel.querySelector('.dsm-qoder-composer-panel-retest-note')!
+      expect(note.textContent).toBe(t('composer.retestSummaryPaid', { count: '2', model: 'paid-model' }))
+      const retest = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
+      expect(retest.disabled).toBe(false)
+      expect(panel.querySelector('[role="alertdialog"]')).toBeNull()
+
+      // 第一下不是发起请求，而是打开确认；默认焦点落在不会花钱的「取消」上。
+      await act(async () => { retest.click() })
+      expect(counts.test).toBe(0)
+      let confirm = panel.querySelector('[role="alertdialog"]')!
+      expect(confirm).not.toBeNull()
+      expect(confirm.textContent).toContain(t('composer.retestConfirmTitle'))
+      expect(confirm.textContent).toContain(t('composer.retestConfirmReasonPaid'))
+      expect(confirm.textContent).toContain('paid-model')
+      expect(confirm.textContent).toContain('2')
+      const cancel = confirm.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-confirm-cancel')!
+      expect(document.activeElement).toBe(cancel)
+
+      // 取消：确认块消失、焦点回重测按钮、一个探测请求都没发。
+      await act(async () => { cancel.click() })
+      expect(panel.querySelector('[role="alertdialog"]')).toBeNull()
+      expect(counts.test).toBe(0)
+      expect(document.activeElement).toBe(retest)
+      expect(retest.disabled).toBe(false)
+
+      // Esc 也只取消确认，不关闭整个面板。
+      await act(async () => { retest.click() })
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(panel.querySelector('[role="alertdialog"]')).toBeNull()
+      expect(document.querySelector('.dsm-qoder-composer-panel')).toBe(panel)
+      expect(counts.test).toBe(0)
+      expect(document.activeElement).toBe(retest)
+
+      // 明确确认后才真正发一次「重测」。按钮在飞时变「正在重测…」并禁用。
+      await act(async () => { retest.click() })
+      confirm = panel.querySelector('[role="alertdialog"]')!
+      const ok = confirm.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-confirm-ok')!
+      await act(async () => { ok.click() })
+      expect(panel.querySelector('[role="alertdialog"]')).toBeNull()
+      expect(counts.test).toBe(1)
+      await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+      expect(counts.test).toBe(1)
+      expect(retest.disabled).toBe(false)
+    }, undefined, paidPool)
+  })
+
+  it('放大探针体积：即使自动选中的是免费模型也先确认；免费说明仍不冒充扣积分', async () => {
+    const largeFreePool = {
+      enabled: true,
+      checkinSupported: true,
+      targetModelId: 'free-id',
+      targetModelSource: 'free',
+      catalog: [{ id: 'free-id', name: 'free-model', creditMultiplier: 0 }],
+      probeInputTokens: 50_000,
+      memberAccountIds: ['a-cur'],
+      effectiveMemberAccountIds: ['a-cur'],
+      accounts: [],
+    }
+    await withPanel([
+      { id: 'a-cur', accountName: 'cur', selected: true, current: true },
+    ], async (panel, counts) => {
+      const note = panel.querySelector('.dsm-qoder-composer-panel-retest-note')!
+      expect(note.textContent).toContain(t('composer.retestSummaryFreeAuto', { count: '1', model: 'free-model' }))
+      expect(note.textContent).toContain(t('composer.retestLargeProbe', { tokens: '50', default: '25' }))
+      const retest = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
+
+      await act(async () => { retest.click() })
+      expect(counts.test).toBe(0)
+      const confirm = panel.querySelector('[role="alertdialog"]')!
+      expect(confirm).not.toBeNull()
+      expect(confirm.textContent).toContain(t('composer.retestConfirmReasonLarge', { tokens: '50', default: '25' }))
+      expect(confirm.textContent).not.toContain(t('composer.retestConfirmReasonPaid'))
+      const ok = confirm.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-confirm-ok')!
+      await act(async () => { ok.click() })
+      expect(counts.test).toBe(1)
+    }, undefined, largeFreePool)
+  })
+
+  it('自动免费模型 + 默认探针：不弹确认、不宣称扣积分，直接重测', async () => {
+    const autoFreePool = {
+      enabled: true,
+      checkinSupported: true,
+      targetModelId: 'free-id',
+      targetModelSource: 'free',
+      catalog: [{ id: 'free-id', name: 'free-model', creditMultiplier: 0 }],
+      probeInputTokens: 0,
+      memberAccountIds: ['a-cur'],
+      effectiveMemberAccountIds: ['a-cur'],
+      accounts: [],
+    }
+    await withPanel([
+      { id: 'a-cur', accountName: 'cur', selected: true, current: true },
+    ], async (panel, counts) => {
+      const note = panel.querySelector('.dsm-qoder-composer-panel-retest-note')!
+      expect(note.textContent).toBe(t('composer.retestSummaryFreeAuto', { count: '1', model: 'free-model' }))
+      const retest = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
+      await act(async () => { retest.click() })
+      expect(panel.querySelector('[role="alertdialog"]')).toBeNull()
+      expect(counts.test).toBe(1)
+    }, undefined, autoFreePool)
+  })
+
+  it('没有测试模型（none/stale）：重测禁用并写明原因，重读余额仍可用', async () => {
+    const noTargetPool = {
+      enabled: true,
+      checkinSupported: true,
+      targetModelId: '',
+      targetModelSource: 'none',
+      catalog: [],
+      probeInputTokens: 0,
+      memberAccountIds: ['a-cur'],
+      effectiveMemberAccountIds: ['a-cur'],
+      accounts: [],
+    }
+    await withPanel([
+      { id: 'a-cur', accountName: 'cur', selected: true, current: true },
+    ], async (panel) => {
+      expect(panel.querySelector('.dsm-qoder-composer-panel-retest-note')?.textContent).toBe(t('composer.retestNoTarget'))
+      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!.disabled).toBe(true)
+      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-reload')!.disabled).toBe(false)
+    }, undefined, noTargetPool)
+  })
+
+  it('宿主没挂 Plugins 页时，页头不渲染设置按钮（而不是渲染一个点了没反应的）', async () => {
     // 一台不声明 `pluginNavigation` 的宿主没有可去的地方。渲染一颗死按钮比
     // 干脆不渲染更糟 —— 用户会以为它坏了。
     await withPanel([
@@ -689,8 +851,9 @@ describe('composer 面板的点色', () => {
       // 但那个外壳**仍在**：页头排布在两种情形下必须一致，否则按钮消失时
       // 标题会因为 auto margin 一起消失而左移。
       expect(panel.querySelector('.dsm-qoder-composer-panel-actions')).not.toBeNull()
-      // 「刷新」不依赖任何宿主服务（走本插件自己的池路由），所以它照常在。
-      expect(panel.querySelector('button.dsm-qoder-composer-panel-refresh')).not.toBeNull()
+      // 「重读余额」与「重测账号」不依赖任何宿主服务（走本插件自己的路由），所以照常在。
+      expect(panel.querySelector('button.dsm-qoder-composer-panel-reload')).not.toBeNull()
+      expect(panel.querySelector('button.dsm-qoder-composer-panel-retest-button')).not.toBeNull()
     })
   })
 
@@ -729,7 +892,7 @@ describe('composer 面板的点色', () => {
 })
 
 /**
- * 页头控件的 CSS 契约。
+ * 页头与重测/确认控件的 CSS 契约。
  *
  * 与组件测试同一条纪律，但断的是**样式表本身**：组件测试跑在 jsdom 里，而 jsdom
  * 不做样式计算，所以「按钮用了哪个类」能断，「那颗药丸有没有底色」断不了 —— 它
@@ -749,22 +912,31 @@ describe('页头控件的 CSS 契约', () => {
       'dsm-qoder-composer-panel-settings',
       'dsm-qoder-composer-panel-settings-icon',
       'dsm-qoder-composer-panel-settings-label',
-      'dsm-qoder-composer-panel-refresh',
-      'dsm-qoder-composer-panel-refresh-icon',
-      'dsm-qoder-composer-panel-refresh-label',
+      'dsm-qoder-composer-panel-reload',
+      'dsm-qoder-composer-panel-reload-icon',
+      'dsm-qoder-composer-panel-reload-label',
+      'dsm-qoder-composer-panel-retest',
+      'dsm-qoder-composer-panel-retest-note',
+      'dsm-qoder-composer-panel-retest-button',
+      'dsm-qoder-composer-panel-confirm',
+      'dsm-qoder-composer-panel-confirm-title',
+      'dsm-qoder-composer-panel-confirm-body',
+      'dsm-qoder-composer-panel-confirm-actions',
+      'dsm-qoder-composer-panel-confirm-cancel',
+      'dsm-qoder-composer-panel-confirm-ok',
     ]) {
       expect(QODER_COMPOSER_CSS, `${name} 应当有规则`).toContain(`.${name}{`)
     }
   })
 
-  it('「刷新」是**透明底**的安静药丸，「设置」才是有底色的那颗', () => {
-    // 参照图（workbuddy 真实宿主里的渲染）：刷新是灰字透明底，设置是淡紫底深色字。
+  it('「重读余额」是**透明底**的安静药丸，「设置」才是有底色的那颗', () => {
+    // 参照图（workbuddy 真实宿主里的渲染）：重读是灰字透明底，设置是淡紫底深色字。
     // 两个一样响的胶囊会让页头读成一条工具栏，而「设置」是那个离开面板的动作。
-    const refresh = ruleOf('dsm-qoder-composer-panel-refresh')
-    expect(refresh).toContain('background:transparent')
-    expect(refresh).not.toContain('background:rgba')
+    const reload = ruleOf('dsm-qoder-composer-panel-reload')
+    expect(reload).toContain('background:transparent')
+    expect(reload).not.toContain('background:rgba')
     // 文字用次级色。
-    expect(refresh).toContain('color:var(--dsw-alias-label-secondary')
+    expect(reload).toContain('color:var(--dsw-alias-label-secondary')
     // 设置那颗有底色（强调色 10%），且用宿主主题变量而不是写死 RGB。
     const settings = ruleOf('dsm-qoder-composer-panel-settings')
     expect(settings).toContain('background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 10%,transparent)')
@@ -779,19 +951,28 @@ describe('页头控件的 CSS 契约', () => {
     expect(wrapper).toContain('margin-left:auto')
     expect(wrapper).toContain('display:flex')
     expect(ruleOf('dsm-qoder-composer-panel-settings')).not.toContain('margin-left:auto')
-    expect(ruleOf('dsm-qoder-composer-panel-refresh')).not.toContain('margin-left:auto')
+    expect(ruleOf('dsm-qoder-composer-panel-reload')).not.toContain('margin-left:auto')
   })
 
-  it('批次在飞时箭头会转，且减弱动效下**不消失**（它是「还活着」的唯一提示）', () => {
-    expect(QODER_COMPOSER_CSS).toContain('.dsm-qoder-composer-panel-refresh-icon-spin{animation:')
+  it('只读重读在飞时箭头会转，且减弱动效下**不消失**（它是「还活着」的唯一提示）', () => {
+    expect(QODER_COMPOSER_CSS).toContain('.dsm-qoder-composer-panel-reload-icon-spin{animation:')
     // 减弱动效下改成变暗，而不是 `animation:none` 之后什么都不剩。样式表里有**两段**
-    // `prefers-reduced-motion` 块（设置按钮一段、刷新按钮一段），所以逐段看。
+    // `prefers-reduced-motion` 块（设置/重读按钮一段、重测按钮一段），所以逐段看。
     const blocks = QODER_COMPOSER_CSS.match(/@media \(prefers-reduced-motion:reduce\)\{[^@]*?\n\}/g) ?? []
-    const mentions = blocks.some(block => block.includes('dsm-qoder-composer-panel-refresh-icon-spin'))
-    expect(mentions, '减弱动效的块里必须有刷新箭头那条规则').toBe(true)
+    const mentions = blocks.some(block => block.includes('dsm-qoder-composer-panel-reload-icon-spin'))
+    expect(mentions, '减弱动效的块里必须有重读箭头那条规则').toBe(true)
     // 变暗，而不是消失。
-    const dimmed = blocks.find(block => block.includes('dsm-qoder-composer-panel-refresh-icon-spin')) ?? ''
+    const dimmed = blocks.find(block => block.includes('dsm-qoder-composer-panel-reload-icon-spin')) ?? ''
     expect(dimmed).toContain('opacity:')
+  })
+
+  it('「重测账号」与付费确认按钮有可见边框/底色和最小 24px 高度（不是无样式的原生按钮）', () => {
+    const retest = ruleOf('dsm-qoder-composer-panel-retest-button')
+    expect(retest).toContain('border:1px solid')
+    expect(retest).toContain('min-height:24px')
+    const confirmButtons = /\.dsm-qoder-composer-panel-confirm-cancel,\s*\.dsm-qoder-composer-panel-confirm-ok\{([^}]*)\}/
+      .exec(QODER_COMPOSER_CSS)?.[1] ?? ''
+    expect(confirmButtons).toContain('min-height:24px')
   })
 })
 
@@ -911,6 +1092,11 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
       imageModelKeys: [],
       pool: {
         enabled: true,
+        checkinSupported: true,
+        targetModelId: 'qmodel_38max',
+        targetModelSource: 'preferred',
+        catalog: [{ id: 'qmodel_38max', name: 'free-model', creditMultiplier: 0 }],
+        probeInputTokens: 0,
         memberAccountIds: ['a1'],
         effectiveMemberAccountIds: ['a1'],
         accounts: [{ accountId: 'a1', accountName: 'acct-a', current: true, credits: 888 }],
@@ -958,7 +1144,7 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
       expect(foot()).not.toContain('composer.dataStale')
 
       nowSpy.mockReturnValue(t0 + 120_000)
-      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
+      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
       expect(refresh.disabled).toBe(false)
       await act(async () => { refresh.click() })
       await waitTick(20)
@@ -1055,7 +1241,7 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
       await waitTick()
       let panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
       await act(async () => {
-        panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!.click()
+        panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!.click()
       })
       await waitTick()
       expect(cnTestStarted).toBe(true)
@@ -1067,7 +1253,7 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
       await waitTick(20)
       panel = document.querySelector('.dsm-qoder-composer-panel') as HTMLElement
       expect(panel).not.toBeNull()
-      const refreshAfterSwitch = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
+      const refreshAfterSwitch = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
       expect(refreshAfterSwitch.disabled).toBe(false)
       await act(async () => { refreshAfterSwitch.click() })
       await waitTick()
@@ -1082,7 +1268,7 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
       })
       await waitTick(20)
       expect(panel.querySelector('.dsm-qoder-composer-panel-error')).toBeNull()
-      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!.disabled).toBe(true)
+      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!.disabled).toBe(true)
       // 等过一个轮询周期：旧区 interval 已被切区清理，不会再请求 region=cn 的 progress。
       await waitTick(1_650)
       expect(progressUrls.slice(progressBefore).every(url => !url.includes('region=cn'))).toBe(true)
@@ -1093,7 +1279,7 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
       })
       await waitTick(30)
       expect(panel.querySelector('.dsm-qoder-composer-panel-error')).toBeNull()
-      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!.disabled).toBe(false)
+      expect(panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!.disabled).toBe(false)
     } finally {
       cnTest.resolve(ok({ ok: true }))
       globalTest.resolve(ok({ ok: true }))
@@ -1140,18 +1326,21 @@ describe('ComposerCredits 回归：usage 时刻 / 跨区竞态 / 弹层焦点', 
 
       let panel = await openPanel()
       expect(document.activeElement).toBe(panel)
-      const refresh = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-refresh')!
+      const first = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-reload')!
       const settings = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-settings')!
+      const last = panel.querySelector<HTMLButtonElement>('button.dsm-qoder-composer-panel-retest-button')!
       await key({ key: 'Tab' })
-      expect(document.activeElement).toBe(refresh)
+      expect(document.activeElement).toBe(first)
+      expect(first).not.toBe(last)
+      expect(settings).not.toBe(first)
       // 中间顺序由浏览器原生 Tab 负责；这里验证边界循环：最后一项 Tab 回第一项。
-      await act(async () => { settings.focus() })
+      await act(async () => { last.focus() })
       await key({ key: 'Tab' })
-      expect(document.activeElement).toBe(refresh)
+      expect(document.activeElement).toBe(first)
       // 第一项 Shift+Tab 回到最后一项。
-      await act(async () => { refresh.focus() })
+      await act(async () => { first.focus() })
       await key({ key: 'Tab', shiftKey: true })
-      expect(document.activeElement).toBe(settings)
+      expect(document.activeElement).toBe(last)
 
       await key({ key: 'Escape' })
       await waitTick()

@@ -134,33 +134,78 @@ describe('两个模型徽标的悬停文案', () => {
 })
 
 /**
- * 页头那颗「刷新」的文案。
+ * 输入框积分面板的两个动作：免费「重读余额」与显式「重测账号」。
  *
  * 断言的是**真实**的 locale 表（不是测试替身 `t`——它只回显 key，永远看不见缺
  * 翻译或丢掉成本说明的提示）。
  *
- * 为什么提示里必须写明成本：「刷新」听起来是免费重读，而它底下是一批真实的探测
+ * 为什么必须分开写：「刷新」听起来是免费重读，而旧控件底下是一批真实的探测
  * ——花积分、最长约一分钟。让人意外掏钱的控件，比标签长一点的控件更糟。
  */
-describe('页头「刷新」控件的文案', () => {
-  it('标签按**结果**命名，不按机制命名（机制是探测，读者要的是「这张表变最新」）', () => {
+describe('积分面板「重读余额 / 重测账号」的文案', () => {
+  it('重读余额的标签与提示都说明它是免费的只读操作，不夹探测动作', () => {
     for (const dictionary of [en, zh]) {
-      // 卡片里还有逐账号的「测试」，标签写成「测试」会被读成「测当前账号」。
-      expect(dictionary['composer.refresh']).not.toContain('test')
-      expect(dictionary['composer.refresh']).not.toContain('测')
-      expect(dictionary['composer.refresh'].length).toBeGreaterThan(0)
+      expect(dictionary['composer.reload'].length).toBeGreaterThan(0)
+      expect(dictionary['composer.reloading'].length).toBeGreaterThan(0)
+      expect(dictionary['composer.reloadHint'].length).toBeGreaterThan(20)
     }
+    expect(en['composer.reload']).not.toMatch(/test|probe/i)
+    expect(zh['composer.reload']).not.toMatch(/测|探测/)
+    expect(en['composer.reloadHint']).toMatch(/without sending test requests/i)
+    expect(en['composer.reloadHint']).toMatch(/does not spend credits/i)
+    expect(zh['composer.reloadHint']).toMatch(/不发送测试请求/)
+    expect(zh['composer.reloadHint']).toMatch(/不消耗积分/)
   })
 
-  it('提示里必须同时说出机制与代价（探测 + 积分）', () => {
+  it('重测账号的标签与提示写明真实请求与积分成本', () => {
     for (const dictionary of [en, zh]) {
-      const hint = dictionary['composer.refreshHint']
-      expect(hint.length).toBeGreaterThan(20)
+      expect(dictionary['composer.retest'].length).toBeGreaterThan(0)
+      expect(dictionary['composer.retesting'].length).toBeGreaterThan(0)
+      expect(dictionary['composer.retestHint'].length).toBeGreaterThan(20)
     }
-    expect(en['composer.refreshHint']).toMatch(/probe/i)
-    expect(en['composer.refreshHint']).toMatch(/credit/i)
-    expect(zh['composer.refreshHint']).toMatch(/探测/)
-    expect(zh['composer.refreshHint']).toMatch(/积分/)
+    expect(en['composer.retestHint']).toMatch(/real test request/i)
+    expect(en['composer.retestHint']).toMatch(/spends credits/i)
+    expect(zh['composer.retestHint']).toMatch(/真实测试请求/)
+    expect(zh['composer.retestHint']).toMatch(/会消耗积分/)
+  })
+
+  it('付费、自动免费与放大体积的摘要/确认文案都带模型、数量与代价', () => {
+    const paid = render(en['composer.retestSummaryPaid'], { model: 'paid-model', count: '3' })
+    expect(paid).toContain('paid-model')
+    expect(paid).toContain('3')
+    expect(paid).toMatch(/spending credits/i)
+    expect(render(zh['composer.retestSummaryPaid'], { model: '付费模型', count: '3' })).toMatch(/付费模型.*3.*消耗积分/)
+
+    const freeAuto = render(en['composer.retestSummaryFreeAuto'], { model: 'free-model', count: '2' })
+    expect(freeAuto).toMatch(/auto-selected free model/i)
+    expect(freeAuto).toMatch(/no credit cost/i)
+    expect(render(zh['composer.retestSummaryFreeAuto'], { model: '免费模型', count: '2' })).toMatch(/自动.*免费.*不消耗积分/)
+
+    const large = render(en['composer.retestLargeProbe'], { tokens: '50', default: '25' })
+    expect(large).toContain('50K')
+    expect(large).toContain('25K')
+    expect(large).toMatch(/limits/i)
+    expect(render(zh['composer.retestLargeProbe'], { tokens: '50', default: '25' })).toMatch(/50K.*25K.*限流/)
+
+    const confirm = render(en['composer.retestConfirmBody'], {
+      count: '2',
+      model: 'paid-model',
+      reason: en['composer.retestConfirmReasonPaid'],
+    })
+    expect(confirm).toContain('paid-model')
+    expect(confirm).toContain('2')
+    expect(confirm).toMatch(/spends credits/i)
+    expect(en['composer.retestConfirmCancel']).toBe('Cancel')
+    expect(zh['composer.retestConfirmCancel']).toBe('取消')
+    expect(en['composer.retestConfirm'].length).toBeGreaterThan(0)
+    expect(zh['composer.retestConfirm'].length).toBeGreaterThan(0)
+  })
+
+  it('没有池成员 / 没有测试模型时给出不可重测的原因', () => {
+    expect(en['composer.retestNoMembers']).toMatch(/no pool members/i)
+    expect(zh['composer.retestNoMembers']).toMatch(/未勾选成员/)
+    expect(en['composer.retestNoTarget']).toMatch(/no test model/i)
+    expect(zh['composer.retestNoTarget']).toMatch(/没有可用的测试模型/)
   })
 
   it('每一条文案都是**纯文本**：不夹 markdown 记号（它们会原样显示成星号）', () => {
@@ -187,14 +232,14 @@ describe('页头「刷新」控件的文案', () => {
     expect(en['row.showCampaignsHint']).toMatch(/account pool/i)
   })
 
-  it('账号状态刷新失败与积分刷新失败是**两条**不同的消息', () => {
-    // 两行都写「刷新失败」会让读者分不清是哪一次刷新坏了 —— 积分读取失败与
-    // 账号状态重测是两件事，共用一个 key 就等于把其中一条永久藏起来。
-    expect(en['composer.refreshAccountsFailed']).not.toBe(en['composer.refreshFailed'])
-    expect(zh['composer.refreshAccountsFailed']).not.toBe(zh['composer.refreshFailed'])
-    // 账号那条要说清是「账号状态」这一层。
-    expect(en['composer.refreshAccountsFailed']).toMatch(/account/i)
-    expect(zh['composer.refreshAccountsFailed']).toMatch(/账号/)
+  it('账号重测失败与积分读取失败是**两条**不同的消息', () => {
+    // 两行都写「刷新失败」会让读者分不清是哪一次操作坏了 —— 积分读取失败与
+    // 账号重测是两件事，共用一个 key 就等于把其中一条永久藏起来。
+    expect(en['composer.retestFailed']).not.toBe(en['composer.refreshFailed'])
+    expect(zh['composer.retestFailed']).not.toBe(zh['composer.refreshFailed'])
+    // 账号那条要说清是「账号」这一层。
+    expect(en['composer.retestFailed']).toMatch(/account/i)
+    expect(zh['composer.retestFailed']).toMatch(/账号/)
   })
 })
 

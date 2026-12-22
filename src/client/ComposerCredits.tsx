@@ -16,7 +16,7 @@
  *
  * @module dsh-connect-qoder/client/ComposerCredits
  */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useAnchoredPosition, useDismissOnOutsidePointer } from './popover.ts'
 import {
@@ -36,6 +36,7 @@ import { QODER_COMPOSER_CSS } from './styles.ts'
 import { installPluginStyle } from './style-injector.ts'
 import { pollMinutesOf } from '../status-paths.ts'
 import type { QoderWebAccountCredit, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
+import { DEFAULT_PROBE_INPUT_TOKENS, resolveProbeInputTokens } from '../probe.ts'
 import type { QoderSettingsKey, Translate } from './locales.ts'
 
 /** A credit bucket as sent by the Host (newer Hosts may add `counted: false`). */
@@ -343,6 +344,15 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   const [testing, setTesting] = useState(false)
   /** The last pool batch failed to start. */
   const [testFailed, setTestFailed] = useState(false)
+  /** A free balance re-read (usage document + account table) is in flight. */
+  const [reloading, setReloading] = useState(false)
+  /**
+   * The retest confirmation key the user opened. Storing the whole context, not
+   * a boolean, makes a changed target/count/size invalidate the pending confirm
+   * instead of switching a confirmation the user saw for one scope into a
+   * different paid request.
+   */
+  const [pendingRetestKey, setPendingRetestKey] = useState<string | undefined>(undefined)
   /**
    * usage 读的在飞记账，与账号表那条 {@link fetchAccountCredits} 同规：
    *
@@ -371,7 +381,15 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   /** 批量测试 / 切换账号的在途代次与计时器：旧区域的结果不能碰新区域的状态。 */
   const testBatchRef = useRef(0)
   const switchSeqRef = useRef(0)
+  const reloadSeqRef = useRef(0)
   const testTimerRef = useRef<number | undefined>(undefined)
+  const retestButtonRef = useRef<HTMLButtonElement | null>(null)
+  const confirmCancelRef = useRef<HTMLButtonElement | null>(null)
+  const confirmOpenRef = useRef(false)
+  const restoreRetestFocusRef = useRef(false)
+  const retestNoteId = useId()
+  const retestConfirmTitleId = useId()
+  const retestConfirmBodyId = useId()
   /** 焦点管理：关闭时把焦点还给触发器，除非这次关闭是在跳转到设置页。 */
   const wasOpenRef = useRef(false)
   const skipRestoreFocusRef = useRef(false)
@@ -383,6 +401,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
       mounted.current = false
       testBatchRef.current += 1
       switchSeqRef.current += 1
+      reloadSeqRef.current += 1
       if (testTimerRef.current !== undefined) {
         window.clearInterval(testTimerRef.current)
         testTimerRef.current = undefined
@@ -534,6 +553,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     usageReadGeneration.current += 1
     testBatchRef.current += 1
     switchSeqRef.current += 1
+    reloadSeqRef.current += 1
     if (testTimerRef.current !== undefined) {
       window.clearInterval(testTimerRef.current)
       testTimerRef.current = undefined
@@ -545,6 +565,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     setAccountsError(undefined)
     setBusy(false)
     setSwitchingId(undefined)
+    setReloading(false)
+    setPendingRetestKey(undefined)
     setTesting(false)
     setTestFailed(false)
   }, [activeRegion])
@@ -590,6 +612,10 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     if (!open) return undefined
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
+        if (confirmOpenRef.current) {
+          cancelRetestConfirm()
+          return
+        }
         setOpen(false)
         return
       }
@@ -631,6 +657,13 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     }
   }, [open])
 
+  // A confirmation is a deliberate stop before spending credits: put the
+  // keyboard focus on the non-destructive choice, and return to the retest
+  // trigger after cancelling (also handled by Escape above).
+  useEffect(() => {
+    if (open && pendingRetestKey !== undefined) confirmCancelRef.current?.focus()
+  }, [open, pendingRetestKey])
+
   // Focus the dialog once its position is known (position starts null while hidden).
   useEffect(() => {
     if (!open) {
@@ -641,6 +674,108 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     focusedOnOpenRef.current = true
     panelRef.current?.focus()
   }, [open, position])
+
+  const signedIn = usage?.status === 'signed-in' ? usage : undefined
+  const retestPool = signedIn?.pool
+  const retestMembers = retestPool?.effectiveMemberAccountIds ?? retestPool?.memberAccountIds
+  const retestMemberCount = retestMembers?.length ?? 0
+  const retestModelId = retestPool?.targetModelId
+  const retestModel = retestModelId === undefined
+    ? undefined
+    : retestPool?.catalog?.find(model => model.id === retestModelId)
+  const retestModelName = retestModel?.name ?? retestModelId ?? ''
+  const retestTargetMissing = retestModelId === undefined
+    || retestModelId === ''
+    || retestPool?.targetModelSource === 'none'
+    || retestPool?.targetModelSource === 'stale'
+  const retestCanRun = retestMembers !== undefined && retestMemberCount > 0 && !retestTargetMissing
+  const retestAutoFree = retestPool?.targetModelSource === 'free'
+  /** Only an explicitly zero multiplier counts as free; absent/unknown is treated as paid. */
+  const retestTargetFree = retestAutoFree || retestModel?.creditMultiplier === 0
+  const retestProbeTokens = resolveProbeInputTokens(retestPool?.probeInputTokens)
+  const retestProbeEnlarged = retestProbeTokens > DEFAULT_PROBE_INPUT_TOKENS
+  const retestNeedsConfirm = retestCanRun && (!retestTargetFree || retestProbeEnlarged)
+  const retestSummary = retestMemberCount === 0
+    ? t('composer.retestNoMembers')
+    : !retestCanRun
+      ? t('composer.retestNoTarget')
+      : t(
+          retestTargetFree
+            ? (retestAutoFree ? 'composer.retestSummaryFreeAuto' : 'composer.retestSummaryFree')
+            : 'composer.retestSummaryPaid',
+          { count: String(retestMemberCount), model: retestModelName },
+        )
+  const retestSizeNote = retestProbeEnlarged
+    ? t('composer.retestLargeProbe', {
+        tokens: String(retestProbeTokens / 1000),
+        default: String(DEFAULT_PROBE_INPUT_TOKENS / 1000),
+      })
+    : undefined
+  const retestNote = retestSizeNote === undefined ? retestSummary : `${retestSummary} ${retestSizeNote}`
+  /**
+   * Identity of the paid action the confirmation was opened for. A background
+   * poll that changes the model / member count / probe size invalidates the
+   * pending confirmation instead of silently turning it into a different bill.
+   */
+  const retestConfirmationKey = [
+    activeRegion ?? '',
+    retestModelId ?? '',
+    retestModelName,
+    String(retestMemberCount),
+    String(retestProbeTokens),
+    retestTargetFree ? 'free' : 'paid',
+  ].join('|')
+  const retestConfirmOpen = pendingRetestKey !== undefined
+    && pendingRetestKey === retestConfirmationKey
+    && retestNeedsConfirm
+  confirmOpenRef.current = retestConfirmOpen
+  const retestSizeArgs = {
+    tokens: String(retestProbeTokens / 1000),
+    default: String(DEFAULT_PROBE_INPUT_TOKENS / 1000),
+  }
+  const retestConfirmReason = !retestNeedsConfirm
+    ? ''
+    : retestTargetFree
+      ? t('composer.retestConfirmReasonLarge', retestSizeArgs)
+      : retestProbeEnlarged
+        ? t('composer.retestConfirmReasonPaidLarge', retestSizeArgs)
+        : t('composer.retestConfirmReasonPaid')
+
+  useEffect(() => {
+    setPendingRetestKey(undefined)
+  }, [retestConfirmationKey])
+
+  // 取消确认后回到「重测账号」：不能在取消的同一个 tick 里 focus，
+  // 那时按钮还带着确认态的 disabled，focus() 会被浏览器忽略。
+  useEffect(() => {
+    if (retestConfirmOpen || !restoreRetestFocusRef.current) return
+    restoreRetestFocusRef.current = false
+    retestButtonRef.current?.focus()
+  }, [retestConfirmOpen])
+
+  function cancelRetestConfirm(): void {
+    restoreRetestFocusRef.current = true
+    setPendingRetestKey(undefined)
+  }
+
+  /**
+   * 免费的重读余额：只读 usage 文档与逐账号余额表，**不发探测请求**。
+   * 与「重测账号」分开是为了不让只读动作意外花掉额度。
+   */
+  const reloadBalances = async (): Promise<void> => {
+    if (activeRegion === undefined || busy || reloading || testing || switchingId !== undefined) return
+    const region = activeRegion
+    const token = ++reloadSeqRef.current
+    setPendingRetestKey(undefined)
+    setReloading(true)
+    try {
+      await Promise.all([fetchUsage(), fetchAccountCredits(undefined, true)])
+    } finally {
+      if (mounted.current && activeRegionRef.current === region && reloadSeqRef.current === token) {
+        setReloading(false)
+      }
+    }
+  }
 
   const switchTo = async (accountId: string): Promise<void> => {
     if (settingsScope === undefined) return
@@ -671,7 +806,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   }
 
   /**
-   * 「刷新」：把玩家池里的每个成员真跑一次探针。
+   * 「重测账号」：把玩家池里的每个成员真跑一次探针。
    *
    * 面板回答的是「谁在服务、还剩多少」，而圆点与第二行的原因（被拒绝／用量
    * 达上限／限流 · 约 N 分钟后解禁）全部来自**探针结论**——只读余额读不出
@@ -688,7 +823,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
    * 测试前的旧账上。
    */
   const runTestAll = async (): Promise<void> => {
-    if (activeRegion === undefined || testing || busy || switchingId !== undefined) return
+    if (activeRegion === undefined || testing || busy || reloading || switchingId !== undefined) return
+    if (!retestCanRun) return
     const region = activeRegion
     const token = ++testBatchRef.current
     const isCurrent = (): boolean =>
@@ -746,11 +882,32 @@ export function ComposerCredits(props: ComposerCreditsProps) {
     }
   }
 
+  /**
+   * 用户按下「重测账号」后的入口：已知会花钱（付费/未知价模型）或放大过
+   * probe 时先停下来让用户确认；只有确定免费且未放大时才直接开跑。
+   */
+  const requestRetest = (): void => {
+    if (activeRegion === undefined || testing || busy || reloading || switchingId !== undefined) return
+    if (!retestCanRun || retestConfirmOpen) return
+    if (retestNeedsConfirm) {
+      setPendingRetestKey(retestConfirmationKey)
+      return
+    }
+    void runTestAll()
+  }
+
+  const confirmRetest = (): void => {
+    if (!retestConfirmOpen) return
+    restoreRetestFocusRef.current = false
+    setPendingRetestKey(undefined)
+    panelRef.current?.focus()
+    void runTestAll()
+  }
+
   // Not this plugin's model: render nothing at all. 插件之间不做联动，所以别的
   // 连接器当家时这里没有该显示的读数（见 docs/DESIGN.md「边界：不做什么」）。
   if (owned === undefined) return null
 
-  const signedIn = usage?.status === 'signed-in' ? usage : undefined
   /**
    * 文档级总额：**这份文档是用哪个号读上来的**，就是哪个号的余额 —— 也就是
    * 第一发目标（选中号）的余额。它不等于「此刻在计费的号」的余额，见 `total`。
@@ -819,31 +976,6 @@ export function ComposerCredits(props: ComposerCreditsProps) {
   })
   const canSwitch = settingsScope !== undefined
 
-  /**
-   * 这一区**有没有东西可刷新**。
-   *
-   * 「刷新」跑的是**玩家池**的批量探针（`POST /pool?action=test`），宿主那一侧
-   * 遍历的是「池成员」（`scope = prefs.memberAccountIds`）——不是面板上列出的
-   * 全部账号。所以判据必须是**池成员**：
-   *
-   * - 成员名单空时无事可做；
-   * - 宿主不发 `pool` 段（旧宿主）时无从得知 → 同样按「没有可测的」处理。
-   *
-   * 面板表格里的行是**账号**（含不在池里的选中号），不是池成员；用行数判会把
-   * 「池空但有一个选中号」误判成「有东西可测」。
-   *
-   * **刻意不看池的开关。** 宿主那一侧的手动动作是**不受池开关约束**的（workbuddy
-   * 同规，并写明了理由）：池的开关管的是「插件要不要替用户自动选号/换号」，不是
-   * 「用户能不能对勾选过的号点一下测试」。若这里按 `pool.enabled` 判定，池关着的
-   * 用户就点不到那颗按钮——而宿主明明会照跑（`scope` 只看成员名单）。
-   *
-   * 判据为假时按钮**仍然渲染、但禁用**（而不是消失）：它在页头右侧那颗外壳里，
-   * 一颗按钮忽然消失会让标题往左跳一下；而「此刻没有可测的东西」由置灰说出来，
-   * 比让用户点了才发现没反应好。
-   */
-  const poolMembers = signedIn?.pool?.effectiveMemberAccountIds ?? signedIn?.pool?.memberAccountIds
-  const poolTestable = (poolMembers?.length ?? 0) > 0
-
   /** 界面是否英文 —— 只用来挑上游双语标题/描述里的哪一侧。 */
   const english = hostLanguage(t).toLowerCase().startsWith('en')
 
@@ -886,38 +1018,29 @@ export function ComposerCredits(props: ComposerCreditsProps) {
             <span className="dsm-qoder-composer-panel-title">
               {t(activeRegion === 'cn' ? 'composer.panelTitleCn' : 'composer.panelTitleGlobal' as QoderSettingsKey)}
             </span>
-            {/* 页头右侧两颗按钮：**刷新**（左，重测玩家池）与**设置**（右，
-                去插件自己的设置页）。
-                它们是**两件事**：刷新改的是「此刻的结论」（圆点与原因），设置改
-                的是「以后怎么跑」（换号、开池、改阈值）。所以顺序是「先看结论、
-                再去改配置」。
-                没有 `openSettings`（宿主没挂 Plugins 页）时**只**渲染刷新那颗：
-                一个点了没反应的按钮，比没有按钮更糟；而刷新这一颗不依赖任何宿主
-                服务，它走的是本插件自己的池路由。 */}
+            {/* 页头右侧两颗按钮：**重读余额**（左，只读）与**设置**（右）。
+                「重读余额」是免费动作：只重取 usage 与账号余额表，不发送任何
+                探测请求。会花额度的「重测账号」单独放在下面的说明行里，紧挨
+                目标模型 / 账号数 / 成本说明，不能再让它藏在一颗叫「刷新」的
+                按钮后面。 */}
             {/* 右对齐：**一个**外壳负责 `margin-left:auto`，让页头
-                始终是「标题 … [刷新][设置]」；宿主没有去处的路由时（不渲染设置
-                按钮）也不会留下一个奇怪的悬空定位。 */}
+                始终是「标题 … [重读余额][设置]」；宿主没有去处的路由时（不渲染
+                设置按钮）也不会留下一个奇怪的悬空定位。 */}
             <span className="dsm-qoder-composer-panel-actions">
               <button
                 type="button"
-                className="dsm-qoder-composer-panel-refresh"
-                // 池关着、或这一区一个成员都没有时就没有「刷新」可言：按钮禁用，
-                // 而不是点下去才发现什么也没发生。
-                disabled={testing || busy || switchingId !== undefined || !poolTestable}
-                title={t('composer.refreshHint')}
-                aria-label={t('composer.refreshHint')}
-                onClick={() => { void runTestAll() }}
+                className="dsm-qoder-composer-panel-reload"
+                disabled={busy || reloading || testing || switchingId !== undefined}
+                title={t('composer.reloadHint')}
+                aria-label={t('composer.reloadHint')}
+                onClick={() => { void reloadBalances() }}
               >
-                {/* 循环箭头：这是「重新测一遍」，不是「重读余额」。在批次在飞时
-                    **转起来**：一颗禁用按钮配一个不动的图标读起来像坏了，而串行
-                    批次足够长，「我这一下到底按上了吗」是个真问题。
-                    `aria-hidden` —— 按钮自己带着 aria-label，标签文字也报了名，
-                    图标再报一次就是噪音。
+                {/* 循环箭头 = 只读重读。`aria-hidden` —— 按钮文字已经报了名；
                     1.5px 描边：11px 下细描边会糊成一个灰点。 */}
                 <svg
-                  className={testing
-                    ? 'dsm-qoder-composer-panel-refresh-icon dsm-qoder-composer-panel-refresh-icon-spin'
-                    : 'dsm-qoder-composer-panel-refresh-icon'}
+                  className={reloading
+                    ? 'dsm-qoder-composer-panel-reload-icon dsm-qoder-composer-panel-reload-icon-spin'
+                    : 'dsm-qoder-composer-panel-reload-icon'}
                   viewBox="0 0 16 16"
                   width="12"
                   height="12"
@@ -939,8 +1062,8 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                     strokeLinejoin="round"
                   />
                 </svg>
-                <span className="dsm-qoder-composer-panel-refresh-label">
-                  {testing ? t('composer.refreshing') : t('composer.refresh')}
+                <span className="dsm-qoder-composer-panel-reload-label">
+                  {reloading ? t('composer.reloading') : t('composer.reload')}
                 </span>
               </button>
               {openSettings === undefined
@@ -989,9 +1112,67 @@ export function ComposerCredits(props: ComposerCreditsProps) {
                         {t('composer.openSettings')}
                       </span>
                     </button>
-                  )}
+                )}
             </span>
           </div>
+          {signedIn === undefined ? null : (
+            <>
+          <div className="dsm-qoder-composer-panel-retest">
+            <p id={retestNoteId} className="dsm-qoder-composer-panel-retest-note">
+              {retestNote}
+            </p>
+            <button
+              ref={retestButtonRef}
+              type="button"
+              className="dsm-qoder-composer-panel-retest-button"
+              disabled={!retestCanRun || testing || busy || reloading || switchingId !== undefined || retestConfirmOpen}
+              title={t('composer.retestHint')}
+              aria-describedby={retestNoteId}
+              onClick={requestRetest}
+            >
+              {testing ? t('composer.retesting') : t('composer.retest')}
+            </button>
+          </div>
+          {retestConfirmOpen
+            ? (
+                <div
+                  className="dsm-qoder-composer-panel-confirm"
+                  role="alertdialog"
+                  aria-labelledby={retestConfirmTitleId}
+                  aria-describedby={retestConfirmBodyId}
+                >
+                  <p id={retestConfirmTitleId} className="dsm-qoder-composer-panel-confirm-title">
+                    {t('composer.retestConfirmTitle')}
+                  </p>
+                  <p id={retestConfirmBodyId} className="dsm-qoder-composer-panel-confirm-body">
+                    {t('composer.retestConfirmBody', {
+                      count: String(retestMemberCount),
+                      model: retestModelName,
+                      reason: retestConfirmReason,
+                    })}
+                  </p>
+                  <div className="dsm-qoder-composer-panel-confirm-actions">
+                    <button
+                      ref={confirmCancelRef}
+                      type="button"
+                      className="dsm-qoder-composer-panel-confirm-cancel"
+                      onClick={cancelRetestConfirm}
+                    >
+                      {t('composer.retestConfirmCancel')}
+                    </button>
+                    <button
+                      type="button"
+                      className="dsm-qoder-composer-panel-confirm-ok"
+                      onClick={confirmRetest}
+                    >
+                      {t('composer.retestConfirm')}
+                    </button>
+                  </div>
+                </div>
+              )
+            : null}
+            </>
+          )}
           {signedOut
             ? <p className="dsm-qoder-composer-panel-empty">{t('composer.signedOut')}</p>
             : rows.length === 0
@@ -1100,7 +1281,7 @@ export function ComposerCredits(props: ComposerCreditsProps) {
           {/* 批量探针失败单独一行：它与「积分读不出来」是两件事 —— 读数可能好好的，
               而这次重测没跑起来。用户需要知道圆点为什么还是旧的。 */}
           {testFailed
-            ? <p className="dsm-qoder-composer-panel-error" role="status">{t('composer.refreshAccountsFailed')}</p>
+            ? <p className="dsm-qoder-composer-panel-error" role="status">{t('composer.retestFailed')}</p>
             : null}
           {accountsError === undefined
             ? null

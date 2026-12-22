@@ -476,19 +476,31 @@ export const en = {
   'composer.signedOut': 'Not signed in',
   'composer.openSettings': 'Settings',
   'composer.openSettingsHint': 'Open Settings → Qoder (account pool, model catalog, diagnostics)',
-  // The header's REFRESH control (left of settings). Named for what the reader
-  // gets — this table brought up to date — rather than for the mechanism, which
-  // is a probe batch. The hint has to say the mechanism out loud, because
-  // "refresh" implies a free re-read and this one spends credits and takes a
-  // while: a control that surprises you with a bill is worse than one with a
-  // longer label.
-  'composer.refresh': 'Refresh',
-  'composer.refreshing': 'Refreshing…',
-  'composer.refreshHint': 'Refresh the status of every account in this region — probes each one, one at a time (spends a small amount of credits, takes up to a minute)',
-  // NOT `composer.refreshFailed` (below): that one is the credits read. Two
-  // lines both saying "refresh failed" leave the reader unable to tell which
-  // refresh broke.
-  'composer.refreshAccountsFailed': 'Could not refresh the account status',
+  // Two verbs, two prices. The header's reload re-reads usage and balances and
+  // spends nothing. The paid action lives beside its persistent note naming the
+  // model, account count and cost; it asks for confirmation when it is billable
+  // or the probe size is enlarged. An old 「Refresh」 label hid a probe batch
+  // behind a word that reads as a free re-read.
+  'composer.reload': 'Reload balances',
+  'composer.reloading': 'Reloading…',
+  'composer.reloadHint': 'Read usage and account balances again without sending test requests. Does not spend credits.',
+  'composer.retest': 'Retest accounts',
+  'composer.retesting': 'Retesting…',
+  'composer.retestHint': 'Send one real test request to every selected pool account. Spends credits and can take up to a minute.',
+  'composer.retestSummaryFreeAuto': 'Auto-selected free model {model}: retest {count} account(s) at no credit cost.',
+  'composer.retestSummaryFree': 'Free model {model}: retest {count} account(s) at no credit cost.',
+  'composer.retestSummaryPaid': 'Paid model {model}: retest {count} account(s), spending credits.',
+  'composer.retestLargeProbe': 'Test request enlarged to {tokens}K tokens (default {default}K) — slower and more likely to hit limits.',
+  'composer.retestNoMembers': 'No pool members selected — nothing to retest.',
+  'composer.retestNoTarget': 'No test model available — retesting is unavailable.',
+  'composer.retestConfirmTitle': 'Confirm account retest',
+  'composer.retestConfirmBody': 'Retest {count} account(s) with {model}. {reason}',
+  'composer.retestConfirmReasonPaid': 'This sends real requests and spends credits.',
+  'composer.retestConfirmReasonLarge': 'The test request is enlarged to {tokens}K tokens (default {default}K): slower and more likely to hit limits.',
+  'composer.retestConfirmReasonPaidLarge': 'This sends real requests and spends credits; the enlarged {tokens}K request (default {default}K) is slower and more likely to hit limits.',
+  'composer.retestConfirm': 'Confirm retest',
+  'composer.retestConfirmCancel': 'Cancel',
+  'composer.retestFailed': 'Could not retest the accounts',
   'composer.refreshFailed': 'Could not refresh credits',
   'composer.creditsUnavailable': 'Could not read account balances',
   'composer.lastRefresh': 'Last refreshed',
@@ -936,10 +948,26 @@ export const zh: Record<QoderSettingsKey, string> = {
   'composer.signedOut': '未登录',
   'composer.openSettings': '设置',
   'composer.openSettingsHint': '打开「设置 → Qoder」（账号池、模型目录、诊断）',
-  'composer.refresh': '刷新',
-  'composer.refreshing': '正在刷新…',
-  'composer.refreshHint': '刷新本区所有账号的状态——逐个探测每个账号（会消耗少量积分，最长约一分钟）',
-  'composer.refreshAccountsFailed': '账号状态刷新失败',
+  'composer.reload': '重读余额',
+  'composer.reloading': '正在重读…',
+  'composer.reloadHint': '重新读取积分用量与账号余额，不发送测试请求，不消耗积分。',
+  'composer.retest': '重测账号',
+  'composer.retesting': '正在重测…',
+  'composer.retestHint': '对账号池中已勾选的每个账号发送一次真实测试请求，会消耗积分，最长约一分钟。',
+  'composer.retestSummaryFreeAuto': '自动选择免费模型 {model}：重测已勾选的 {count} 个账号，不消耗积分。',
+  'composer.retestSummaryFree': '免费模型 {model}：重测已勾选的 {count} 个账号，不消耗积分。',
+  'composer.retestSummaryPaid': '付费模型 {model}：重测已勾选的 {count} 个账号，会消耗积分。',
+  'composer.retestLargeProbe': '测试请求体积放大到 {tokens}K token（默认 {default}K）——更慢，也更容易触发限流。',
+  'composer.retestNoMembers': '账号池未勾选成员，暂无可重测账号。',
+  'composer.retestNoTarget': '没有可用的测试模型，无法重测账号。',
+  'composer.retestConfirmTitle': '确认重测账号',
+  'composer.retestConfirmBody': '将用 {model} 重测 {count} 个账号。{reason}',
+  'composer.retestConfirmReasonPaid': '这会发送真实请求并消耗积分。',
+  'composer.retestConfirmReasonLarge': '测试请求体积放大到 {tokens}K token（默认 {default}K）：更慢，也更容易触发限流。',
+  'composer.retestConfirmReasonPaidLarge': '这会发送真实请求并消耗积分；请求体积放大到 {tokens}K token（默认 {default}K），更慢，也更容易触发限流。',
+  'composer.retestConfirm': '确认重测',
+  'composer.retestConfirmCancel': '取消',
+  'composer.retestFailed': '账号重测失败',
   'composer.refreshFailed': '积分刷新失败',
   'composer.creditsUnavailable': '账号余额读取失败',
   'composer.lastRefresh': '最近刷新',

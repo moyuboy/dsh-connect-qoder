@@ -973,7 +973,7 @@ export const QODER_COMPOSER_CSS = `
    dsh-connect-workbuddy 的同一浮层是 min(248px,calc(100vw - 24px))（其
    WORKBUDDY_COMPOSER_CSS）。320px 时账号名与数字之间会空出一大截，读数反而
    离账号更远。 */
-.dsm-qoder-composer-panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.dsm-qoder-composer-panel-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 8px;margin-bottom:8px}
 /* nowrap 不是洁癖：页头是一个标题加一颗 11px 的控件挤在约 250px 的浮层里，
    设置按钮一进来，标题当场折成两行（workbuddy 在真机 Desktop 上量到过
    「WB AI」/「积分」断开）。标题是这一行里唯一必须保持单行的东西，它后面
@@ -1015,15 +1015,16 @@ export const QODER_COMPOSER_CSS = `
 @media (prefers-reduced-motion:reduce){
   .dsm-qoder-composer-panel-settings{transition:none}
 }
-/* 「刷新」颗按钮：**透明底**的安静药丸，hover 才出色。
-   它与「设置」是**不同的视觉权重**：设置是品牌色底的胶囊（它离开面板），刷新
-   作用于下面的表（本地、可重复）。两个一样响的胶囊会让页头读成一条工具栏。
-   逐字对齐 dsh-connect-workbuddy 的同名控件（acc8f2f / 92078a8），那边在真实
-   宿主里的渲染就是本图参照的样子：刷新是灰字透明底，设置是淡紫底深色字。 */
-.dsm-qoder-composer-panel-refresh{
+/* 「重读余额」颗按钮：**透明底**的安静药丸，hover 才出色。
+   它与「设置」是**不同的视觉权重**：设置是品牌色底的胶囊（它离开面板），重读
+   只读取 usage 与账号余额表（只读、零成本，可重复）。两个一样响的胶囊会让
+   页头读成一条工具栏。
+    逐字对齐 dsh-connect-workbuddy 的同名控件（acc8f2f / 92078a8），那边在真实
+    宿主里的渲染就是本图参照的样子：重读是灰字透明底，设置是淡紫底深色字。 */
+.dsm-qoder-composer-panel-reload{
   appearance:none;flex:none;
   display:inline-flex;align-items:center;gap:4px;
-  padding:3px 8px 3px 6px;margin-right:6px;
+  min-height:24px;padding:3px 8px 3px 6px;margin-right:6px;
   border:1px solid transparent;border-radius:999px;
   background:transparent;
   color:var(--dsw-alias-label-secondary,#444);
@@ -1031,29 +1032,93 @@ export const QODER_COMPOSER_CSS = `
   cursor:pointer;
   transition:background-color .12s ease,border-color .12s ease,color .12s ease;
 }
-.dsm-qoder-composer-panel-refresh:hover:not(:disabled){
+.dsm-qoder-composer-panel-reload:hover:not(:disabled){
   background:rgba(127,127,127,.10);
   border-color:var(--dsw-alias-border-l2,rgba(127,127,127,.34));
   color:var(--dsw-alias-label-primary,CanvasText);
 }
-.dsm-qoder-composer-panel-refresh:active:not(:disabled){background:rgba(127,127,127,.16)}
-.dsm-qoder-composer-panel-refresh:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
-/* 批次在飞时按钮是禁用的，而一颗**仍然在 hover 时亮起来**的禁用控件会招来第二次
-   按压——那次按压会被忽略，用户只会更困惑。 */
-.dsm-qoder-composer-panel-refresh:disabled{cursor:default;opacity:.6}
+.dsm-qoder-composer-panel-reload:active:not(:disabled){background:rgba(127,127,127,.16)}
+.dsm-qoder-composer-panel-reload:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
+/* 读取在飞时按钮禁用；一颗仍然在 hover 时亮起来的禁用控件会招来第二次按压。 */
+.dsm-qoder-composer-panel-reload:disabled{cursor:default;opacity:.6}
 /* 循环箭头同样不许被压扁（与齿轮同一条理由）。 */
-.dsm-qoder-composer-panel-refresh-icon{flex:none;display:block}
+.dsm-qoder-composer-panel-reload-icon{flex:none;display:block}
 /* 在飞时转起来：用户看着一个不动的按钮等了半分钟，会以为它没点上。
    一圈 900ms：快到读得出在动，慢到不像渲染故障。 */
-.dsm-qoder-composer-panel-refresh-icon-spin{animation:dsm-qoder-panel-refresh-spin .9s linear infinite}
-@keyframes dsm-qoder-panel-refresh-spin{to{transform:rotate(360deg)}}
+.dsm-qoder-composer-panel-reload-icon-spin{animation:dsm-qoder-panel-reload-spin .9s linear infinite}
+@keyframes dsm-qoder-panel-reload-spin{to{transform:rotate(360deg)}}
 /* 标签永不换行（与设置按钮同一条理由）。 */
-.dsm-qoder-composer-panel-refresh-label{flex:none;white-space:nowrap}
-/* 减弱动效下不转，但箭头**不许消失** —— 它是「批次还活着」的唯一提示。改为变暗，
-   而真正的指示是文案（「正在刷新…」）。 */
+.dsm-qoder-composer-panel-reload-label{flex:none;white-space:nowrap}
+/* 减弱动效下不转，但箭头**不许消失** —— 它是「读取还活着」的唯一提示。改为变暗，
+   而真正的指示是文案（「正在重读…」）。 */
 @media (prefers-reduced-motion:reduce){
-  .dsm-qoder-composer-panel-refresh{transition:none}
-  .dsm-qoder-composer-panel-refresh-icon-spin{animation:none;opacity:.55}
+  .dsm-qoder-composer-panel-reload{transition:none}
+  .dsm-qoder-composer-panel-reload-icon-spin{animation:none;opacity:.55}
+}
+/* 「重测账号」：会真实消耗额度，所以它不待在页头的只读控件里，而是和常驻
+   的目标模型 / 账号数 / 成本说明并排。按钮有自己的边框，视觉上明确是一次
+   操作而不是表格的一部分。 */
+.dsm-qoder-composer-panel-retest{display:flex;align-items:flex-start;gap:8px;margin:0 0 8px}
+.dsm-qoder-composer-panel-retest-note{
+  flex:1;min-width:0;margin:0;
+  color:var(--dsw-alias-label-secondary,#444);font-size:11px;line-height:16px;
+  overflow-wrap:anywhere;
+}
+.dsm-qoder-composer-panel-retest-button{
+  appearance:none;flex:none;display:inline-flex;align-items:center;justify-content:center;
+  min-height:24px;padding:3px 8px;
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.34));border-radius:999px;
+  background:transparent;color:var(--dsw-alias-label-primary,CanvasText);
+  font:inherit;font-size:11px;line-height:16px;font-weight:500;white-space:nowrap;
+  cursor:pointer;
+  transition:background-color .12s ease,border-color .12s ease,color .12s ease;
+}
+.dsm-qoder-composer-panel-retest-button:hover:not(:disabled){
+  background:rgba(127,127,127,.10);
+  border-color:var(--dsw-alias-label-secondary,#444);
+}
+.dsm-qoder-composer-panel-retest-button:active:not(:disabled){background:rgba(127,127,127,.16)}
+.dsm-qoder-composer-panel-retest-button:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
+.dsm-qoder-composer-panel-retest-button:disabled{cursor:default;opacity:.55}
+/* 付费确认是停下来等用户决定的块：先给出为什么（付费模型 / 放大的请求体积），
+   再放「取消」（默认焦点）与「确认重测」。 */
+.dsm-qoder-composer-panel-confirm{
+  margin:0 0 8px;padding:8px;
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.34));border-radius:8px;
+  background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 6%,transparent);
+  font-size:11px;line-height:16px;
+}
+.dsm-qoder-composer-panel-confirm-title{
+  margin:0 0 4px;font-size:12px;line-height:17px;font-weight:600;
+  color:var(--dsw-alias-label-primary,CanvasText);
+}
+.dsm-qoder-composer-panel-confirm-body{
+  margin:0 0 8px;color:var(--dsw-alias-label-secondary,#444);
+  overflow-wrap:anywhere;
+}
+.dsm-qoder-composer-panel-confirm-actions{display:flex;justify-content:flex-end;gap:6px}
+.dsm-qoder-composer-panel-confirm-cancel,
+.dsm-qoder-composer-panel-confirm-ok{
+  appearance:none;display:inline-flex;align-items:center;justify-content:center;
+  min-height:24px;padding:3px 8px;border-radius:999px;
+  font:inherit;font-size:11px;line-height:16px;font-weight:500;white-space:nowrap;
+  cursor:pointer;
+}
+.dsm-qoder-composer-panel-confirm-cancel{
+  border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.34));
+  background:transparent;color:var(--dsw-alias-label-secondary,#444);
+}
+.dsm-qoder-composer-panel-confirm-ok{
+  border:1px solid color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 34%,transparent);
+  background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 14%,transparent);
+  color:var(--dsw-alias-state-business-primary,#5686fe);
+}
+.dsm-qoder-composer-panel-confirm-cancel:hover{background:rgba(127,127,127,.10);color:var(--dsw-alias-label-primary,CanvasText)}
+.dsm-qoder-composer-panel-confirm-ok:hover{background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#5686fe) 22%,transparent)}
+.dsm-qoder-composer-panel-confirm-cancel:focus-visible,
+.dsm-qoder-composer-panel-confirm-ok:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
+@media (prefers-reduced-motion:reduce){
+  .dsm-qoder-composer-panel-retest-button{transition:none}
 }
 /* 表格**不许**被内容撑开（issue #34）。默认的 table-layout:auto 让列宽跟着内容走，
    width:100% 只是下限：账号行第二行的状态文案是一条**可长可短**的翻译句子
