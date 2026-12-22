@@ -344,7 +344,7 @@ pnpm exec dsh-connect-qoder doctor --json        # machine-readable output (incl
 | --- | --- |
 | DSH (`@deepseek-ai/*`) | `>=0.1.7-rc.1 <0.2.0-0 \|\| >=0.2.0-rc.1 <0.3.0-0 \|\| >=0.2.1-rc.1 <0.3.0-0 \|\| >=0.2.2-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.0.0 <2.0.0` |
-| Node.js | `^22.19.0 \|\| >=24.0.0` |
+| Node.js | `>=24.22.3` |
 
 > Enforced by `tests/dsh-line.spec.ts`. DSH only ships prereleases, and node-semver admits a prerelease only when some comparator names that exact `major.minor.patch` tuple and carries a prerelease tag: the `0.3.0` line needs its own `>=0.3.0-rc.1 <0.4.0-0` branch, and the upper bound must keep `-0` (`<0.4.0` blocks nothing).
 >
