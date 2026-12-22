@@ -14,7 +14,7 @@
  * @module dsh-connect-qoder/client/AccountTransfer
  */
 
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useId, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import {
   QODER_TRANSFER_PATH,
@@ -84,6 +84,7 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
   const [preview, setPreview] = useState<readonly QoderTransferPreviewEntry[] | undefined>(undefined)
   const [importSelected, setImportSelected] = useState<ReadonlySet<number>>(new Set())
+  const exportWarningId = useId()
   const fileInput = useRef<HTMLInputElement | null>(null)
   const mounted = useRef(true)
   const regionRef = useRef(region)
@@ -254,6 +255,9 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
       {dialog === 'export' ? (
         <div className="dsm-qoder-transfer-dialog" role="dialog" aria-label={t('row.transferExport')}>
           <p>{t('row.transferExportPick', { total: vaultAccounts.length })}</p>
+          <p id={exportWarningId} className="dsm-qoder-transfer-warning" role="alert">
+            {t('row.transferExportWarning')}
+          </p>
           <ul className="dsm-qoder-transfer-list">
             {vaultAccounts.map(account => (
               <li key={account.id}>
@@ -279,6 +283,7 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
               type="button"
               className="dsm-btn dsm-btn-primary"
               disabled={selected.size === 0 || phase.kind === 'exporting'}
+              aria-describedby={exportWarningId}
               onClick={() => { void runExport() }}
             >
               {phase.kind === 'exporting' ? t('row.transferExporting') : t('row.transferExportConfirm', { count: selected.size })}

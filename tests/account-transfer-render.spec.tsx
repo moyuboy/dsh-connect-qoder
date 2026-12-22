@@ -85,6 +85,13 @@ describe('AccountTransfer 导出', () => {
     expect(dialog.textContent).not.toContain('Env')
     expect(dialog.textContent).toContain('total=1')
 
+    const warning = dialog.querySelector<HTMLElement>('.dsm-qoder-transfer-warning')
+    expect(warning).not.toBeNull()
+    expect(warning!.getAttribute('role')).toBe('alert')
+    expect(warning!.textContent).toBe(t('row.transferExportWarning'))
+    const confirmButton = Array.from(dialog.querySelectorAll<HTMLButtonElement>('.dsm-qoder-transfer-dialog-actions button'))[1]!
+    expect(confirmButton.getAttribute('aria-describedby')).toBe(warning!.id)
+
     const checkbox = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!
     await act(async () => { checkbox.click() })
     const confirm = Array.from(dialog.querySelectorAll<HTMLButtonElement>('.dsm-qoder-transfer-dialog-actions button'))[1]!

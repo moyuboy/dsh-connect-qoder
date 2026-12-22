@@ -167,7 +167,11 @@ export const QODER_CARD_CSS = `
 .dsm-qoder-diag-value{min-width:0;color:var(--dsw-alias-label-primary,#e6e6e6);font-size:12px;line-height:18px;text-align:right;overflow-wrap:anywhere}
 .dsm-qoder-diag-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .dsm-qoder-diag-bad{color:var(--dsw-alias-label-caution,#e8b34b)}
-.dsm-qoder-diag-hint{margin:10px 0 0;color:var(--dsw-alias-label-tertiary,#999);font-size:12px;line-height:18px}
+.dsm-qoder-diag-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px}
+.dsm-qoder-diag-copy{min-height:24px}
+.dsm-qoder-diag-copy-status{color:var(--dsw-alias-label-tertiary,#999);font-size:12px;line-height:18px}
+.dsm-qoder-diag-copy-status.dsm-qoder-diag-bad{color:var(--dsw-alias-label-caution,#e8b34b)}
+.dsm-qoder-diag-hint{margin:8px 0 0;color:var(--dsw-alias-label-tertiary,#999);font-size:12px;line-height:18px}
 /*
  * 那段说明行（「每个 tab 是一个独立供应商…」）。
  *
@@ -766,6 +770,10 @@ export const QODER_CARD_CSS = `
    bar. */
 .dsm-qoder-transfer-dialog{margin-top:8px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:10px;background:var(--dsw-alias-bg-secondary,transparent)}
 .dsm-qoder-transfer-dialog p{margin:0 0 8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary,#e8e9ed)}
+.dsm-qoder-transfer-dialog p.dsm-qoder-transfer-warning{
+  padding:8px 10px;border:1px solid var(--dsw-alias-border-l2,#3a3d45);border-radius:8px;
+  background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#d92d20) 8%,transparent);
+}
 .dsm-qoder-transfer-dialog-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 .dsm-qoder-transfer-list{list-style:none;margin:0 0 8px;padding:0;max-height:180px;overflow-y:auto}
 .dsm-qoder-transfer-list label{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dsw-alias-label-primary,#e8e9ed);cursor:pointer;padding:2px 0}

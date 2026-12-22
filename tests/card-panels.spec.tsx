@@ -194,9 +194,10 @@ describe('卡片分栏（账号 / 模型 / 诊断）', () => {
       // 国内版与国际版是**不同**的网关主机——这里的断言顺带钉住没读错区域。
       expect(QODER_UPSTREAM_DOMAIN.cn).not.toBe(QODER_UPSTREAM_DOMAIN.global)
 
-      // 服务账号按**名字**报，不是 id。
+      // 服务账号名打码后展示，既不是 id，也不是完整真实显示名。
       expect(text).toContain('row.diagAccount')
-      expect(text).toContain('Alpha')
+      expect(text).toContain('A…')
+      expect(text).not.toContain('Alpha')
       expect(text).not.toContain('acct-id-should-not-be-printed')
 
       // 目录规模与已启用数。
@@ -211,16 +212,19 @@ describe('卡片分栏（账号 / 模型 / 诊断）', () => {
     }
   })
 
-  it('诊断栏里没有任何控件 —— 它存在的唯一理由是被整段贴进反馈', async () => {
+  it('诊断栏只多一颗复制脱敏诊断按钮，没有任何会改设置的控件', async () => {
     const m = await mountCard()
     try {
       await act(async () => { tab(m, 'diag').click() })
       const diag = panel(m, 'diag')
-      // 表里只有 label / value 两种 span；一个 input / select / button 都不许有。
-      // 能改设置的「诊断」栏，只是一个名字更差的设置栏。
-      for (const selector of ['input', 'select', 'textarea', 'button', 'a[href]']) {
+      // 会改设置/导航的控件一律没有；唯一的 button 是只读的复制脱敏诊断。
+      for (const selector of ['input', 'select', 'textarea', 'a[href]']) {
         expect(diag.querySelectorAll(selector), `诊断栏不应渲染 ${selector}`).toHaveLength(0)
       }
+      const buttons = Array.from(diag.querySelectorAll<HTMLButtonElement>('button'))
+      expect(buttons).toHaveLength(1)
+      expect(buttons[0]!.className).toContain('dsm-qoder-diag-copy')
+      expect(buttons[0]!.textContent).toBe(t('row.diagCopy'))
     } finally {
       await m.unmount()
     }
@@ -306,21 +310,87 @@ describe('卡片分栏（账号 / 模型 / 诊断）', () => {
     }
   })
 
-  it('失败原文照引，不翻译也不概括', async () => {
-    stubUsage(usageOf({ refreshError: 'HTTP 503 upstream is kaput' }))
+  it('失败原文照引，但先脱敏且不概括；账号名/令牌/邮箱/主目录都不出现', async () => {
+    stubUsage(usageOf({
+      refreshError: 'HTTP 503 upstream is kaput for Alpha at alpha@example.com: token=topsecret pt-abcdef123456 C:\\Users\\alice\\Qoder\\runtime-info.exe',
+    }))
     const m = await mountCard()
     try {
       await act(async () => { tab(m, 'diag').click() })
       const failures = Array.from(panel(m, 'diag').querySelectorAll<HTMLElement>('.dsm-qoder-diag-row'))
         .find(row => (row.textContent ?? '').includes('row.diagFailures'))
       expect(failures).toBeDefined()
-      // 上游自己的话，一字不改——这一栏存在的意义就是被引用。
+      // 上游自己的安全片段保留，仍可作为诊断事实引用。
       expect(failures!.textContent).toContain('HTTP 503 upstream is kaput')
+      // 但真实账号名、令牌、邮箱、本机主目录路径必须先被隐藏。
+      const shown = failures!.textContent ?? ''
+      expect(shown).not.toContain('Alpha')
+      expect(shown).not.toContain('alpha@example.com')
+      expect(shown).not.toContain('topsecret')
+      expect(shown).not.toContain('pt-abcdef123456')
+      expect(shown).not.toContain('alice')
+      expect(shown).toContain('A…')
+      expect(shown).toContain('[redacted email]')
+      expect(shown).toContain('[redacted credential]')
       expect(failures!.textContent).not.toContain('row.diagNoFailures')
       // 标成「不好」的那一档，而不是普通 value。
       expect(failures!.querySelector('.dsm-qoder-diag-bad')).not.toBeNull()
     } finally {
       await m.unmount()
+    }
+  })
+
+  it('复制脱敏诊断：只复制屏幕上的打码内容；成功后给出状态提示', async () => {
+    stubUsage(usageOf({
+      refreshError: 'HTTP 503 upstream is kaput for Alpha at alpha@example.com: token=topsecret pt-abcdef123456 C:\\Users\\alice\\Qoder\\runtime-info.exe',
+    }))
+    const writeText = vi.fn(async (_text: string) => {})
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    const m = await mountCard()
+    try {
+      await act(async () => { tab(m, 'diag').click() })
+      const copy = panel(m, 'diag').querySelector<HTMLButtonElement>('button.dsm-qoder-diag-copy')!
+      await act(async () => { copy.click() })
+      await act(async () => { await Promise.resolve() })
+      expect(writeText).toHaveBeenCalledTimes(1)
+      const copied = writeText.mock.calls[0]![0]
+      expect(copied).toContain(`row.diagRegion: ${t('row.tabCn')}`)
+      expect(copied).toContain(`row.diagAccount: A…`)
+      expect(copied).toContain('row.diagFailures: HTTP 503 upstream is kaput')
+      expect(copied).toContain('[redacted email]')
+      expect(copied).toContain('[redacted credential]')
+      expect(copied).not.toContain('Alpha')
+      expect(copied).not.toContain('alpha@example.com')
+      expect(copied).not.toContain('topsecret')
+      expect(copied).not.toContain('pt-abcdef123456')
+      expect(copied).not.toContain('alice')
+      expect(panel(m, 'diag').querySelector('.dsm-qoder-diag-copy-status')?.textContent).toBe(t('row.diagCopied'))
+    } finally {
+      await m.unmount()
+      if (descriptor !== undefined) Object.defineProperty(navigator, 'clipboard', descriptor)
+      else Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
+
+  it('复制失败时给出可操作提示，而不是假报成功', async () => {
+    stubUsage(usageOf())
+    const writeText = vi.fn(async () => { throw new Error('denied') })
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    const m = await mountCard()
+    try {
+      await act(async () => { tab(m, 'diag').click() })
+      const copy = panel(m, 'diag').querySelector<HTMLButtonElement>('button.dsm-qoder-diag-copy')!
+      await act(async () => { copy.click() })
+      await act(async () => { await Promise.resolve() })
+      const status = panel(m, 'diag').querySelector('.dsm-qoder-diag-copy-status')
+      expect(status?.getAttribute('role')).toBe('alert')
+      expect(status?.textContent).toBe(t('row.diagCopyFailed'))
+    } finally {
+      await m.unmount()
+      if (descriptor !== undefined) Object.defineProperty(navigator, 'clipboard', descriptor)
+      else Reflect.deleteProperty(navigator, 'clipboard')
     }
   })
 

@@ -82,6 +82,7 @@ import { QODER_CARD_CSS } from './styles.ts'
 import { installPluginStyle } from './style-injector.ts'
 import { imageDefaultFor, modalityKeyOf, nativeModalityOf } from '../native-modality.ts'
 import { promoDisplayAt, displayMultiplierOf } from '../promo.ts'
+import { maskAccountName, redactDiagnosticText } from './diagnostics.ts'
 import { promoBadgeLabel, promoBadgeTooltip, hostLanguage, rateHint } from './promo-badge.ts'
 import type { QoderSettingsKey, Translate } from './locales.ts'
 
@@ -234,6 +235,8 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   const tabId = (id: QoderPanel): string => `dsm-qoder-tab-${tabsIdPrefix}-${id}`
   const panelId = (id: QoderPanel): string => `dsm-qoder-panel-${tabsIdPrefix}-${id}`
   const [usages, setUsages] = useState<Partial<Record<QoderWebRegion, QoderWebUsage | undefined>>>({})
+  /** Diagnostics copy acknowledgement: reset on region switch. */
+  const [diagCopyState, setDiagCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
   const [busyRegions, setBusyRegions] = useState<ReadonlySet<QoderWebRegion>>(new Set())
   const [probes, setProbes] = useState<Partial<Record<QoderWebRegion, Record<string, QoderWebProbeResult | undefined>>>>({})
   const [probeBusy, setProbeBusy] = useState<ReadonlySet<string>>(new Set())
@@ -451,6 +454,7 @@ export function QoderCard(props: QoderCardProps): ReactElement {
   // 又恰好排在轮询窗口之后，用户要盯着空白等一分钟才看到内容。
   // 同样先要本地文档：切过去的一瞬间就该看到账号行，而不是又一段空白。
   useEffect(() => {
+    setDiagCopyState('idle')
     if (usages[activeRegion] === undefined) {
       void refreshFast(activeRegion)
       void refresh(activeRegion)
@@ -1453,6 +1457,11 @@ export function QoderCard(props: QoderCardProps): ReactElement {
    * 它是一个两列的事实表，不是散文。每一行都是卡片真的读到的值，所以一次问题
    * 反馈可以**整段引用**，而不是把界面复述一遍。
    *
+   * **为分享脱敏**：账号名只留首字符 + 固定省略号；上游失败原文经过与宿主强
+   * redactor 同规则的脱敏，并把已知账号名与本机主目录路径一并打码。这里不再
+   * 提供「直接把真实账号名贴进 issue」的快路径——反馈需要的是事实形态，不是
+   * 谁的身份。复制按钮只复制与屏幕同一份的脱敏文本。
+   *
    * 这里**没有任何会改设置的控件**，这是刻意的：能改设置的诊断栏，只是一个名字
    * 更差的设置栏。也正因为如此，它读的是**已保存**的值（`enabledModelKeys`，而不是
    * 草稿 `draft`）——一份诊断若把「你还没点保存的改动」当成事实报出去，它给出的
@@ -1463,23 +1472,36 @@ export function QoderCard(props: QoderCardProps): ReactElement {
    * 的控制台，国际版恰好是另一个域名，拿它回答这个问题会给出看似对的错答案）。
    */
   function renderDiag(): ReactElement {
+    const knownNames: string[] = []
+    if (signIn !== undefined) {
+      if (signIn.accountName !== '') knownNames.push(signIn.accountName)
+      for (const account of signIn.accounts) {
+        if (account.accountName !== '') knownNames.push(account.accountName)
+      }
+      for (const account of signIn.pool?.accounts ?? []) {
+        if (account.accountName !== '') knownNames.push(account.accountName)
+      }
+    }
+    const redact = (text: string): string => redactDiagnosticText(text, knownNames)
     const failures: string[] = []
     if (signIn?.credentialRejected === true) failures.push(t('row.credentialRejectedTitle'))
-    if (signIn?.refreshError !== undefined) failures.push(signIn.refreshError)
-    if (signIn?.creditsError !== undefined) failures.push(signIn.creditsError)
-    if (usage?.status === 'error') failures.push(usage.message)
+    if (signIn?.refreshError !== undefined) failures.push(redact(signIn.refreshError))
+    if (signIn?.creditsError !== undefined) failures.push(redact(signIn.creditsError))
+    if (usage?.status === 'error') failures.push(redact(usage.message))
 
     const pool = usage?.status === 'error' ? undefined : usage?.pool
     // 账号名与账号 id 不是一回事：诊断栏报的是**名字**（人有用的那个），
-    // 而 id 只出现在「未知」这种确实没有名字的时候才对读者有意义。
+    // 但只展示脱敏后的首字符 + 省略号；完整名称不是排障必需的信息。
+    const rawServing = signIn?.accountName
     const serving = signIn === undefined
       ? '—'
-      : signIn.accountName === ''
+      : rawServing === undefined || rawServing.trim() === ''
         ? t('row.accountUnnamed')
-        : signIn.accountName
+        : maskAccountName(rawServing)
+    const regionLabel = activeRegion === 'cn' ? t('row.tabCn') : t('row.tabGlobal')
 
     const rows: Array<{ label: string, value: string, mono?: boolean }> = [
-      { label: t('row.diagRegion'), value: activeRegion === 'cn' ? t('row.tabCn') : t('row.tabGlobal') },
+      { label: t('row.diagRegion'), value: regionLabel },
       { label: t('row.diagDomain'), value: QODER_UPSTREAM_DOMAIN[activeRegion], mono: true },
       { label: t('row.diagAccount'), value: serving },
       ...(signIn?.source === undefined
@@ -1510,6 +1532,22 @@ export function QoderCard(props: QoderCardProps): ReactElement {
               : t('row.diagPoolOff'),
           }]),
     ]
+    const failuresText = failures.length === 0 ? t('row.diagNoFailures') : failures.join(' · ')
+    const copyText = [
+      `${t('row.diagRegion')}: ${regionLabel}`,
+      ...rows.filter(row => row.label !== t('row.diagRegion')).map(row => `${row.label}: ${row.value}`),
+      `${t('row.diagFailures')}: ${failuresText}`,
+    ].join('\n')
+    const copyDiagnostics = async (): Promise<void> => {
+      try {
+        const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+        if (clipboard === undefined) throw new Error('clipboard unavailable')
+        await clipboard.writeText(copyText)
+        if (mounted.current) setDiagCopyState('copied')
+      } catch {
+        if (mounted.current) setDiagCopyState('failed')
+      }
+    }
 
     return (
       <section aria-label={t('row.panelDiag')}>
@@ -1527,9 +1565,23 @@ export function QoderCard(props: QoderCardProps): ReactElement {
             {failures.length === 0
               ? <span className="dsm-qoder-diag-value">{t('row.diagNoFailures')}</span>
               : <span className="dsm-qoder-diag-value dsm-qoder-diag-bad dsm-qoder-diag-mono">
-                  {failures.join(' · ')}
+                  {failuresText}
                 </span>}
           </div>
+        </div>
+        <div className="dsm-qoder-diag-actions">
+          <button
+            type="button"
+            className="dsm-btn dsm-btn-outline dsm-qoder-diag-copy"
+            onClick={() => { void copyDiagnostics() }}
+          >
+            {t('row.diagCopy')}
+          </button>
+          {diagCopyState === 'copied'
+            ? <span className="dsm-qoder-diag-copy-status" role="status">{t('row.diagCopied')}</span>
+            : diagCopyState === 'failed'
+              ? <span className="dsm-qoder-diag-copy-status dsm-qoder-diag-bad" role="alert">{t('row.diagCopyFailed')}</span>
+              : null}
         </div>
         <p className="dsm-qoder-diag-hint">{t('row.diagHint')}</p>
       </section>
