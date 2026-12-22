@@ -80,7 +80,7 @@ doctor 检查设备风控组件是否存在（不读取/打印设备身份）；
 
 ### 验证
 
-- 主线程合并后（装好 pi-ai modern fixture）`pnpm run check` 通过：**1705 passed / 14 skipped**
+- 主线程合并后（装好 pi-ai modern fixture）`pnpm run check` 通过：**1706 passed / 14 skipped**
 （75 passed 文件 / 1 skipped 文件），typecheck、build、privacy 与 docs 守卫通过。
 - 发布脚本本机验证：`verify-packed.mjs`、`verify-release-tag.mjs`、`pack:local` 的 tarball/校验和
 均通过；`fixture:pi-ai-modern` 的 5 条 modern 契约通过。
