@@ -30,20 +30,28 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24.22.3
           cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Install pi-ai modern fixture
+        # The modern check is a real pi-ai API run; without this fixture its
+        # four tests skip silently. Keep it before Run tests so the live
+        # outgoing-body contract is part of the gate.
+        run: pnpm run fixture:pi-ai-modern
+
       - name: Typecheck
         run: pnpm run typecheck
 
-      - name: Run tests
-        run: pnpm run test
-
       - name: Build
         run: pnpm run build
+
+      - name: Run tests
+        # Must run AFTER Build: the built-bundle assertions in
+        # tests/plugin-id.spec.ts skip themselves when lib/client.js is absent.
+        run: pnpm run test
 
       - name: Repository content check
         # **必须排在 Build 之后**：护栏会扫 `lib/`（它被 gitignore，却随 npm 包
