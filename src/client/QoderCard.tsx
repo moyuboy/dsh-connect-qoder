@@ -61,6 +61,7 @@ import type { QoderAccountScope } from './account-selection.ts'
 import {
   writeAccountSlot,
   writeRegionCampaignsShown,
+  writeRegionCreditAlerts,
   writeRegionCreditPosition,
   writeRegionCreditsShown,
   writeRegionEnabled,
@@ -70,6 +71,7 @@ import {
 } from './account-selection.ts'
 import { setSidebarPanelWanted } from './panel-switch.ts'
 import { AccountPool } from './AccountPool.tsx'
+import { CreditUsagePanel } from './CreditUsage.tsx'
 import { AddAccount } from './AddAccount.tsx'
 import { AccountTransfer } from './AccountTransfer.tsx'
 import { QoderCampaigns } from './Campaigns.tsx'
@@ -940,6 +942,25 @@ export function QoderCard(props: QoderCardProps): ReactElement {
               ? null
               : <p className="dsm-qoder-usage-error" role="alert">{t('row.saveError', { message: accountWriteErrors[activeRegion] })}</p>}
             {renderPool()}
+            {usage !== undefined
+              && usage.creditUsage !== undefined && usage.accounts.length > 0
+              ? (
+                  <CreditUsagePanel
+                    key={activeRegion}
+                    t={t}
+                    region={activeRegion}
+                    usage={usage}
+                    canWrite={canWrite(scope) && !siblingBusy}
+                    refreshing={busyRegions.has(activeRegion)}
+                    onRefresh={() => refresh(activeRegion, true)}
+                    onSaveAlerts={async (next) => {
+                      if (scope === undefined) throw new Error('settings unavailable')
+                      await writeRegionCreditAlerts(scope, activeRegion, next, slotWith(scope, activeRegion, { creditAlerts: next }))
+                      await refresh(activeRegion, true)
+                    }}
+                  />
+                )
+              : null}
           </div>
 
           {/* 模型栏：勾选、上下文预算、思考强度与逐模型测试。全是要点「保存」

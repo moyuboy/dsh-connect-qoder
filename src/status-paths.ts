@@ -21,6 +21,9 @@
 // 纯类型导入（构建时擦除）：本模块是 node-free 桥梁，不能把 Host 侧的实现模块
 // 拖进来——但 `promo.ts` 本身就无依赖，只借它的形状，不借它的代码。
 import type { QoderPromotion } from './promo.ts'
+import type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
+
+export type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
 
 // ---------------------------------------------------------------------------
 // 路由常量
@@ -1323,6 +1326,17 @@ export interface QoderWebPoolProgressAnswer {
 // 用量快照（卡片的主文档）
 // ---------------------------------------------------------------------------
 
+/**
+ * 卡片的积分消耗估算数据：采样账本 + 该区域的预警配置。
+ *
+ * 账本只含不透明 accountId、数值和时间戳；显示名由宿主在请求时映射，从不
+ * 写进账本。`alerts` 是用户配置，不是观测数据。
+ */
+export interface QoderWebCreditUsage {
+  ledger: QoderCreditLedger
+  alerts: QoderCreditAlerts
+}
+
 /** The JSON document the plugin card renders. */
 export type QoderWebUsage =
   /**
@@ -1336,6 +1350,8 @@ export type QoderWebUsage =
   | {
     status: 'signed-out'
     accounts: readonly QoderWebAccount[]
+    /** 积分消耗估算账本与预警配置；旧宿主缺席。 */
+    creditUsage?: QoderWebCreditUsage
     /** Whether this region's provider is currently offered to DSH. */
     enabled?: boolean
     /**
@@ -1390,6 +1406,8 @@ export type QoderWebUsage =
   | {
     status: 'signed-in'
     accountId: string
+    /** 积分消耗估算账本与预警配置；旧宿主缺席。 */
+    creditUsage?: QoderWebCreditUsage
     /** The account's human name, or `''` when none is known. */
     accountName: string
     /** Which per-region model directory and selection this account owns. */

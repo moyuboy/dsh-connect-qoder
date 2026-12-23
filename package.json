@@ -2,7 +2,7 @@
   "name": "@moyuboy/dsh-connect-qoder",
   "displayName": "DSH Connect Qoder · moyuboy 维护版",
   "description": "把 Qoder（通义灵码国内版 / 国际版）接入 DeepSeek Harness：PAT 多账号池、每日签到、积分读数与模型管理。",
-  "version": "1.30.1",
+  "version": "1.31.0",
   "author": {
     "name": "moyuboy",
     "url": "https://github.com/moyuboy"

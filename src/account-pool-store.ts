@@ -15,6 +15,8 @@ import { dirname, join } from 'node:path'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { QoderPoolCredits, QoderPoolProbe, QoderPoolProbeSource } from './account-pool.ts'
+import { normalizeCreditLedger } from './credit-ledger.ts'
+import type { QoderCreditLedger } from './credit-ledger.ts'
 import type { QoderRegion } from './upstream.ts'
 
 /** On-disk format version; readers reject anything else. */
@@ -54,6 +56,8 @@ interface PoolDocument {
    * fields {@link QoderPoolCredits} defines.
    */
   creditSnapshot?: QoderPoolCreditSnapshot
+  /** 积分消耗估算账本；缺席 = 还没开始记录。 */
+  creditLedger?: QoderCreditLedger
 }
 
 /** 落盘的一批签到积分（issue #31）。 */
@@ -158,6 +162,8 @@ export interface QoderPoolDocument {
   windows: Record<string, number>
   /** 上一次供排名使用的纯数值积分快照；缺席 = 还没落过盘。 */
   creditSnapshot?: QoderPoolCreditSnapshot
+  /** 积分消耗估算账本；只含数值、时间戳、不透明账号 id 与枚举。 */
+  creditLedger?: QoderCreditLedger
 }
 
 /**
@@ -219,11 +225,15 @@ export async function readPoolDocument(region: QoderRegion): Promise<QoderPoolDo
     }
     if (Object.keys(readings).length > 0) creditSnapshot = { atMs: document.creditSnapshot.atMs, readings }
   }
+  // Lenient read: a ledger that fails validation is dropped alone and never
+  // takes the credit snapshot or probes down with it.
+  const creditLedger = normalizeCreditLedger(document.creditLedger)
   return {
     probes,
     credits,
     windows,
     ...(creditSnapshot === undefined ? {} : { creditSnapshot }),
+    ...(creditLedger === undefined ? {} : { creditLedger }),
   }
 }
 
@@ -342,11 +352,18 @@ async function readPoolDocumentForWrite(region: QoderRegion): Promise<QoderPoolD
     }
     creditSnapshot = { atMs: rawSnapshot['atMs'], readings }
   }
+  let creditLedger: QoderCreditLedger | undefined
+  const rawLedger = parsed['creditLedger']
+  if (rawLedger !== undefined) {
+    creditLedger = normalizeCreditLedger(rawLedger)
+    if (creditLedger === undefined) throw poolWriteRefused(path, 'has unusable creditLedger')
+  }
   return {
     probes,
     credits,
     windows,
     ...(creditSnapshot === undefined ? {} : { creditSnapshot }),
+    ...(creditLedger === undefined ? {} : { creditLedger }),
   }
 }
 
@@ -439,16 +456,19 @@ export async function writePoolDocument(
     credits?: Readonly<Record<string, readonly QoderStoredCheckinBatch[]>>
     windows?: Readonly<Record<string, number>>
     creditSnapshot?: QoderPoolCreditSnapshot | undefined
+    creditLedger?: QoderCreditLedger | undefined
   },
 ): Promise<void> {
   const probes = updates.probes ?? {}
   const credits = updates.credits ?? {}
   const windows = updates.windows ?? {}
   const creditSnapshot = updates.creditSnapshot
+  const creditLedger = updates.creditLedger
   if (Object.keys(probes).length === 0
     && Object.keys(credits).length === 0
     && Object.keys(windows).length === 0
-    && creditSnapshot === undefined) return
+    && creditSnapshot === undefined
+    && creditLedger === undefined) return
   const path = qoderPoolStorePath(region)
   try {
     // `withFileLock` creates `<path>.lock` with `wx` and requires the parent
@@ -474,6 +494,9 @@ export async function writePoolDocument(
         ...(creditSnapshot ?? existing.creditSnapshot) === undefined
           ? {}
           : { creditSnapshot: creditSnapshot ?? existing.creditSnapshot },
+        ...(creditLedger ?? existing.creditLedger) === undefined
+          ? {}
+          : { creditLedger: creditLedger ?? existing.creditLedger },
       }
       await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, {
         mode: 0o600,

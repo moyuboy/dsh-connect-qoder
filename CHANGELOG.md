@@ -2,6 +2,25 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.31.0 — 2026-12-23
+
+> **积分消耗估算 MVP：按时间 × 账号看「当下的消耗」，不按模型统计，不新增上游请求。**
+> 数据来自既有成功 `/usage` 读数的余额差，定位是估算账本而不是账单。
+
+### 积分消耗估算
+
+- **新账本模块**：新增 `src/credit-ledger.ts` —— 按本地日分桶记录 `spent` / `granted` / `expired` / `unknown`；基线差额、失败账号、长采样间隔、到期窗口、`probeOverlap` 标记都有纯函数与测试。首次成功读数只建立基线；余额下降仅在无已知到期窗口时记估算消耗，上升记增加，到期窗口内下降不计消耗，超出阈值的间隔只记缺口。
+- **持久化到现有池文档**：`.qoder-pool.<region>.json` 新增可选顶层 `creditLedger`（与 `creditSnapshot` 同文件、同锁、同一次原子写），重启后自动恢复；不提升文档版本，旧文件照常读。只保存不透明账号键、数值、时间戳和枚举；不保存账号名、PAT、上游原文或错误原文。账本损坏时只丢弃该字段，不影响 `creditSnapshot` / probes；严格写路径拒绝坏账本并保持原文件不变；保留最近 30 天并裁剪。
+- **接入已有只读采样点**：设置页 `/usage` 刷新、`/account-credits` 逐号读数、池后台刷新成功时写入账本；失败只更新最近尝试/错误，不清空旧基线。**没有新增轮询定时器，也没有调用任何模型测试 / `probeModel`**。`probeThrough` 只会给重叠采样打提示标记，不做金额归因。
+- **`/usage` 文档与配置**：每个区域的 usage 文档新增可选 `creditUsage`（`ledger` + `alerts`）；`regions.<region>.creditAlerts = { lowBalanceThreshold, expiryReminder }` 支持低余额阈值（0 = 关）与 3 天临期提醒开关。只读重读与真实探测在文案和入口上继续保持区分。
+- **账号页新增「积分消耗」面板**：今日 / 近 7 天 / 近 30 天 / 自定义日期；整体与逐账号消耗（估算）、当前余额与最近成功读数、读取失败/尚无记录/期间无采样三种状态，以及「重读余额（只读）」按钮；支持按日明细、采样空白与探测重叠提示；可保存低余额阈值和临期提醒设置。
+- **明确边界**：只做同区域的时间 × 账号维度；不按模型统计（上游没有每请求积分费用，DSH 侧 Qoder 费用为 `NO_COST`），CN 与 Global 不跨区合计，不承诺账单级精确度；`expiringSoon` / `nearestExpiryMs` 仍只来自签到批次。国际区沿用同一套按区域通道，但本轮验收只覆盖国内区。
+
+### 测试与验证
+
+- 新增 `tests/credit-ledger.spec.ts`（纯账本/校验/保留期）、`tests/credit-usage.spec.tsx`（面板汇总/周期/预警/空态重试/保存配置）、`tests/account-pool-store.spec.ts` 的 `creditLedger` 持久化用例，以及 `/usage` 读数写入账本的集成用例。
+- 完整 `pnpm run check` 全绿：typecheck、build、privacy spec 与 **1731 passed / 14 skipped**（77 个测试文件通过，1 个 Windows 环境文件跳过）；未新增 skip。
+
 ## 1.30.1 — 2026-12-23
 
 ### 发布与更新

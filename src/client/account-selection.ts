@@ -28,7 +28,7 @@ import {
   sidebarPanelEnabledOf,
   unwrapVolatileDeep,
 } from '../status-paths.ts'
-import type { QoderCreditPosition, QoderPollMinutes, QoderWebRegion } from '../status-paths.ts'
+import type { QoderCreditAlerts, QoderCreditPosition, QoderPollMinutes, QoderWebRegion } from '../status-paths.ts'
 
 /**
  * The slice of the bound settings scope this module writes through.
@@ -359,6 +359,22 @@ export async function writeRegionCreditPosition(
   await writeField(scope, 'regions', region, slot, readBack => {
     const stored = readBack as Record<string, unknown> | null | undefined
     return stored !== null && stored !== undefined && stored['creditPosition'] === position
+  })
+}
+
+/** Write one region's credit warning preferences (low threshold / expiry reminder). */
+export async function writeRegionCreditAlerts(
+  scope: QoderAccountScope,
+  region: QoderWebRegion,
+  alerts: QoderCreditAlerts,
+  slot: Record<string, unknown>,
+): Promise<void> {
+  await writeField(scope, 'regions', region, slot, readBack => {
+    const stored = (readBack as Record<string, unknown> | null | undefined)?.['creditAlerts'] as
+      | Record<string, unknown>
+      | undefined
+    return stored?.['lowBalanceThreshold'] === alerts.lowBalanceThreshold
+      && stored?.['expiryReminder'] === alerts.expiryReminder
   })
 }
 

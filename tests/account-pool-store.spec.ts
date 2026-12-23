@@ -457,3 +457,74 @@ describe('creditSnapshot 持久化（P1-6）', () => {
     expect(raw).not.toContain('accountName')
   })
 })
+
+// ==========================================================================
+// 积分消耗账本：与 creditSnapshot 同文档但独立字段；不存凭据/账号名/上游原文。
+// ==========================================================================
+describe('creditLedger 持久化', () => {
+  const ledger = {
+    version: 1 as const,
+    startedAtMs: 1_800_000_000_000,
+    lastAttemptAtMs: 1_800_000_300_000,
+    lastSuccessAtMs: 1_800_000_300_000,
+    accounts: {
+      alpha: {
+        baseline: { atMs: 1_800_000_300_000, total: 888, expiringSoon: 0 },
+        lastAttemptAtMs: 1_800_000_300_000,
+        lastSuccessAtMs: 1_800_000_300_000,
+      },
+    },
+    buckets: [{
+      dayStartMs: 1_800_000_000_000,
+      accountId: 'alpha',
+      spent: 12,
+      granted: 0,
+      expired: 0,
+      unknown: 0,
+      samples: 2,
+    }],
+  }
+
+  it('round-trips the ledger alongside the credit snapshot and is preserved by other writes', async () => {
+    await writePoolDocument('cn', { creditLedger: ledger })
+    expect((await readPoolDocument('cn')).creditLedger).toEqual(ledger)
+    await writePoolDocument('cn', { creditSnapshot: { atMs: 1, readings: { alpha: { total: 1, expiringSoon: 0 } } } })
+    expect((await readPoolDocument('cn')).creditLedger).toEqual(ledger)
+    await writePoolDocument('cn', { creditLedger: { ...ledger, buckets: [] } })
+    const document = await readPoolDocument('cn')
+    expect(document.creditLedger?.buckets).toEqual([])
+    expect(document.creditSnapshot?.atMs).toBe(1)
+  })
+
+  it('never stores account names, credentials or raw error text', async () => {
+    await writePoolDocument('cn', { creditLedger: ledger })
+    const raw = await readFile(qoderPoolStorePath('cn'), 'utf8')
+    expect(raw).not.toContain('accountName')
+    expect(raw).not.toContain('pt-')
+    expect(raw).not.toContain('message')
+    expect(JSON.parse(raw)).toMatchObject({ creditLedger: ledger })
+  })
+
+  it('drops a malformed ledger on lenient read but keeps the rest of the document', async () => {
+    await writeFile(qoderPoolStorePath('cn'), JSON.stringify({
+      version: 1,
+      probes: { alpha: { outcome: 'ok', atMs: 1 } },
+      creditLedger: { ...ledger, buckets: [{ ...ledger.buckets[0], spent: -5 }] },
+    }), 'utf8')
+    const document = await readPoolDocument('cn')
+    expect(document.creditLedger).toBeUndefined()
+    expect(document.probes['alpha']?.outcome).toBe('ok')
+  })
+
+  it('strict write refuses a malformed ledger and leaves the file byte-identical', async () => {
+    const path = qoderPoolStorePath('cn')
+    const original = JSON.stringify({
+      version: 1,
+      probes: {},
+      creditLedger: { ...ledger, buckets: [{ ...ledger.buckets[0], spent: 'lots' }] },
+    }, null, 2)
+    await writeFile(path, original, 'utf8')
+    await writePoolProbes('cn', { beta: { outcome: 'ok', atMs: 1 } })
+    expect(await readFile(path, 'utf8')).toBe(original)
+  })
+})

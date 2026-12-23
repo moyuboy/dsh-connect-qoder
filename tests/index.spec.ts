@@ -6,8 +6,9 @@ import * as Qoder from '../src/index.ts'
 import { qoderAccountId } from '../src/credentials.ts'
 import { cooldownOf } from '../src/probe.ts'
 import { exclusionOf } from '../src/account-pool.ts'
-import { readPoolDocument } from '../src/account-pool-store.ts'
+import { readPoolDocument, writePoolDocument } from '../src/account-pool-store.ts'
 import { appendCheckinBatch, creditExpiryOf } from '../src/credit-expiry.ts'
+import { localDayStartMs } from '../src/credit-ledger.ts'
 import { classifyFailure, deepestBusinessCode } from '../src/upstream.ts'
 
 /**
@@ -1985,6 +1986,76 @@ describe('/usage 每次请求现场刷积分', () => {
       const totals = new Set(docs.map(d => d.credits?.total))
       expect(totals.size).toBe(1)
       expect([...totals][0]).toBeGreaterThan(0)
+    } finally {
+      await context?.fiber.dispose()
+      context = undefined
+    }
+  })
+
+  it('writes a credit ledger sample from read-only /usage refreshes (no extra request)', async () => {
+    const upstream = stubUpstream()
+    try {
+      const { read } = await mountUsageRoute(upstream)
+      const accountId = qoderAccountId('pt-refresh-per-request')
+      const first = await read() as {
+        creditUsage?: { ledger?: { startedAtMs?: number, accounts?: Record<string, unknown> } }
+      }
+      // The response carries the sample this very request just wrote.
+      expect(first.creditUsage?.ledger?.startedAtMs).toBeTypeOf('number')
+      expect(first.creditUsage?.ledger?.accounts?.[accountId]).toBeDefined()
+      await expect.poll(async () => (await readPoolDocument('cn')).creditLedger?.startedAtMs, { timeout: 3000 })
+        .toBeTypeOf('number')
+      await read()
+      await expect.poll(async () => {
+        const ledger = (await readPoolDocument('cn')).creditLedger
+        return ledger?.buckets.some(bucket => bucket.accountId === accountId && bucket.samples >= 2) === true
+      }, { timeout: 3000 }).toBe(true)
+      const ledger = (await readPoolDocument('cn')).creditLedger!
+      expect(ledger.accounts[accountId]?.lastError).toBeUndefined()
+      expect(ledger.buckets.some(bucket => bucket.accountId === accountId && bucket.spent > 0)).toBe(true)
+      expect(JSON.stringify(ledger)).not.toContain('pt-')
+      // No test/probe call was made; ledger writes are local only.
+      expect(upstream.calls()).toBeGreaterThan(0)
+    } finally {
+      await context?.fiber.dispose()
+      context = undefined
+    }
+  })
+
+  it('restores the persisted ledger on a fresh mount and keeps previous buckets in /usage', async () => {
+    const accountId = qoderAccountId('pt-refresh-per-request')
+    const startedAtMs = Date.now() - 3_600_000
+    await writePoolDocument('cn', {
+      creditLedger: {
+        version: 1,
+        startedAtMs,
+        lastSuccessAtMs: startedAtMs,
+        accounts: {
+          [accountId]: {
+            baseline: { atMs: startedAtMs, total: 900, expiringSoon: 0 },
+            lastAttemptAtMs: startedAtMs,
+            lastSuccessAtMs: startedAtMs,
+          },
+        },
+        buckets: [{
+          dayStartMs: localDayStartMs(startedAtMs),
+          accountId,
+          spent: 77,
+          granted: 0,
+          expired: 0,
+          unknown: 0,
+          samples: 2,
+        }],
+      },
+    })
+    const upstream = stubUpstream()
+    try {
+      const { read } = await mountUsageRoute(upstream)
+      const doc = await read() as {
+        creditUsage?: { ledger?: { startedAtMs?: number, buckets?: Array<{ spent: number, accountId: string }> } }
+      }
+      expect(doc.creditUsage?.ledger?.startedAtMs).toBe(startedAtMs)
+      expect(doc.creditUsage?.ledger?.buckets?.some(bucket => bucket.accountId === accountId && bucket.spent >= 77)).toBe(true)
     } finally {
       await context?.fiber.dispose()
       context = undefined

@@ -51,6 +51,7 @@ import {
   type QoderWebUsage,
   type QoderWebAccount,
   type QoderWebAccountCredit,
+  type QoderWebCreditUsage,
   type QoderWebAutoCheckinToday,
   type QoderWebCredits,
   type QoderWebModel,
@@ -289,6 +290,11 @@ export interface QoderWebRouteDeps {
    * omitted, not `null`.
    */
   lastQuotaExhaustion?(region: QoderRegion): QoderWebQuotaExhaustion | undefined
+  /**
+   * 积分消耗估算账本 + 该区域的预警配置。可选：旧宿主不提供时，卡片不渲染
+   * 消耗面板（已有余额/账号功能不受影响）。
+   */
+  creditUsage?(region: QoderRegion): QoderWebCreditUsage
   regionUsable?(region: QoderRegion, usable: boolean): void
   store(region: QoderRegion): QoderAccountDeps
   credentialSources(region: QoderRegion): { settingsPat?: string | undefined, envPat?: string | undefined }
@@ -1086,6 +1092,9 @@ export async function buildWebUsage(
       ? undefined
       : await buildPoolView(deps, region, accounts, deps.catalogs[region].current(), undefined, fast)
     const lastQuotaExhaustion = deps.lastQuotaExhaustion?.(region)
+    // Built AFTER buildPoolView: that may await member reads which append to
+    // the ledger, and the response must carry what this very request measured.
+    const creditUsage = deps.creditUsage?.(region)
     return {
       status: 'signed-out',
       accounts: accounts.map(webAccountOf(deps, region)),
@@ -1105,6 +1114,7 @@ export async function buildWebUsage(
       selectionLost,
       selectionExplicit,
       ...(pool === undefined ? {} : { pool }),
+      ...(creditUsage === undefined ? {} : { creditUsage }),
     }
   }
 
@@ -1171,6 +1181,9 @@ export async function buildWebUsage(
   const lastQuotaExhaustion = deps.lastQuotaExhaustion?.(region)
   const selectionExplicit = selectedId !== undefined && selectedId !== ''
   const selectionLost = selectionExplicit && serving.id !== selectedId
+  // 读账本必须发生在本次 usage 刷新（refreshUsage / memberCredits）之后：
+  // 它们会当场把新样本并入内存账本，提前取值会让首个响应仍拿旧账本。
+  const creditUsage = deps.creditUsage?.(region)
   return {
     status: 'signed-in',
     accountId: serving.id,
@@ -1209,6 +1222,7 @@ export async function buildWebUsage(
     contextBudgets: budgets,
     thinkingEfforts: deps.thinkingEfforts(region),
     ...(pool === undefined ? {} : { pool }),
+    ...(creditUsage === undefined ? {} : { creditUsage }),
   }
 }
 

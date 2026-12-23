@@ -1253,4 +1253,78 @@ export const QODER_COMPOSER_CSS = `
    与模型区同款分隔线 + 标题；每行 = 标题 · 额度 · 状态 · 查看详情。
    空列表只显示一行淡字「当前没有活动」——不凭空造 banner；读不到则红字原因。 */
 
+/* 积分消耗估算（CreditUsage.tsx）：同一份只读账本，不触发模型探测。 */
+.dsm-qoder-credit-usage{
+  margin-top:18px;padding-top:14px;
+  border-top:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.28));
+  font-size:12px;line-height:18px;color:var(--dsw-alias-label-primary,CanvasText);
+}
+.dsm-qoder-credit-usage-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.dsm-qoder-credit-usage-title{margin:0 0 3px;font-size:13px;font-weight:600;line-height:19px}
+.dsm-qoder-credit-usage-hint{margin:0;color:var(--dsw-alias-label-tertiary,GrayText);font-size:11px;line-height:17px}
+.dsm-qoder-credit-usage-reload{flex:none;font-size:11px}
+.dsm-qoder-credit-alerts{
+  list-style:none;margin:10px 0 0;padding:8px 10px;border-radius:6px;
+  background:var(--dsw-alias-state-warning-bg,rgba(245,158,11,.12));
+  color:var(--dsw-alias-state-warning-primary,#b45309);font-size:12px;line-height:18px;
+}
+.dsm-qoder-credit-alerts li+li{margin-top:3px}
+.dsm-qoder-credit-summary{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;
+  margin-top:12px;
+}
+.dsm-qoder-credit-summary>div{
+  display:flex;flex-direction:column;gap:2px;min-width:0;padding:8px 10px;border-radius:6px;
+  background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.08));
+}
+.dsm-qoder-credit-summary span{font-size:11px;color:var(--dsw-alias-label-tertiary,GrayText)}
+.dsm-qoder-credit-summary b{font-size:17px;line-height:22px;font-weight:600;font-variant-numeric:tabular-nums}
+.dsm-qoder-credit-summary small{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary,GrayText)}
+.dsm-qoder-credit-usage-error{color:var(--dsw-alias-state-error-primary,#d92d20);font-size:11px;line-height:16px}
+.dsm-qoder-credit-period{display:flex;gap:5px;flex-wrap:wrap;margin-top:11px}
+.dsm-qoder-credit-period-btn{
+  appearance:none;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.3));
+  background:transparent;color:inherit;border-radius:999px;padding:3px 10px;
+  font:inherit;font-size:11px;line-height:16px;min-height:24px;cursor:pointer;
+}
+.dsm-qoder-credit-period-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));outline-offset:1px}
+.dsm-qoder-credit-period-btn-active{
+  background:var(--dsw-alias-state-business-primary,#5686fe);border-color:transparent;color:#fff;
+}
+.dsm-qoder-credit-custom{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px}
+.dsm-qoder-credit-custom label{display:flex;align-items:center;gap:6px;font-size:11px}
+.dsm-qoder-credit-custom input,.dsm-qoder-credit-alerts-config input[type="number"]{
+  min-height:24px;border:1px solid var(--dsw-alias-border-l2,rgba(127,127,127,.32));border-radius:4px;
+  background:var(--dsw-alias-bg-primary,Canvas);color:inherit;font:inherit;font-size:11px;padding:2px 6px;
+}
+.dsm-qoder-credit-breakdown,.dsm-qoder-credit-gap-note,.dsm-qoder-credit-probe-note,.dsm-qoder-credit-empty{
+  margin:8px 0 0;font-size:11px;line-height:17px;color:var(--dsw-alias-label-secondary,GrayText);
+}
+.dsm-qoder-credit-probe-note{color:var(--dsw-alias-state-warning-primary,#b45309)}
+.dsm-qoder-credit-table{
+  width:100%;border-collapse:collapse;margin-top:10px;font-size:11px;line-height:17px;
+}
+.dsm-qoder-credit-table th{
+  text-align:left;font-weight:500;color:var(--dsw-alias-label-tertiary,GrayText);
+  padding:4px 6px 4px 0;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2));
+  white-space:nowrap;
+}
+.dsm-qoder-credit-table td{
+  padding:5px 6px 5px 0;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.13));
+  vertical-align:top;font-variant-numeric:tabular-nums;
+}
+.dsm-qoder-credit-row-unknown{color:var(--dsw-alias-label-tertiary,GrayText);font-size:10px}
+.dsm-qoder-credit-days{margin-top:8px}
+.dsm-qoder-credit-days summary{cursor:pointer;font-size:11px;line-height:18px}
+.dsm-qoder-credit-alerts-config{
+  margin-top:14px;padding-top:10px;border-top:1px dashed var(--dsw-alias-border-l2,rgba(127,127,127,.28));
+  display:flex;flex-direction:column;gap:6px;font-size:11px;
+}
+.dsm-qoder-credit-alerts-config h4{margin:0;font-size:12px;font-weight:600;line-height:18px}
+.dsm-qoder-credit-alerts-config label{display:flex;align-items:center;gap:8px;min-height:24px}
+.dsm-qoder-credit-alerts-config input[type="number"]{width:86px}
+.dsm-qoder-credit-alert-toggle input{min-width:16px;min-height:16px}
+.dsm-qoder-credit-alerts-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dsm-qoder-credit-alerts-actions [role="alert"]{color:var(--dsw-alias-state-error-primary,#d92d20)}
+
 `

@@ -41,6 +41,15 @@ import type { RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { mergePoolProbesInto, probeModel, probeUserMessage, recoveriesOf, redactUpstreamText, type QoderProbeClient, type QoderProbeError } from './probe.ts'
 import { creditsOf } from './credit-rules.ts'
 import {
+  DEFAULT_CREDIT_ALERTS,
+  applyCreditLedgerSample,
+  creditLedgerFromSnapshot,
+  emptyCreditLedger,
+  mergeCreditLedgers,
+  type QoderCreditAlerts,
+  type QoderCreditLedger,
+} from './credit-ledger.ts'
+import {
   registerQoderWebRoutes,
   QoderNoCredentialError,
   type QoderPoolDeps,
@@ -381,6 +390,11 @@ const regionConfig = z.object({
   thinkingEfforts: z.dict(z.string()).default({}),
   /** 账号池偏好。 */
   pool: poolConfig.default({ enabled: false, targetModelId: '', probeInputTokens: 0, memberAccountIds: [], orderAccountIds: [], autoCheckin: false }),
+  /** 积分预警偏好；阈值 0 = 关闭低余额提醒。 */
+  creditAlerts: z.object({
+    lowBalanceThreshold: z.number().min(0).default(DEFAULT_CREDIT_ALERTS.lowBalanceThreshold),
+    expiryReminder: z.boolean().default(DEFAULT_CREDIT_ALERTS.expiryReminder),
+  }).default({ ...DEFAULT_CREDIT_ALERTS }),
   /**
    * 重试预算（issue #24）。缺省 = 宿主默认，行为与升级前一致。
    *
@@ -585,6 +599,22 @@ function regionCampaignsShown(config: { regions?: Record<string, unknown> | null
 function creditPosition(config: { regions?: Record<string, unknown> | null }, region: QoderRegion): QoderCreditPosition {
   const state = regionStateOf(config, region)
   return state.creditPosition === 'stats' ? 'stats' : 'composer'
+}
+
+/** 某区域的积分消耗/低余额预警设置（本地读取，缺省不开启低余额阈值）。 */
+export function creditAlertsOf(
+  config: { regions?: Record<string, unknown> | null },
+  region: QoderRegion,
+): QoderCreditAlerts {
+  const state = regionStateOf(config, region)
+  const raw = (state.creditAlerts ?? {}) as Record<string, unknown>
+  const threshold = raw.lowBalanceThreshold
+  return {
+    lowBalanceThreshold: typeof threshold === 'number' && Number.isFinite(threshold) && threshold > 0
+      ? Math.floor(threshold)
+      : 0,
+    expiryReminder: raw.expiryReminder !== false,
+  }
 }
 
 /** 某区域是否配置了凭据（设置 PAT 或环境变量其一）。 */
@@ -1190,6 +1220,28 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         poolCreditsSnapshotAt[region] = document.creditSnapshot.atMs
         poolCreditsRequested[region] = Object.keys(document.creditSnapshot.readings).join('\u0000')
       }
+      // Ledger history survives restarts; do not replace a ledger that a very
+      // early sample already created in this process.
+      if (document.creditLedger !== undefined) {
+        const memory = creditLedgers[region]
+        if (memory === undefined) {
+          creditLedgers[region] = document.creditLedger
+        } else {
+          const merged = mergeCreditLedgers(document.creditLedger, memory)
+          creditLedgers[region] = merged
+          const priorWrite = creditLedgerWriteChains[region] ?? Promise.resolve()
+          const write = priorWrite
+            .catch(() => {})
+            .then(() => writePoolDocument(region, { creditLedger: merged }))
+            .catch(() => {})
+          creditLedgerWriteChains[region] = write
+        }
+      } else if (creditLedgers[region] === undefined && document.creditSnapshot !== undefined) {
+        // Seeding from the pre-ledger snapshot lets the first post-upgrade sample
+        // show a delta when that snapshot is recent; older snapshots simply fall
+        // into the normal gap rule instead of producing a fabricated spend.
+        creditLedgers[region] = creditLedgerFromSnapshot(document.creditSnapshot)
+      }
     })
     // 换号播报去重：与 `poolRuntime` 同生命周期、每区域一份。
     const announcedFailovers = new Map<string, number>()
@@ -1439,6 +1491,74 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    */
   const POOL_CREDITS_CARD_TTL_MS = 15_000
 
+  // -------------------------------------------------------------------------
+  // 积分消耗估算账本（仅由成功/失败的只读 usage 读数驱动）
+  // -------------------------------------------------------------------------
+  const creditLedgers: Partial<Record<QoderRegion, QoderCreditLedger>> = {}
+  const creditLedgerWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
+  const activeProbeCount: Partial<Record<QoderRegion, number>> = {}
+  const lastProbeAtMs: Partial<Record<QoderRegion, number>> = {}
+
+  function probeOverlapNow(region: QoderRegion): boolean {
+    if ((activeProbeCount[region] ?? 0) > 0) return true
+    return Date.now() - (lastProbeAtMs[region] ?? 0) < 120_000
+  }
+
+  function enterProbeWindow(region: QoderRegion): void {
+    activeProbeCount[region] = (activeProbeCount[region] ?? 0) + 1
+  }
+
+  function leaveProbeWindow(region: QoderRegion): void {
+    activeProbeCount[region] = Math.max(0, (activeProbeCount[region] ?? 1) - 1)
+    lastProbeAtMs[region] = Date.now()
+  }
+
+  /**
+   * 把一次既有 usage 读数的结果并入账本，并排队写入池文档。
+   *
+   * 这里不发起任何上游请求，也不碰探测；`attemptedAccountIds` 与 `readings`
+   * 的区别让失败/缺失不被误当成 0。写入用 per-region 链排队，避免并发成功
+   * 读数乱序把较新的账本覆盖成旧版本。
+   */
+  function recordCreditLedgerSample(
+    region: QoderRegion,
+    atMs: number,
+    attemptedAccountIds: readonly string[],
+    readings: ReadonlyMap<string, QoderPoolCredits>,
+  ): void {
+    const current = creditLedgers[region] ?? emptyCreditLedger()
+    const next = applyCreditLedgerSample(current, {
+      atMs,
+      attemptedAccountIds,
+      readings,
+      probeOverlap: probeOverlapNow(region),
+      maxGapMs: Math.max(2 * poolCreditsRefreshIntervalMs(), 15 * 60_000),
+    })
+    creditLedgers[region] = next
+    const priorWrite = creditLedgerWriteChains[region] ?? Promise.resolve()
+    const write = priorWrite
+      .catch(() => {})
+      .then(() => writePoolDocument(region, { creditLedger: next }))
+      .catch(() => {})
+    creditLedgerWriteChains[region] = write
+  }
+
+  /** The numeric ranking/ledger shape of one fresh usage reading. */
+  function poolCreditsViewOf(
+    region: QoderRegion,
+    accountId: string,
+    usage: QoderUsage,
+    atMs: number,
+  ): QoderPoolCredits {
+    const view = creditsWithExpiry(creditsOf(usage), creditBatches[region]?.[accountId] ?? [], atMs)
+    return {
+      total: view.total,
+      expiringSoon: view.expiringSoon,
+      ...(view.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: view.nearestExpiryMs }),
+      ...(view.planExpiresAtMs === undefined ? {} : { planExpiresAtMs: view.planExpiresAtMs }),
+    }
+  }
+
   /** 新鲜快照（或 undefined）。所有选号/展示路径共用这一个判据。 */
   function freshPoolCreditsSnapshot(
     region: QoderRegion,
@@ -1527,16 +1647,11 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         // issue #31：临期金额只有一个来源 —— 签到批次。上游 usage 报文不带批次的
         // 到期时刻，而那个伪装成 `packages[].expiresAtMs` 的 `expiresAt` 其实是
         // 账号套餐到期，不该在这里被当成积分紧急度。
-        const view = creditsWithExpiry(creditsOf(usage), creditBatches[region]?.[accountId] ?? [], now)
-        return [accountId, {
-          total: view.total,
-          expiringSoon: view.expiringSoon,
-          ...(view.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: view.nearestExpiryMs }),
-          ...(view.planExpiresAtMs === undefined ? {} : { planExpiresAtMs: view.planExpiresAtMs }),
-        }] as const
+        return [accountId, poolCreditsViewOf(region, accountId, usage, now)] as const
       }))
       const map = new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined))
       const atMs = Date.now()
+      recordCreditLedgerSample(region, atMs, accountIds, map)
       poolCreditsSnapshot[region] = map
       poolCreditsSnapshotAt[region] = atMs
       poolCreditsRequested[region] = requested
@@ -1638,30 +1753,35 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
 
   /** One real probe of one model through one credential. Never throws. */
   async function probeThrough(region: QoderRegion, credential: { pat: string, accountName: string }, modelId: string, signal?: AbortSignal): Promise<QoderWebProbeResult> {
-    return probeModel({
-      client: stacks[region].probeClient,
-      credential,
-      modelKey: modelId,
-      nowMs: Date.now(),
-      // 「当日用量用尽」的恢复时刻是**次日窗口开启**，不是 30 分钟。
-      //
-      // `cooldownOf` 本来就支持这条来源（Retry-After > 上游报文里的重置时刻 >
-      // out-of-credit 的额度刷新点），但这一路此前**没有任何调用方传过**
-      // `quotaRefreshAtMs`，于是 out-of-credit 永远走 `atMs + 30min` 兜底：
-      // 一个要等到明天才恢复的号，30 分钟后就被当成可用号重新挑中，请求再
-      // 撞一次 110，如此循环。
-      //
-      // 来源用签到快照里的每日窗口结束时刻（`refreshAtMs`，上游给的
-      // `daily.endAt`），快照缺席时再看落过盘的那份（issue #32 第三条）。
-      // 两者都没有时仍然不传 —— 宁可用 30 分钟兜底，也不在本机编一个「次日
-      // 零点」：官方页面上那个数字才是准的，编出来的会让用户在错的时候回来。
-      ...quotaRefreshOfStored(
-        checkinSnapshots[region],
-        persistedWindows[region],
-        qoderAccountId(credential.pat),
-      ),
-      ...(signal === undefined ? {} : { signal }),
-    })
+    enterProbeWindow(region)
+    try {
+      return await probeModel({
+        client: stacks[region].probeClient,
+        credential,
+        modelKey: modelId,
+        nowMs: Date.now(),
+        // 「当日用量用尽」的恢复时刻是**次日窗口开启**，不是 30 分钟。
+        //
+        // `cooldownOf` 本来就支持这条来源（Retry-After > 上游报文里的重置时刻 >
+        // out-of-credit 的额度刷新点），但这一路此前**没有任何调用方传过**
+        // `quotaRefreshAtMs`，于是 out-of-credit 永远走 `atMs + 30min` 兜底：
+        // 一个要等到明天才恢复的号，30 分钟后就被当成可用号重新挑中，请求再
+        // 撞一次 110，如此循环。
+        //
+        // 来源用签到快照里的每日窗口结束时刻（`refreshAtMs`，上游给的
+        // `daily.endAt`），快照缺席时再看落过盘的那份（issue #32 第三条）。
+        // 两者都没有时仍然不传 —— 宁可用 30 分钟兜底，也不在本机编一个「次日
+        // 零点」：官方页面上那个数字才是准的，编出来的会让用户在错的时候回来。
+        ...quotaRefreshOfStored(
+          checkinSnapshots[region],
+          persistedWindows[region],
+          qoderAccountId(credential.pat),
+        ),
+        ...(signal === undefined ? {} : { signal }),
+      })
+    } finally {
+      leaveProbeWindow(region)
+    }
   }
 
   /**
@@ -1966,6 +2086,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       )
       if (!isCurrent()) return
       if (usage === undefined) {
+        recordCreditLedgerSample(region, Date.now(), [serving.id], new Map())
         usageCache[region] = {
           accountId: serving.id,
           selectionId: identity.selectionId,
@@ -1980,16 +2101,24 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         }
         return
       }
+      const atMs = Date.now()
+      recordCreditLedgerSample(
+        region,
+        atMs,
+        [serving.id],
+        new Map([[serving.id, poolCreditsViewOf(region, serving.id, usage, atMs)]]),
+      )
       usageCache[region] = {
         accountId: serving.id,
         selectionId: identity.selectionId,
         sourcesKey: identity.sourcesKey,
         generation,
         usage,
-        atMs: Date.now(),
+        atMs,
       }
     } catch (error: unknown) {
       if (!isCurrent()) return
+      recordCreditLedgerSample(region, Date.now(), [serving.id], new Map())
       const kind = isQoderUpstreamError(error) ? error.kind : undefined
       const context = isQoderUpstreamError(error)
         ? { status: error.status, code: error.code }
@@ -2648,10 +2777,12 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     const out: QoderWebAccountCredit[] = []
     /** 本次已经付过费的逐号 usage 读数：同步给共享排名快照，不再重复拉取。 */
     const readings = new Map<string, QoderPoolCredits>()
+    const attemptedAccountIds: string[] = []
     for (const account of accounts) {
       const credit = await store.credentialFor(account.id, sources)
       const pat = credit?.pat
       if (!pat) continue
+      attemptedAccountIds.push(account.id)
       let usage: QoderUsage | undefined
       try {
         usage = await stacks[region].upstream.fetchUsage(pat, signal)
@@ -2663,13 +2794,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       const selected = account.id === selectedId || (account.source !== 'vault' && selectedId === undefined)
       const credits = usage === undefined ? undefined : creditsOf(usage)
       if (credits !== undefined) {
-        const view = creditsWithExpiry(credits, creditBatches[region]?.[account.id] ?? [], now)
-        readings.set(account.id, {
-          total: view.total,
-          expiringSoon: view.expiringSoon,
-          ...(view.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: view.nearestExpiryMs }),
-          ...(view.planExpiresAtMs === undefined ? {} : { planExpiresAtMs: view.planExpiresAtMs }),
-        })
+        readings.set(account.id, poolCreditsViewOf(region, account.id, usage!, now))
       }
       out.push({
         id: account.id,
@@ -2698,8 +2823,9 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     // 输入框面板的逐号余额是真实读到的：立刻写回三处共用的快照。否则这里刚
     // 显示的新数字要等到下一次后台/设置页刷新才影响选号，而面板可能正用旧
     // 快照的优先级标记「当前」。
+    const atMs = Date.now()
+    recordCreditLedgerSample(region, atMs, attemptedAccountIds, readings)
     if (readings.size > 0) {
-      const atMs = Date.now()
       poolCreditsSnapshot[region] = readings
       poolCreditsSnapshotAt[region] = atMs
       poolCreditsRequested[region] = [...readings.keys()].join('\u0000')
@@ -2786,6 +2912,10 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       // GLOBAL：与 sidebarPanel 同层，两个区域共用一条节奏（见 schema 注释）。
       pollMinutes: () => pollMinutesOf(config),
       lastQuotaExhaustion: region => quotaExhaustionByRegion[region],
+      creditUsage: region => ({
+        ledger: creditLedgers[region] ?? emptyCreditLedger(),
+        alerts: creditAlertsOf(config, region),
+      }),
       regionUsable: (region, usable) => {
         if (!usable) log(`region ${region} is signed out`)
       },
