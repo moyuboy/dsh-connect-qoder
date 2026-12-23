@@ -66,7 +66,9 @@ jobs:
           if npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
             echo "${NAME}@${VERSION} is already published on npm; skipping publish."
           else
-            npm publish dist/*.tgz --access public --provenance
+            # Prefix with ./: a bare dist/file.tgz is parsed by npm as a GitHub
+            # shorthand (user/repo), not as a local tarball, and then tries SSH.
+            npm publish ./dist/*.tgz --access public --provenance
           fi
 
       - name: Publish GitHub Release
