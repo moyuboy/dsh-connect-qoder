@@ -53,7 +53,7 @@ jobs:
           sha256sum *.tgz > SHA256SUMS
 
       - name: Publish to npm
-        # Requires an npm Trusted Publisher for @moyuboy/dsh-connect-qoder
+        # Requires an npm Trusted Publisher for @moyuboy2026/dsh-connect-qoder
         # pointing at this repository and this workflow file. npm authenticates
         # the runner through OIDC and attests provenance; the published tarball
         # is the one just verified above. The bootstrap (first) release may be

@@ -24,9 +24,9 @@ A standalone [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-ha
 > Upstream: [dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder) (MIT, `Copyright (c) 2026 LaoDing`), no longer maintained. This repository has been a **private fork** maintained by [moyuboy](https://github.com/moyuboy) since 2026-12. Its changes are limited to two things:
 >
 > 1. **DeepSeek Harness 0.3.0-rc.1 compatibility**: a `>=0.3.0-rc.1 <0.4.0-0` line in `engines.dsh` and the dsh-* peers, removal of `@deepseek-ai/dsh-client-ui-settings-plugins` (gone in 0.3.0), the image budget fields (`requestImageBudgetCount` is now required, `requestImageMaxBytes` became `maxImageBytes`), and react peers widened to 18/19.
-> 2. **npm publication with updatable installs**: published to the npm registry as `@moyuboy/dsh-connect-qoder`; DSH's plugin manager can discover a newer version when you refresh and update it. For development, `pack:local` + `install_bundle file:` + `verify:installed` still verifies a local build.
+> 2. **npm publication with updatable installs**: published to the npm registry as `@moyuboy2026/dsh-connect-qoder`; DSH's plugin manager can discover a newer version when you refresh and update it. For development, `pack:local` + `install_bundle file:` + `verify:installed` still verifies a local build.
 >
-> The npm package is `@moyuboy/dsh-connect-qoder`, a different package from the upstream `@dmh2002/dsh-connect-qoder`, so the two do not overwrite each other. The plugin's **configuration identity inside DSH** remains the unscoped entry id `dsh-connect-qoder`, so existing settings, the credential vault and pool data keep working after the name change. The license and upstream copyright notice are unchanged — see the modification notice at the end of [LICENSE](LICENSE). Upstream sync is described at the end of this file.
+> The npm package is `@moyuboy2026/dsh-connect-qoder`, a different package from the upstream `@dmh2002/dsh-connect-qoder`, so the two do not overwrite each other. The plugin's **configuration identity inside DSH** remains the unscoped entry id `dsh-connect-qoder`, so existing settings, the credential vault and pool data keep working after the name change. The license and upstream copyright notice are unchanged — see the modification notice at the end of [LICENSE](LICENSE). Upstream sync is described at the end of this file.
 
 > Qoder does not expose an OpenAI-compatible endpoint (its official SDK is only an agent launcher), so this plugin talks to Qoder's cosy gateway directly, implementing a minimal client for the protocol. No Qoder desktop sign-in is needed — just a PAT (Personal Access Token).
 
@@ -84,15 +84,15 @@ Encoding and signing details (custom alphabet, `n/3` rearrangement, `cosy&<SECRE
 
 ## Installation
 
-> **The published package for this repository is `@moyuboy/dsh-connect-qoder` on npm.** It is not the upstream package `@dmh2002/dsh-connect-qoder` (latest 1.27.1), which lacks this fork's fixes and whose peer range does not cover DSH 0.3.0 — do not install the upstream package. Runtime baseline: DSH `>=0.3.0-rc.1 <0.4.0-0` (tested on 0.3.0-rc.4), Node.js `>=24.22.3` (satisfied by DSH Desktop's bundled runtime).
+> **The published package for this repository is `@moyuboy2026/dsh-connect-qoder` on npm.** It is not the upstream package `@dmh2002/dsh-connect-qoder` (latest 1.27.1), which lacks this fork's fixes and whose peer range does not cover DSH 0.3.0 — do not install the upstream package. Runtime baseline: DSH `>=0.3.0-rc.1 <0.4.0-0` (tested on 0.3.0-rc.4), Node.js `>=24.22.3` (satisfied by DSH Desktop's bundled runtime).
 
 ### From npm (recommended)
 
-In DSH's Plugins page, add the plugin with install spec `@moyuboy/dsh-connect-qoder` (or pin a version with `@moyuboy/dsh-connect-qoder@1.30.1`). You can also call the plugin manager's `install_bundle` with the same target spec; underneath it runs the profile's pnpm against the npm registry. npm package page: <https://www.npmjs.com/package/@moyuboy/dsh-connect-qoder>.
+In DSH's Plugins page, add the plugin with install spec `@moyuboy2026/dsh-connect-qoder` (or pin a version with `@moyuboy2026/dsh-connect-qoder@1.31.1`). You can also call the plugin manager's `install_bundle` with the same target spec; underneath it runs the profile's pnpm against the npm registry. npm package page: <https://www.npmjs.com/package/@moyuboy2026/dsh-connect-qoder>.
 
 ### Updating
 
-Each release publishes a new semver version of `@moyuboy/dsh-connect-qoder` to npm (see [RELEASING.md](RELEASING.md)). When DSH's Plugins page shows a newer version after refresh, choose update and the plugin manager replaces the profile dependency with that version; DSH does not silently upgrade in the background. This update eligibility applies only to npm registry installs — local tarballs and `link:` installs are not recognized as updatable by DSH. On a `v*` tag push, `.github/workflows/release.yml` verifies, packs, uploads the GitHub Release and publishes to npm.
+Each release publishes a new semver version of `@moyuboy2026/dsh-connect-qoder` to npm (see [RELEASING.md](RELEASING.md)). When DSH's Plugins page shows a newer version after refresh, choose update and the plugin manager replaces the profile dependency with that version; DSH does not silently upgrade in the background. This update eligibility applies only to npm registry installs — local tarballs and `link:` installs are not recognized as updatable by DSH. On a `v*` tag push, `.github/workflows/release.yml` verifies, packs, uploads the GitHub Release and publishes to npm.
 
 > **Does `dsh` fail with `Cannot find module .../DSH NEXT.app/...`?** That is a stale shim left over from the host's app rename: the app directory moved from `DSH NEXT.app` to `DeepSeek Harness.app`, and `~/.local/bin/dsh` still points at the removed path. Repoint the shim at the CLI entry the new host ships:
 >
@@ -102,7 +102,7 @@ Each release publishes a new semver version of `@moyuboy/dsh-connect-qoder` to n
 >
 > That entry runs `dsh/lib/bin.js` inside `app.asar` via `ELECTRON_RUN_AS_NODE`; the profile is still chosen with `--profile`.
 
-> The package name carries the `@moyuboy/` scope. The plugin's **configuration identity inside DSH does not** — the settings namespace, the `/plugins/dsh-connect-qoder/…` routes and the CLI program name all stay `dsh-connect-qoder`, so anyone upgrading from the upstream package or a local tarball keeps their saved configuration with no need to re-enter PATs. The settings page's addressing no longer depends on the package name either: it is a `settings.section` keyed by the **unscoped** entry id. But the **browser bundle's module id**, the model-picker label and the package name the Settings button falls back to when jumping into the plugin market are still keyed by the scoped package name; these are injected from `package.json` at build time, so a rename cannot leave them behind.
+> The package name carries the `@moyuboy2026/` scope. The plugin's **configuration identity inside DSH does not** — the settings namespace, the `/plugins/dsh-connect-qoder/…` routes and the CLI program name all stay `dsh-connect-qoder`, so anyone upgrading from the upstream package or a local tarball keeps their saved configuration with no need to re-enter PATs. The settings page's addressing no longer depends on the package name either: it is a `settings.section` keyed by the **unscoped** entry id. But the **browser bundle's module id**, the model-picker label and the package name the Settings button falls back to when jumping into the plugin market are still keyed by the scoped package name; these are injected from `package.json` at build time, so a rename cannot leave them behind.
 
 ### From source / local tarball (development)
 
@@ -316,7 +316,7 @@ pnpm exec dsh-connect-qoder doctor --json        # machine-readable output (incl
 **Live upstream tests** (optional, manual): with `QODER_LIVE_TESTS=1`, point `QODER_LIVE_DSH_HOME` at a real DSH home or provide `QODER_LIVE_PAT_CN` / `QODER_LIVE_PAT_GLOBAL`; setting only the switch without credentials **fails** instead of passing with zero requests. Plain `pnpm test` needs none of these.
 
 > **Two things measured on a real machine**:
-> 1. **Do not use a bare path like `node node_modules/dsh-connect-qoder/lib/bin.js`** — as of 0.3.0 the package name is scoped, so the symlink lives at `node_modules/@moyuboy/dsh-connect-qoder`; the old path just gives `MODULE_NOT_FOUND` (a missing **entry file**, not a missing peer).
+> 1. **Do not use a bare path like `node node_modules/dsh-connect-qoder/lib/bin.js`** — as of 0.3.0 the package name is scoped, so the symlink lives at `node_modules/@moyuboy2026/dsh-connect-qoder`; the old path just gives `MODULE_NOT_FOUND` (a missing **entry file**, not a missing peer).
 > 2. The CLI depends on the host-provided peers (`@deepseek-ai/dsh-atomic-write` / `dsh-home-paths`). Locally, pnpm installs them into the profile's dependency tree, and both `pnpm exec` and a locally packed tarball work. But that **depends on your pnpm version and `auto-install-peers` setting** — if you see `Cannot find package '@deepseek-ai/dsh-atomic-write'`, that layer did not get installed. Provider registration, the settings page and chat are **unaffected** (they run inside the host, which resolves those names). The sibling workbuddy's issue #47 is the same shape; its fix (host-first, fall back to a built-in copy on demand) applies here too and has not been ported yet.
 
 ## Platform support

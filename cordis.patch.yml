@@ -9,4 +9,4 @@
 # node_modules — carries the npm scope.
 - insert:
     - id: dsh-connect-qoder
-      name: '@moyuboy/dsh-connect-qoder'
+      name: '@moyuboy2026/dsh-connect-qoder'

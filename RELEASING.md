@@ -1,6 +1,6 @@
 # 发布流程（Release Flow）
 
-> **本仓库发布到公共 npm registry，包名 `@moyuboy/dsh-connect-qoder`**。发版只从
+> **本仓库发布到公共 npm registry，包名 `@moyuboy2026/dsh-connect-qoder`**。发版只从
 > `v<version>` tag 触发的 `.github/workflows/release.yml` 执行：校验 tag → `pnpm run check`
 > → `pnpm pack` → `verify-packed` → **npm Trusted Publishing（GitHub OIDC）发布已验证的
 > `dist/*.tgz`** → 上传 GitHub Release 附件（tarball + SHA256SUMS）。
@@ -22,10 +22,10 @@
 2. 按下方「隐私审查」一节的清单核对本次 diff，并由维护者之外的人复核。
 3. 改版本号与 `CHANGELOG.md`（仅当版本升级），本地 `pnpm run pack:local` 产出 `dist/*.tgz` 并 `node scripts/verify-packed.mjs` 自检。
 4. 本地开发安装用 `plugin_manager` 的 `install_bundle`（`file:` tarball），或从 npm 安装已发布版本，再用 `pnpm run verify:installed` 对照仓库构建。
-5. commit + `git tag v<version>` + push tag。`release.yml` 会跑检查、打包、npm 发布并上传 GitHub Release；之后在 npm 页面核对 `@moyuboy/dsh-connect-qoder@<version>` 已上架。
+5. commit + `git tag v<version>` + push tag。`release.yml` 会跑检查、打包、npm 发布并上传 GitHub Release；之后在 npm 页面核对 `@moyuboy2026/dsh-connect-qoder@<version>` 已上架。
 6. 首次发布前在 npmjs.com 配置 Trusted Publisher（见文首）；之后 `v*` tag 自动发布。
 
-> 新版用户从 npm registry 安装 `@moyuboy/dsh-connect-qoder`；DSH 刷新插件页发现新版本后
+> 新版用户从 npm registry 安装 `@moyuboy2026/dsh-connect-qoder`；DSH 刷新插件页发现新版本后
 > 点更新。下文提到的 `dmh2002` 是上游包名，相关命令仅作历史参考，不要用于本仓库发布。
 
 ## 前置条件

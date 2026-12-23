@@ -2,6 +2,18 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.31.1 — 2026-12-23
+
+### 发布链路
+
+- **npm 首次发布与自动化上线**：npm 账号 `moyuboy2026` 已发布 `@moyuboy2026/dsh-connect-qoder@1.31.0`（`latest`）；首次手动发布后，已在 npm 配置 GitHub Actions **Trusted Publisher**（repo `moyuboy/dsh-connect-qoder`、workflow `release.yml`、允许 publish/stage publish）。1.31.1 起由 tag 触发的 Release workflow 通过 OIDC 自动发布并存证 provenance，不再需要本地 token 或 2FA 人工代跑。`@moyuboy` 作用域的组织归属不同，故包名自原计划的 `@moyuboy` 修订为 `@moyuboy2026`。
+- **发布 workflow 修复**：`npm publish` 的 tarball 参数加 `./` 前缀，避免 npm 把 `dist/*.tgz` 当作 GitHub 简写 `user/repo` 去走 SSH；首次发布前的 `Publish to npm`（`ENEEDAUTH`）已由 Trusted Publisher 解决。
+
+### 测试与验证
+
+- 改名后的 `pnpm run check` 再次全绿：**1731 passed / 14 skipped**（77 个测试文件通过，1 个跳过）。
+- 验证 npm 安装：`npm view @moyuboy2026/dsh-connect-qoder` 返回 `latest=1.31.0`；全新目录 `npm install @moyuboy2026/dsh-connect-qoder@1.31.0` 成功。首个 `0.0.0-stage` 是 npm 首发的占位版本，`latest` 已指向真实版本。
+
 ## 1.31.0 — 2026-12-23
 
 > **积分消耗估算 MVP：按时间 × 账号看「当下的消耗」，不按模型统计，不新增上游请求。**
@@ -15,6 +27,7 @@
 - **`/usage` 文档与配置**：每个区域的 usage 文档新增可选 `creditUsage`（`ledger` + `alerts`）；`regions.<region>.creditAlerts = { lowBalanceThreshold, expiryReminder }` 支持低余额阈值（0 = 关）与 3 天临期提醒开关。只读重读与真实探测在文案和入口上继续保持区分。
 - **账号页新增「积分消耗」面板**：今日 / 近 7 天 / 近 30 天 / 自定义日期；整体与逐账号消耗（估算）、当前余额与最近成功读数、读取失败/尚无记录/期间无采样三种状态，以及「重读余额（只读）」按钮；支持按日明细、采样空白与探测重叠提示；可保存低余额阈值和临期提醒设置。
 - **明确边界**：只做同区域的时间 × 账号维度；不按模型统计（上游没有每请求积分费用，DSH 侧 Qoder 费用为 `NO_COST`），CN 与 Global 不跨区合计，不承诺账单级精确度；`expiringSoon` / `nearestExpiryMs` 仍只来自签到批次。国际区沿用同一套按区域通道，但本轮验收只覆盖国内区。
+- **npm 首次发布（本次）**：`@moyuboy2026/dsh-connect-qoder@1.31.0` 已发布到 npm（`latest=1.31.0`）；包名作用域由原计划的 `@moyuboy` 调整为 `@moyuboy2026`（账号拥有该作用域，原作用域无发布权限）。首次发布采用临时 bypass-2FA granular token，发布后已撤销；后续发布走 Trusted Publisher。
 
 ### 测试与验证
 
@@ -23,10 +36,12 @@
 
 ## 1.30.1 — 2026-12-23
 
+> 注：该条目是包名迁移与发布 workflow 的准备记录；1.30.1 没有实际在 npm 上架，首次公开发布为 1.31.0。
+
 ### 发布与更新
 
 - **发布包改名并上架公共 npm registry**：包名由 `@dmh2002/dsh-connect-qoder` 改为
-  **`@moyuboy/dsh-connect-qoder`**（`publishConfig.access: public`）。上游的
+  **`@moyuboy2026/dsh-connect-qoder`**（`publishConfig.access: public`）。上游的
   `@dmh2002/dsh-connect-qoder` 是另一个包（latest 1.27.1），不会与本包互相覆盖。
 - **插件标识保持不变**：entry id / 设置命名空间 / `/plugins/dsh-connect-qoder/…` 路由
   / CLI 程序名仍是不带作用域的 `dsh-connect-qoder`；`cordis.patch.yml` 只改了模块

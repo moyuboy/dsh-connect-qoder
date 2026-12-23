@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH Connect Qoder（moyuboy 维护版）",
-    "description": "把 Qoder（通义灵码）接入 DSH：PAT 多账号池、每日签到、积分读数与模型目录，国内版与国际版双区域并行。由 moyuboy 维护的衍生版，npm 包名 @moyuboy/dsh-connect-qoder；在 DSH 刷新插件页即可发现并安装新版本。"
+    "description": "把 Qoder（通义灵码）接入 DSH：PAT 多账号池、每日签到、积分读数与模型目录，国内版与国际版双区域并行。由 moyuboy 维护的衍生版，npm 包名 @moyuboy2026/dsh-connect-qoder；在 DSH 刷新插件页即可发现并安装新版本。"
   }
 }

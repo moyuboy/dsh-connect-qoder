@@ -46,7 +46,7 @@ describe('样式表的所有权', () => {
   it('data-plugin 用的是 npm 包名，宿主才认得出来（清样式时能删掉）', () => {
     // 宿主按包名删样式表。写 entry id 的话，宿主永远找不到自己的东西。
     expect(PLUGIN_STYLE_OWNER).toBe(QODER_PACKAGE_NAME)
-    expect(PLUGIN_STYLE_OWNER).toBe('@moyuboy/dsh-connect-qoder')
+    expect(PLUGIN_STYLE_OWNER).toBe('@moyuboy2026/dsh-connect-qoder')
     // Loader entry id 是**另一个**标识符（配置命名空间与 /plugins 路由用它）。
     expect(PLUGIN_STYLE_OWNER).not.toBe('dsh-connect-qoder')
   })

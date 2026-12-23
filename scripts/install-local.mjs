@@ -33,7 +33,7 @@ import { installedVersionOf } from './local-install-plan.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
-const PKG_NAME = '@moyuboy/dsh-connect-qoder'
+const PKG_NAME = '@moyuboy2026/dsh-connect-qoder'
 
 const argv = process.argv.slice(2)
 const dryRun = argv.includes('--dry-run')

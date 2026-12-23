@@ -10,7 +10,7 @@
  * 现在 profile 的合法装法，脚本都认：
  *
  * - **npm registry 模式（主路径，spec 形如 `^1.30.1` 或精确 `1.30.1`）**：由 DSH
- *   插件管理器从 `@moyuboy/dsh-connect-qoder` 安装。DSH 的自动更新只认这种来源或
+ *   插件管理器从 `@moyuboy2026/dsh-connect-qoder` 安装。DSH 的自动更新只认这种来源或
  *   固定在 commit 上的 Git 安装。
  * - **本地 tarball 模式（开发，spec 形如 `file:D:/…/xxx-1.30.1-<时间戳>.tgz`）**：
  *   由 `pnpm run pack:local` 打包、`plugin_manager install_bundle` 安装。两种方式的
@@ -34,7 +34,7 @@ import { homedir } from 'node:os'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
-const PKG_NAME = '@moyuboy/dsh-connect-qoder'
+const PKG_NAME = '@moyuboy2026/dsh-connect-qoder'
 
 const argv = process.argv.slice(2)
 const profileArgIndex = argv.indexOf('--profile')

@@ -56,7 +56,7 @@
 
 ## 四、发布
 
-本仓库由 moyuboy 维护，发布到公共 npm 的包名是 **`@moyuboy/dsh-connect-qoder`**（与上游
+本仓库由 moyuboy 维护，发布到公共 npm 的包名是 **`@moyuboy2026/dsh-connect-qoder`**（与上游
 `@dmh2002/dsh-connect-qoder` 是两个包；entry id 仍是 `dsh-connect-qoder`）。用户从 npm
 registry 安装后，DSH 插件管理器刷新即可发现并安装新版本；本地 `file:` tarball 仅作开发验证。
 
