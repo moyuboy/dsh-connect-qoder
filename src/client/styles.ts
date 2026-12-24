@@ -1326,5 +1326,64 @@ export const QODER_COMPOSER_CSS = `
 .dsm-qoder-credit-alert-toggle input{min-width:16px;min-height:16px}
 .dsm-qoder-credit-alerts-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dsm-qoder-credit-alerts-actions [role="alert"]{color:var(--dsw-alias-state-error-primary,#d92d20)}
+.dsm-qoder-credit-conv{
+  margin-top:14px;padding-top:10px;min-width:0;
+  border-top:1px dashed var(--dsw-alias-border-l2,rgba(127,127,127,.28));
+}
+.dsm-qoder-credit-conv-title{margin:0;font-size:12px;font-weight:600;line-height:18px}
+.dsm-qoder-credit-conv-hint{margin:3px 0 0;font-size:11px;line-height:17px;color:var(--dsw-alias-label-tertiary,GrayText)}
+.dsm-qoder-credit-conv-summary{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:6px;margin-top:8px;
+}
+.dsm-qoder-credit-conv-card{
+  display:flex;flex-direction:column;gap:2px;min-width:0;padding:6px 8px;border-radius:6px;
+  background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.08));
+}
+.dsm-qoder-credit-conv-card span{font-size:11px;color:var(--dsw-alias-label-tertiary,GrayText)}
+.dsm-qoder-credit-conv-card b{font-size:15px;line-height:20px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.dsm-qoder-credit-conv-card small{font-size:10px;line-height:14px;color:var(--dsw-alias-label-tertiary,GrayText)}
+.dsm-qoder-credit-conv-accent{color:var(--dsw-alias-state-business-primary,#5686fe)}
+.dsm-qoder-credit-conv-pending-note{margin:6px 0 0;font-size:11px;line-height:16px;color:var(--dsw-alias-state-warning-primary,#b45309)}
+.dsm-qoder-credit-conv-subnote{margin:6px 0 0;font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary,GrayText)}
+.dsm-qoder-credit-conv-empty{margin:8px 0 0;font-size:11px;line-height:17px;color:var(--dsw-alias-label-secondary,GrayText)}
+.dsm-qoder-credit-conv-list{display:flex;flex-direction:column;gap:6px;margin-top:8px;min-width:0}
+.dsm-qoder-credit-conv-row{
+  border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2));border-radius:6px;min-width:0;
+}
+.dsm-qoder-credit-conv-row-summary{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  padding:7px 9px;min-height:32px;cursor:pointer;list-style:none;
+}
+.dsm-qoder-credit-conv-row-summary::-webkit-details-marker{display:none}
+.dsm-qoder-credit-conv-row-summary::before{content:'▸';flex:none;color:var(--dsw-alias-label-tertiary,GrayText);font-size:11px}
+.dsm-qoder-credit-conv-row[open] .dsm-qoder-credit-conv-row-summary::before{content:'▾'}
+.dsm-qoder-credit-conv-row-summary:focus-visible{
+  outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary,#5686fe));
+  outline-offset:-2px;border-radius:6px;
+}
+.dsm-qoder-credit-conv-main{display:flex;flex-direction:column;gap:1px;flex:1 1 140px;min-width:0}
+.dsm-qoder-credit-conv-name{font-size:12px;font-weight:500;line-height:17px;overflow-wrap:anywhere}
+.dsm-qoder-credit-conv-meta{font-size:10px;line-height:15px;color:var(--dsw-alias-label-tertiary,GrayText);overflow-wrap:anywhere}
+.dsm-qoder-credit-conv-stats{display:flex;flex-direction:column;gap:1px;flex:0 1 auto;min-width:0;font-size:11px;line-height:15px;font-variant-numeric:tabular-nums}
+.dsm-qoder-credit-conv-tokens{color:var(--dsw-alias-label-tertiary,GrayText);font-size:10px}
+.dsm-qoder-credit-conv-credits{
+  flex:none;font-size:14px;font-weight:600;font-variant-numeric:tabular-nums;
+  color:var(--dsw-alias-state-business-primary,#5686fe);
+}
+.dsm-qoder-credit-conv-turns{
+  padding:4px 9px 8px;border-top:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.14));min-width:0;
+}
+.dsm-qoder-credit-conv-turns ul{list-style:none;margin:0;padding:0}
+.dsm-qoder-credit-conv-turn{
+  display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;
+  padding:4px 0;font-size:11px;line-height:16px;
+  border-bottom:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.08));
+}
+.dsm-qoder-credit-conv-turn:last-child{border-bottom:0}
+.dsm-qoder-credit-conv-turn-time{color:var(--dsw-alias-label-tertiary,GrayText);font-variant-numeric:tabular-nums}
+.dsm-qoder-credit-conv-turn-model{font-weight:500;overflow-wrap:anywhere}
+.dsm-qoder-credit-conv-turn-tokens{color:var(--dsw-alias-label-tertiary,GrayText);font-variant-numeric:tabular-nums}
+.dsm-qoder-credit-conv-turn-credits{margin-left:auto;font-weight:600;font-variant-numeric:tabular-nums}
+.dsm-qoder-credit-conv-pending{color:var(--dsw-alias-state-warning-primary,#b45309);font-weight:500}
 
 `

@@ -22,6 +22,7 @@
 // 拖进来——但 `promo.ts` 本身就无依赖，只借它的形状，不借它的代码。
 import type { QoderPromotion } from './promo.ts'
 import type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
+import type { QoderConversationCreditSummary } from './conversation-credit.ts'
 
 export type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
 
@@ -1335,6 +1336,14 @@ export interface QoderWebPoolProgressAnswer {
 export interface QoderWebCreditUsage {
   ledger: QoderCreditLedger
   alerts: QoderCreditAlerts
+  /** 按对话统计的积分分摊汇总（今日 / 近 7 天 / 近 30 天三档）。 */
+  conversation?: {
+    byPeriod: {
+      today: QoderConversationCreditSummary
+      '7d': QoderConversationCreditSummary
+      '30d': QoderConversationCreditSummary
+    }
+  }
 }
 
 /** The JSON document the plugin card renders. */

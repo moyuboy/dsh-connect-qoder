@@ -4,8 +4,9 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CreditUsagePanel } from '../src/client/CreditUsage.tsx'
-import { zh } from '../src/client/locales.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { localDayStartMs, type QoderCreditAlerts, type QoderCreditLedger } from '../src/credit-ledger.ts'
+import type { QoderConversationCreditSummary } from '../src/conversation-credit.ts'
 import type { QoderWebUsage } from '../src/status-paths.ts'
 
 const t = ((key: string, params?: Record<string, unknown>): string => {
@@ -181,5 +182,153 @@ describe('CreditUsagePanel', () => {
       .find(node => node.textContent === '保存预警设置')
     await act(async () => { button!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     expect(save).toHaveBeenCalledWith({ lowBalanceThreshold: 250, expiryReminder: false })
+  })
+})
+
+describe('CreditUsagePanel · 按对话统计', () => {
+  function convSummary(rows: QoderConversationCreditSummary['rows'], overrides: Partial<QoderConversationCreditSummary> = {}): QoderConversationCreditSummary {
+    const estimatedCredits = rows.reduce((sum, row) => sum + row.estimatedCredits, 0)
+    return {
+      estimatedCredits,
+      unattributedSpent: 0,
+      totalMeasuredSpent: estimatedCredits,
+      conversations: rows.filter(row => row.sessionId !== '__unassigned__').length,
+      turns: rows.reduce((sum, row) => sum + row.turns, 0),
+      pendingTurns: 0,
+      inputTokens: rows.reduce((sum, row) => sum + row.inputTokens, 0),
+      outputTokens: rows.reduce((sum, row) => sum + row.outputTokens, 0),
+      rows,
+      ...overrides,
+    }
+  }
+
+  function usageWithConversation(conversation: unknown): QoderWebUsage {
+    const base = usageOf(ledgerWith())
+    if (base.status !== 'signed-in') throw new Error('expected signed-in')
+    return {
+      ...base,
+      creditUsage: {
+        ...base.creditUsage!,
+        ...(conversation === undefined ? {} : { conversation }),
+      },
+    } as unknown as QoderWebUsage
+  }
+
+  const rows = [
+    {
+      sessionId: 'sess-abcdef1234567890',
+      title: '重构积分面板',
+      firstAtMs: at(23, 9),
+      lastAtMs: at(23, 11),
+      turns: 2,
+      inputTokens: 1200,
+      outputTokens: 300,
+      cachedTokens: 200,
+      estimatedCredits: 12.34,
+      accountIds: ['a'],
+      primaryModelKey: 'qoder-model-pro',
+      turnsDetail: [
+        { key: 't2', atMs: at(23, 11), accountId: 'a', modelKey: 'qoder-model-pro', inputTokens: 700, outputTokens: 200, estimatedCredits: 0, weight: 10, pending: true },
+        { key: 't1', atMs: at(23, 9), accountId: 'a', modelKey: 'qoder-model-pro', inputTokens: 500, outputTokens: 100, estimatedCredits: 12.34, weight: 20 },
+      ],
+    },
+    {
+      sessionId: 'untitle-session-98765432',
+      firstAtMs: at(23, 8),
+      lastAtMs: at(23, 10),
+      turns: 1,
+      inputTokens: 400,
+      outputTokens: 100,
+      cachedTokens: 0,
+      estimatedCredits: 5.67,
+      accountIds: ['a'],
+      primaryModelKey: 'qoder-model-lite',
+      turnsDetail: [
+        { key: 't3', atMs: at(23, 10), accountId: 'a', modelKey: 'qoder-model-lite', inputTokens: 400, outputTokens: 100, estimatedCredits: 5.67, weight: 8 },
+      ],
+    },
+    {
+      sessionId: '__unassigned__',
+      firstAtMs: at(23, 7),
+      lastAtMs: at(23, 7),
+      turns: 1,
+      inputTokens: 100,
+      outputTokens: 20,
+      cachedTokens: 0,
+      estimatedCredits: 1.25,
+      accountIds: ['b'],
+      primaryModelKey: 'qoder-model-lite',
+      turnsDetail: [
+        { key: 't4', atMs: at(23, 7), accountId: 'b', modelKey: 'qoder-model-lite', inputTokens: 100, outputTokens: 20, estimatedCredits: 1.25, weight: 3 },
+      ],
+    },
+  ]
+
+  it('renders conversation rows, titles, id suffix for untitled rows and byPeriod totals', async () => {
+    const todaySummary = convSummary(rows, { unattributedSpent: 2.5, totalMeasuredSpent: 22.26, pendingTurns: 1 })
+    const sevenDaySummary = convSummary([rows[1]!], { estimatedCredits: 88.8, totalMeasuredSpent: 88.8 })
+    await render(usageWithConversation({
+      ...todaySummary,
+      byPeriod: { today: todaySummary, '7d': sevenDaySummary, '30d': convSummary([]) },
+    }))
+
+    const section = container.querySelector('.dsm-qoder-credit-conv')!
+    expect(section).not.toBeNull()
+    expect(section.textContent).toContain('按对话统计')
+    expect(section.textContent).toContain('真实余额减少')
+    expect(section.textContent).toContain('重构积分面板')
+    expect(section.textContent).toContain('98765432')
+    expect(section.textContent).not.toContain('untitle-session-98765432')
+    expect(section.textContent).toContain('非对话直连请求')
+    expect(section.textContent).toContain('12.34')
+    expect(section.textContent).toContain('未归属扣减')
+    expect(section.textContent).toContain('1 次最新调用待余额刷新后结算')
+
+    // 切到近 7 天：联动使用 byPeriod['7d']
+    const sevenDays = Array.from(container.querySelectorAll('.dsm-qoder-credit-period-btn'))
+      .find(button => button.textContent === '近 7 天')!
+    await act(async () => { sevenDays.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    expect(section.textContent).not.toContain('重构积分面板')
+    expect(section.textContent).toContain('88.8')
+  })
+
+  it('expands a conversation to show turnsDetail and marks pending turns as 待结算', async () => {
+    const todaySummary = convSummary(rows, { pendingTurns: 1 })
+    await render(usageWithConversation({ ...todaySummary, byPeriod: { today: todaySummary, '7d': todaySummary, '30d': todaySummary } }))
+    const detail = container.querySelector('.dsm-qoder-credit-conv-row') as HTMLDetailsElement
+    expect(detail.open).toBe(false)
+    expect(detail.textContent).toContain('待结算')
+    const summaryEl = detail.querySelector('summary')!
+    await act(async () => { summaryEl.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    expect(detail.open).toBe(true)
+    const turns = Array.from(detail.querySelectorAll('.dsm-qoder-credit-conv-turn'))
+    expect(turns).toHaveLength(2)
+    expect(turns[0]!.textContent).toContain('待结算')
+    expect(turns[0]!.textContent).toContain('qoder-model-pro')
+    expect(turns[1]!.textContent).toContain('12.34')
+  })
+
+  it('shows a friendly empty state for missing data or empty rows and falls back to filtered legacy summary', async () => {
+    await render(usageWithConversation(undefined))
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('当前周期内暂无模型调用记录')
+
+    const emptySummary = convSummary([])
+    await render(usageWithConversation(emptySummary))
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('当前周期内暂无模型调用记录')
+
+    // 无 byPeriod 的固定区间数据：切到今日仍可按本地明细过滤出来
+    await render(usageWithConversation({ ...convSummary(rows), rows }))
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('重构积分面板')
+  })
+
+  it('keeps en and zh creditUsage.conv* keys symmetric with identical placeholders', () => {
+    const enKeys = Object.keys(en).filter(key => key.startsWith('creditUsage.conv')).sort()
+    const zhKeys = Object.keys(zh).filter(key => key.startsWith('creditUsage.conv')).sort()
+    expect(enKeys.length).toBeGreaterThan(0)
+    expect(enKeys).toEqual(zhKeys)
+    const placeholders = (text: string): string[] => (text.match(/\{\w+\}/g) ?? []).sort()
+    for (const key of enKeys) {
+      expect(placeholders(en[key as keyof typeof en])).toEqual(placeholders(zh[key as keyof typeof zh]))
+    }
   })
 })

@@ -17,6 +17,8 @@ import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { QoderPoolCredits, QoderPoolProbe, QoderPoolProbeSource } from './account-pool.ts'
 import { normalizeCreditLedger } from './credit-ledger.ts'
 import type { QoderCreditLedger } from './credit-ledger.ts'
+import { normalizeConversationCreditStore } from './conversation-credit.ts'
+import type { QoderConversationCreditStore } from './conversation-credit.ts'
 import type { QoderRegion } from './upstream.ts'
 
 /** On-disk format version; readers reject anything else. */
@@ -58,6 +60,8 @@ interface PoolDocument {
   creditSnapshot?: QoderPoolCreditSnapshot
   /** 积分消耗估算账本；缺席 = 还没开始记录。 */
   creditLedger?: QoderCreditLedger
+  /** 按对话（会话）统计的积分分摊账本；只含数值与 id，不存对话文本。 */
+  conversationCredit?: QoderConversationCreditStore
 }
 
 /** 落盘的一批签到积分（issue #31）。 */
@@ -164,6 +168,8 @@ export interface QoderPoolDocument {
   creditSnapshot?: QoderPoolCreditSnapshot
   /** 积分消耗估算账本；只含数值、时间戳、不透明账号 id 与枚举。 */
   creditLedger?: QoderCreditLedger
+  /** 按对话统计的积分分摊账本。 */
+  conversationCredit?: QoderConversationCreditStore
 }
 
 /**
@@ -228,12 +234,14 @@ export async function readPoolDocument(region: QoderRegion): Promise<QoderPoolDo
   // Lenient read: a ledger that fails validation is dropped alone and never
   // takes the credit snapshot or probes down with it.
   const creditLedger = normalizeCreditLedger(document.creditLedger)
+  const conversationCredit = normalizeConversationCreditStore(document.conversationCredit)
   return {
     probes,
     credits,
     windows,
     ...(creditSnapshot === undefined ? {} : { creditSnapshot }),
     ...(creditLedger === undefined ? {} : { creditLedger }),
+    ...(conversationCredit === undefined ? {} : { conversationCredit }),
   }
 }
 
@@ -358,12 +366,19 @@ async function readPoolDocumentForWrite(region: QoderRegion): Promise<QoderPoolD
     creditLedger = normalizeCreditLedger(rawLedger)
     if (creditLedger === undefined) throw poolWriteRefused(path, 'has unusable creditLedger')
   }
+  let conversationCredit: QoderConversationCreditStore | undefined
+  const rawConversation = parsed['conversationCredit']
+  if (rawConversation !== undefined) {
+    conversationCredit = normalizeConversationCreditStore(rawConversation)
+    if (conversationCredit === undefined) throw poolWriteRefused(path, 'has unusable conversationCredit')
+  }
   return {
     probes,
     credits,
     windows,
     ...(creditSnapshot === undefined ? {} : { creditSnapshot }),
     ...(creditLedger === undefined ? {} : { creditLedger }),
+    ...(conversationCredit === undefined ? {} : { conversationCredit }),
   }
 }
 
@@ -457,6 +472,7 @@ export async function writePoolDocument(
     windows?: Readonly<Record<string, number>>
     creditSnapshot?: QoderPoolCreditSnapshot | undefined
     creditLedger?: QoderCreditLedger | undefined
+    conversationCredit?: QoderConversationCreditStore | undefined
   },
 ): Promise<void> {
   const probes = updates.probes ?? {}
@@ -464,11 +480,13 @@ export async function writePoolDocument(
   const windows = updates.windows ?? {}
   const creditSnapshot = updates.creditSnapshot
   const creditLedger = updates.creditLedger
+  const conversationCredit = updates.conversationCredit
   if (Object.keys(probes).length === 0
     && Object.keys(credits).length === 0
     && Object.keys(windows).length === 0
     && creditSnapshot === undefined
-    && creditLedger === undefined) return
+    && creditLedger === undefined
+    && conversationCredit === undefined) return
   const path = qoderPoolStorePath(region)
   try {
     // `withFileLock` creates `<path>.lock` with `wx` and requires the parent
@@ -497,6 +515,9 @@ export async function writePoolDocument(
         ...(creditLedger ?? existing.creditLedger) === undefined
           ? {}
           : { creditLedger: creditLedger ?? existing.creditLedger },
+        ...(conversationCredit ?? existing.conversationCredit) === undefined
+          ? {}
+          : { conversationCredit: conversationCredit ?? existing.conversationCredit },
       }
       await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, {
         mode: 0o600,

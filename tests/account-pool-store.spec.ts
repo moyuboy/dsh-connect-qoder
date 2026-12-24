@@ -528,3 +528,43 @@ describe('creditLedger 持久化', () => {
     expect(await readFile(path, 'utf8')).toBe(original)
   })
 })
+
+describe('conversationCredit persistence', () => {
+  it('persists conversationCredit alongside creditLedger and survives restarts without dropping probes', async () => {
+    const atMs = Date.now() - 10_000
+    const store: import('../src/conversation-credit.ts').QoderConversationCreditStore = {
+      version: 1,
+      startedAtMs: atMs,
+      accounts: { 'acct-a': { lastBalanceAtMs: atMs, lastBalanceTotal: 888, lastAttemptAtMs: atMs } },
+      buckets: [{
+        dayStartMs: new Date(atMs).setHours(0, 0, 0, 0),
+        events: [{
+          atMs: atMs + 1000, sessionId: 'sess-demo-1', accountId: 'acct-a', modelKey: 'qmodel_latest',
+          inputTokens: 1200, outputTokens: 80, priceFactor: 0.5,
+        }],
+      }],
+      aggregates: [],
+      unattributed: [],
+    }
+    await writePoolDocument('cn', {
+      conversationCredit: store,
+      probes: { 'acct-a': { outcome: 'ok', atMs, source: 'live-request' } },
+    })
+    const read = await readPoolDocument('cn')
+    expect(read.probes['acct-a']?.outcome).toBe('ok')
+    expect(read.conversationCredit?.buckets[0]?.events[0]).toMatchObject({
+      sessionId: 'sess-demo-1', inputTokens: 1200, outputTokens: 80, priceFactor: 0.5,
+    })
+
+    // A malformed conversationCredit field must be refused on write and keep the file untouched.
+    const rawBefore = await readFile(qoderPoolStorePath('cn'), 'utf8')
+    const parsedTamper = JSON.parse(rawBefore)
+    parsedTamper.conversationCredit.buckets[0].events[0].inputTokens = 'not-a-number'
+    await writeFile(qoderPoolStorePath('cn'), JSON.stringify(parsedTamper, null, 2) + '\n', 'utf8')
+    const tampered = await readFile(qoderPoolStorePath('cn'), 'utf8')
+    await writePoolDocument('cn', { conversationCredit: store })
+    const after = await readFile(qoderPoolStorePath('cn'), 'utf8')
+    expect(after).toBe(tampered)
+    expect(after).not.toBe(rawBefore)
+  })
+})

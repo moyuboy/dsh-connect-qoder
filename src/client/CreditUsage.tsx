@@ -14,7 +14,8 @@ import {
   type QoderCreditLedger,
   type QoderCreditUsageTotals,
 } from '../credit-ledger.ts'
-import type { QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
+import type { QoderConversationCreditSummary, QoderConversationStat, QoderConversationTurnStat } from '../conversation-credit.ts'
+import type { QoderWebCreditUsage, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
 import type { Translate } from './locales.ts'
 
 export interface CreditUsagePanelProps {
@@ -30,6 +31,167 @@ export interface CreditUsagePanelProps {
 }
 
 type Period = 'today' | '7d' | '30d' | 'custom'
+
+interface ConversationByPeriod {
+  today: QoderConversationCreditSummary
+  '7d': QoderConversationCreditSummary
+  '30d': QoderConversationCreditSummary
+}
+
+/** 运行时宽容视图：宿主可能只给 `byPeriod`，也可能同时给顶层汇总字段。 */
+interface ConversationLike {
+  byPeriod?: ConversationByPeriod | undefined
+  rows?: QoderConversationStat[] | undefined
+  estimatedCredits?: number | undefined
+  unattributedSpent?: number | undefined
+  totalMeasuredSpent?: number | undefined
+  conversations?: number | undefined
+  turns?: number | undefined
+  pendingTurns?: number | undefined
+  inputTokens?: number | undefined
+  outputTokens?: number | undefined
+}
+
+function readConversationLike(credit: QoderWebCreditUsage | undefined): ConversationLike | undefined {
+  const raw = (credit as { conversation?: unknown } | undefined)?.conversation
+  if (raw === null || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  const byPeriod = record['byPeriod']
+  const hasByPeriod = byPeriod !== null && typeof byPeriod === 'object'
+    && (byPeriod as Record<string, unknown>)['today'] !== undefined
+    && (byPeriod as Record<string, unknown>)['7d'] !== undefined
+    && (byPeriod as Record<string, unknown>)['30d'] !== undefined
+  const hasRows = Array.isArray(record['rows'])
+  if (!hasByPeriod && !hasRows) return undefined
+  return raw as ConversationLike
+}
+
+function summaryFromLike(conv: ConversationLike): QoderConversationCreditSummary | undefined {
+  if (!Array.isArray(conv.rows)) return undefined
+  return {
+    estimatedCredits: conv.estimatedCredits ?? 0,
+    unattributedSpent: conv.unattributedSpent ?? 0,
+    totalMeasuredSpent: conv.totalMeasuredSpent ?? (conv.estimatedCredits ?? 0) + (conv.unattributedSpent ?? 0),
+    conversations: conv.conversations ?? conv.rows.filter(row => row.sessionId !== UNASSIGNED_SESSION_ID).length,
+    turns: conv.turns ?? 0,
+    pendingTurns: conv.pendingTurns ?? 0,
+    inputTokens: conv.inputTokens ?? 0,
+    outputTokens: conv.outputTokens ?? 0,
+    rows: conv.rows,
+  }
+}
+
+const UNASSIGNED_SESSION_ID = '__unassigned__'
+
+interface ConversationView {
+  summary: QoderConversationCreditSummary
+  isCustomFiltered: boolean
+}
+
+/**
+ * 选择当前周期对应的对话汇总：
+ * - `today` / `7d` / `30d` 在 `byPeriod` 存在时直接用宿主预汇总；`byPeriod` 缺失时 `7d` 直接用顶层 `conversation`，其余档按本地 `[fromMs, toMs)` 过滤明细；
+ * - `custom` 从可用的最宽汇总里按本地 `[fromMs, toMs)` 过滤 `turnsDetail` 重算，避免把 7 天总量冒充自定义区间（此时不展示未归属扣减）。
+ */
+function conversationViewForPeriod(
+  credit: QoderWebCreditUsage | undefined,
+  period: Period,
+  fromMs: number,
+  toMs: number,
+): ConversationView | undefined {
+  const conv = readConversationLike(credit)
+  if (conv === undefined) return undefined
+  const topSummary = summaryFromLike(conv)
+  const byPeriod = conv.byPeriod !== undefined && conv.byPeriod.today !== undefined ? conv.byPeriod : undefined
+
+  const filterSummary = (base: QoderConversationCreditSummary, unattributedSpent: number): QoderConversationCreditSummary => {
+    const rows: QoderConversationStat[] = []
+    let turns = 0
+    let pendingTurns = 0
+    let inputTokens = 0
+    let outputTokens = 0
+    let estimatedCredits = 0
+    for (const row of base.rows) {
+      const turnsDetail = row.turnsDetail.filter(turn => turn.atMs >= fromMs && turn.atMs < toMs)
+      if (turnsDetail.length === 0) continue
+      const rowInput = turnsDetail.reduce((sum, turn) => sum + turn.inputTokens, 0)
+      const rowOutput = turnsDetail.reduce((sum, turn) => sum + turn.outputTokens, 0)
+      const rowPending = turnsDetail.filter(turn => turn.pending === true).length
+      const rowCredits = turnsDetail.reduce((sum, turn) => sum + (turn.pending === true ? 0 : turn.estimatedCredits), 0)
+      rows.push({
+        ...row,
+        firstAtMs: Math.min(...turnsDetail.map(turn => turn.atMs)),
+        lastAtMs: Math.max(...turnsDetail.map(turn => turn.atMs)),
+        turns: turnsDetail.length,
+        inputTokens: rowInput,
+        outputTokens: rowOutput,
+        estimatedCredits: rowCredits,
+        turnsDetail,
+      })
+      turns += turnsDetail.length
+      pendingTurns += rowPending
+      inputTokens += rowInput
+      outputTokens += rowOutput
+      estimatedCredits += rowCredits
+    }
+    rows.sort((a, b) => b.estimatedCredits - a.estimatedCredits || b.lastAtMs - a.lastAtMs)
+    return {
+      estimatedCredits,
+      unattributedSpent,
+      totalMeasuredSpent: estimatedCredits + unattributedSpent,
+      conversations: rows.filter(row => row.sessionId !== UNASSIGNED_SESSION_ID).length,
+      turns,
+      pendingTurns,
+      inputTokens,
+      outputTokens,
+      rows,
+    }
+  }
+
+  if (period === 'custom') {
+    const sources: Array<QoderConversationCreditSummary | undefined> = [byPeriod?.['30d'], byPeriod?.['7d'], byPeriod?.today, topSummary]
+    const base = sources.find((source): source is QoderConversationCreditSummary => source !== undefined && source.rows.length > 0)
+      ?? topSummary
+      ?? { estimatedCredits: 0, unattributedSpent: 0, totalMeasuredSpent: 0, conversations: 0, turns: 0, pendingTurns: 0, inputTokens: 0, outputTokens: 0, rows: [] }
+    return { isCustomFiltered: true, summary: filterSummary(base, 0) }
+  }
+  if (byPeriod !== undefined) {
+    const selected = period === 'today' ? byPeriod.today : period === '7d' ? byPeriod['7d'] : byPeriod['30d']
+    return { summary: selected, isCustomFiltered: false }
+  }
+  if (topSummary === undefined) return undefined
+  if (period === '7d') return { summary: topSummary, isCustomFiltered: false }
+  return { summary: filterSummary(topSummary, 0), isCustomFiltered: false }
+}
+
+function formatTokenCount(value: number): string {
+  return value.toLocaleString('en-US')
+}
+
+function formatAllocatedCredits(value: number): string {
+  return value.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 })
+}
+
+function conversationTitleOf(row: QoderConversationStat, t: Translate): string {
+  if (row.sessionId === UNASSIGNED_SESSION_ID) return t('creditUsage.convUnassigned')
+  if (row.title !== undefined && row.title.trim() !== '') return row.title
+  return row.sessionId.length <= 8 ? row.sessionId : row.sessionId.slice(-8)
+}
+
+function ConversationTurnRow({ turn, t }: { turn: QoderConversationTurnStat, t: Translate }): ReactElement {
+  return (
+    <li className="dsm-qoder-credit-conv-turn">
+      <span className="dsm-qoder-credit-conv-turn-time">{formatMoment(turn.atMs, '—')}</span>
+      <span className="dsm-qoder-credit-conv-turn-model">{turn.modelKey}</span>
+      <span className="dsm-qoder-credit-conv-turn-tokens">
+        {t('creditUsage.convTokens', { input: formatTokenCount(turn.inputTokens), output: formatTokenCount(turn.outputTokens) })}
+      </span>
+      <span className={`dsm-qoder-credit-conv-turn-credits${turn.pending === true ? ' dsm-qoder-credit-conv-pending' : ''}`}>
+        {turn.pending === true ? t('creditUsage.convPending') : formatAllocatedCredits(turn.estimatedCredits)}
+      </span>
+    </li>
+  )
+}
 
 function addLocalDays(startMs: number, days: number): number {
   const date = new Date(startMs)
@@ -89,6 +251,7 @@ export function CreditUsagePanel({
   const credit = usage !== undefined && usage.status !== 'error' ? usage.creditUsage : undefined
   const ledger: QoderCreditLedger | undefined = credit?.ledger
   const alertConfig: QoderCreditAlerts | undefined = credit?.alerts
+  const convCredit: QoderWebCreditUsage | undefined = credit
 
   const todayStart = localDayStartMs(now)
   const [period, setPeriod] = useState<Period>('today')
@@ -242,6 +405,8 @@ export function CreditUsagePanel({
       setSavingAlerts(false)
     }
   }
+
+  const convView = convCredit === undefined ? undefined : conversationViewForPeriod(convCredit, period, fromMs, toMs)
 
   return (
     <section className="dsm-qoder-credit-usage" aria-label={t('creditUsage.title')}>
@@ -410,6 +575,87 @@ export function CreditUsagePanel({
                 : null}
             </>
           )}
+
+      <div className="dsm-qoder-credit-conv" aria-label={t('creditUsage.convTitle')}>
+        <h4 className="dsm-qoder-credit-conv-title">{t('creditUsage.convTitle')}</h4>
+        <p className="dsm-qoder-credit-conv-hint">{t('creditUsage.convHint')}</p>
+        {convView === undefined
+          ? <p className="dsm-qoder-credit-conv-empty" role="status">{t('creditUsage.convEmpty')}</p>
+          : (
+              <>
+                <div className="dsm-qoder-credit-conv-summary">
+                  <div className="dsm-qoder-credit-conv-card">
+                    <span>{t('creditUsage.convConversations')}</span>
+                    <b>{formatTokenCount(convView.summary.conversations)}</b>
+                  </div>
+                  <div className="dsm-qoder-credit-conv-card">
+                    <span>{t('creditUsage.convTurns')}</span>
+                    <b>{formatTokenCount(convView.summary.turns)}</b>
+                    <small>{t('creditUsage.convTokens', { input: formatTokenCount(convView.summary.inputTokens), output: formatTokenCount(convView.summary.outputTokens) })}</small>
+                  </div>
+                  <div className="dsm-qoder-credit-conv-card">
+                    <span>{t('creditUsage.convSettledCredits')}</span>
+                    <b className="dsm-qoder-credit-conv-accent">{formatAllocatedCredits(convView.summary.estimatedCredits)}</b>
+                  </div>
+                  {convView.summary.unattributedSpent > 0
+                    ? (
+                        <div className="dsm-qoder-credit-conv-card">
+                          <span>{t('creditUsage.convUnattributed')}</span>
+                          <b>{formatAllocatedCredits(convView.summary.unattributedSpent)}</b>
+                          <small>{t('creditUsage.convUnattributedHint')}</small>
+                        </div>
+                      )
+                    : null}
+                </div>
+                {convView.summary.pendingTurns > 0
+                  ? <p className="dsm-qoder-credit-conv-pending-note">{t('creditUsage.convPendingSummary', { count: convView.summary.pendingTurns })}</p>
+                  : null}
+                {convView.isCustomFiltered
+                  ? <p className="dsm-qoder-credit-conv-subnote">{t('creditUsage.convCustomNote')}</p>
+                  : null}
+                {convView.summary.rows.length === 0
+                  ? <p className="dsm-qoder-credit-conv-empty" role="status">{t('creditUsage.convEmpty')}</p>
+                  : (
+                      <div className="dsm-qoder-credit-conv-list">
+                        {convView.summary.rows.map((row) => {
+                          const detailTurns = row.turnsDetail.filter(turn => turn.atMs >= (period === 'custom' ? fromMs : Number.NEGATIVE_INFINITY) && (period !== 'custom' || turn.atMs < toMs))
+                          return (
+                            <details key={row.sessionId} className="dsm-qoder-credit-conv-row">
+                              <summary className="dsm-qoder-credit-conv-row-summary">
+                                <span className="dsm-qoder-credit-conv-main">
+                                  <span className="dsm-qoder-credit-conv-name">{conversationTitleOf(row, t)}</span>
+                                  <span className="dsm-qoder-credit-conv-meta">
+                                    {row.primaryModelKey !== '' ? `${row.primaryModelKey} · ` : ''}
+                                    {t('creditUsage.convRecentAt', { time: formatMoment(row.lastAtMs, '—') })}
+                                  </span>
+                                </span>
+                                <span className="dsm-qoder-credit-conv-stats">
+                                  <span>{t('creditUsage.convTurnsCount', { count: formatTokenCount(row.turns) })}</span>
+                                  <span className="dsm-qoder-credit-conv-tokens">
+                                    {t('creditUsage.convTokens', { input: formatTokenCount(row.inputTokens), output: formatTokenCount(row.outputTokens) })}
+                                  </span>
+                                </span>
+                                <span className="dsm-qoder-credit-conv-credits" title={t('creditUsage.convCreditsLabel')}>
+                                  {formatAllocatedCredits(row.estimatedCredits)}
+                                </span>
+                              </summary>
+                              <div className="dsm-qoder-credit-conv-turns">
+                                {detailTurns.length === 0
+                                  ? <p className="dsm-qoder-credit-conv-subnote">{t('creditUsage.convEmpty')}</p>
+                                  : (
+                                      <ul>
+                                        {detailTurns.map(turn => <ConversationTurnRow key={turn.key} turn={turn} t={t} />)}
+                                      </ul>
+                                    )}
+                              </div>
+                            </details>
+                          )
+                        })}
+                      </div>
+                    )}
+              </>
+            )}
+      </div>
 
       <div className="dsm-qoder-credit-alerts-config">
         <h4>{t('creditUsage.alertsConfigTitle')}</h4>
