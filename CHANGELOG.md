@@ -2,6 +2,22 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.32.0 — 2026-12-24
+
+> **适配 DeepSeek Harness 0.4.0-alpha.1：新增宿主线声明、对齐实测依赖栈、重建测试夹具，解除 1.31.1 被兼容门禁整包拒绝的问题。**
+
+### 兼容性
+
+- **新增 0.4 宿主线**：`engines.dsh` 与全部 `dsh-*` peer 追加 `>=0.4.0-alpha.1 <0.5.0-0`；1.31.1 的上界 `<0.4.0-0` 会被 0.4.0-alpha.1 宿主按 `incompatible-version` 整包跳过。0.3.x 及更早声明保留。`@deepseek-ai/cordis` peer 追加 `>=4.2.2-alpha.3 <5.0.0`，`@deepseek-ai/schemastery` peer 追加 `>=3.20.2-alpha.3 <4.0.0`，运行时依赖的 schemastery 同步升到 `3.20.2-alpha.3`。
+- **开发/测试栈对齐实机宿主**：`dsh-*` devDependencies 与 pnpm overrides 从 `0.3.0-rc.4` 升到 `0.4.0-alpha.1`；cordis `4.2.1` → `4.2.2-alpha.3`、schemastery `3.20.1` → `3.20.2-alpha.3`、pi-ai `1.9.0` → `1.11.0`；react/react-dom `19.3.1` 未变。核对 `v0.3.0-rc.4` 的 13 项升级指南均不在本插件调用面上，**运行时代码无需改动**；并按目标实际代码核对 `v0.4.0-alpha.1` 目录的 11 项（其中 `agentCarrier` 移除、`newFilePreview` 失效与 pi-ai 1.11.0 升级已经在 0.4.0-alpha.1 中生效）及 `v0.3.0-rc.3` 目录的 5 项（目标还实际移除了 workflow/Ralph），均不涉及本插件。详见 [`docs/DSH-0.4.0-ALPHA1-FOLLOWUP.md`](docs/DSH-0.4.0-ALPHA1-FOLLOWUP.md)。
+- **pi-ai 1.11.0 与实机夹具**：modern 夹具从 `1.9.0` 升到宿主同款 `1.11.0`；从 0.4.0-alpha.1 实机 `app.asar` 重新提取 `host-piai-classifier.json`，其 `classifyPiAiError` 仅新增 `schema_enforcement_failed` → `SERVER`；`tests/dsh-line.spec.ts` 增加 `0.4.0-alpha.1` / `0.3.0-rc.5` 断言、0.4 分支与新的 `<0.5.0-0` 上界；README 与 RELEASING 的宿主范围、当前基线和发布检查项同步更新。
+
+### 测试与验证
+
+- 完整 `pnpm run check` 全绿：typecheck（host + client）、build、privacy 与 **1732 passed / 14 skipped**（77 个测试文件通过，1 个跳过）；modern 直通、幂等与 legacy 反证 5 例在真实 pi-ai `1.11.0` 上通过；`shim` 67 例在重新提取的 0.4 分类器上通过；`tests/dsh-line.spec.ts` 新增 0.4 宿主门禁用例后共 24 例。
+- 在本机 DSH Desktop **0.4.0-alpha.1** 上实际安装 1.32.0 并热加载：实时 Inspect 确认 `include:dsh-connect-qoder` 已挂载，`settings.section` 的 `dsh-connect-qoder` 以及 `conversation.input.right` / `conversation.composer.dock` 的 Qoder 槽位均为 `active: true`；宿主心跳 `.qoder-host-heartbeat.json` 写入 `pluginVersion=1.32.0`、`pid` 与宿主进程一致，随后账户池快照也被后台刷新更新。设置外壳仍提供 `sidebar.settings` store 的 `openSection` 与 `data-shortcut-modal="settings"`，`settings-jump` 主路径未变。
+- 本轮未调用真实模型对话（避免消耗账户积分）；模型请求适配由 0.4 类型栈、pi-ai 1.11.0 夹具与实机挂载/槽位检查共同覆盖。
+
 ## 1.31.1 — 2026-12-23
 
 ### 发布链路

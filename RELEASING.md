@@ -113,20 +113,21 @@ grep -F "dsh-codex-connect" README.md README.en.md   # 唯一的 Apache-2.0 参�
 ```bash
 # 所有 dsh-* peer 必须是同一条范围，且上界带 -0（DSH 至今只发预发布）
 # ⚠️ 1.5.1 起多了 >=0.2.1-rc.1 一支、1.17.6 起多了 >=0.2.2-rc.1 一支、
-#    1.28.0（2026-12-14）宿主进 0.3.0-rc.1 后又多了 >=0.3.0-rc.1 一支：
+#    1.28.0（2026-12-14）宿主进 0.3.0-rc.1 后又多了 >=0.3.0-rc.1 一支、
+#    1.32.0（2026-12-24）宿主进 0.4.0-alpha.1 后又多了 >=0.4.0-alpha.1 一支：
 #    每次开新宿主线，下面这条断言都必须跟着改，否则它恒为 0、恒假失败
-grep -c '">=0.1.7-rc.1 <0.2.0-0 || >=0.2.0-rc.1 <0.3.0-0 || >=0.2.1-rc.1 <0.3.0-0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"' package.json
+grep -c '">=0.1.7-rc.1 <0.2.0-0 || >=0.2.0-rc.1 <0.3.0-0 || >=0.2.1-rc.1 <0.3.0-0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"' package.json
 
-# 宿主线是否已经前进？有 0.3.x 的 tag 就说明该复核上界了
-git -C ../deepseek-harness tag -l 'dsh-v0.3.*'
+# 宿主线是否已经前进？有 0.4.x 的 tag 就说明该复核上界了
+git -C ../deepseek-harness tag -l 'dsh-v0.4.*'
 ```
 
 核对清单：
 
 - [ ] `package.json` 里全部 `dsh-*` peer 范围完全一致（`tests/dsh-line.spec.ts` 会强制这一点）
 - [ ] **下界之后的每一条宿主线都要有自己的预发布分支**：node-semver 只有当范围里*某个*比较符与该版本的 `major.minor.patch` 元组完全一致、且自身带预发布标签时，才放行预发布版本。只写 `>=0.1.7-rc.1 <0.3.0-0` 会静默排除整条 `0.2.0-rc.*`——而那正是 `@deepseek-ai/dsh` 当前的 `latest`，用户侧报 `ERESOLVE`。宿主开新线时**同时补一条分支**（`tests/dsh-line.spec.ts` 会挡）
-- [ ] 上界是 `<0.4.0-0`（2026-12-14 起，宿主已在 0.3.0-rc.1）；**新开宿主线时只抬上界是不够的**，必须同时为新 `major.minor.patch` 元组补一支带预发布标签的比较符（`>=0.3.0-rc.1`），否则该线的 rc 会被静默排除（`tests/dsh-line.spec.ts` 会挡）
-- [ ] 上界带 `-0` 后缀（写成 `<0.3.0` 等于不挡：DSH 至今全部 tag 都是预发布，围栏会静默失效）
+- [ ] 上界是 `<0.5.0-0`（2026-12-24 起，宿主已在 0.4.0-alpha.1）；**新开宿主线时只抬上界是不够的**，必须同时为新 `major.minor.patch` 元组补一支带预发布标签的比较符（0.4 线是 `>=0.4.0-alpha.1`），否则该线的 alpha / rc 会被静默排除（`tests/dsh-line.spec.ts` 会挡）
+- [ ] 上界带 `-0` 后缀（写成 `<0.5.0` 等于不挡：DSH 至今全部 tag 都是预发布，围栏会静默失效）
 - [ ] 两条 README 的「受支持的宿主范围」表与 `package.json` 三者一致
 - [ ] 若本次放宽了上界，已在 `CHANGELOG.md` 说明**依据**（哪些包、如何复核），而不是只写「支持新版本」
 
@@ -204,13 +205,13 @@ npm publish
 
 > ⚠️ **`npm publish` 成功退出（exit 0）不等于版本已上线。** 本账号/包可能走 npm 的**暂存发布（staged publishing）**：此时 registry 返回 **`202 Accepted`**，npm 把它当成功（打印 `info ok`、退出码 0），但版本只是进了**暂存区**，**公开的 packument 里看不到**，用户也装不到。
 >
-> **判据**：`npm publish` 只报 `PUT 202` / `info ok`（**没有** `+ @dmh2002/dsh-connect-qoder@X.Y.Z` 那一行），且第 8 步直连核验里 `latest` 仍是旧版本 —— 那就是**待批准**，不是失败。
+> **判据**：`npm publish` 只报 `PUT 202` / `info ok`（**没有** `+ @moyuboy2026/dsh-connect-qoder@X.Y.Z` 那一行），且第 8 步直连核验里 `latest` 仍是旧版本 —— 那就是**待批准**，不是失败。
 >
 > **必须再由维护者用 2FA 批准**：到 npmjs.com 的 **Staged Packages** 标签页点 **Approve**；或在 npm CLI **≥ 11.15.0** 下用 `npm stage approve <stage-id>`。
 
-**作用域包**：`package.json` 的 `name` 是 `@dmh2002/dsh-connect-qoder`，且带 `publishConfig.access: "public"`——**没有这一项，`npm publish` 会按 restricted 报价并可能失败**。发布名与插件在 DSH 内的标识是两件事：`cordis.patch.yml` 的 entry `id`、设置命名空间、`/plugins/dsh-connect-qoder/…` 路由与 CLI 程序名**故意保持不带作用域**（改名会孤儿化老配置）。
+**作用域包**：`package.json` 的 `name` 是 `@moyuboy2026/dsh-connect-qoder`，且带 `publishConfig.access: "public"`——**没有这一项，`npm publish` 会按 restricted 报价并可能失败**。发布名与插件在 DSH 内的标识是两件事：`cordis.patch.yml` 的 entry `id`、设置命名空间、`/plugins/dsh-connect-qoder/…` 路由与 CLI 程序名**故意保持不带作用域**（改名会孤儿化老配置）。
 
-**打包内容**：`package.json` 的 `files` 字段限定只发布 `lib/`、`icons/`、`docs/assets/`、`docs/PAT.md`、`docs/PRIVACY.md`、`docs/DESIGN.md`、`docs/PROMO_BADGE.md`、`docs/DSH-0.2.1-RC1-FOLLOWUP.md`、`docs/DSH-0.2.2-RC1-FOLLOWUP.md`、`docs/DSH-0.2.2-RC2-FOLLOWUP.md`、`docs/DSH-0.2.2-RC3-FOLLOWUP.md`、`docs/DSH-0.2.2-RC5-FOLLOWUP.md`、`screenshots.json`、`cordis.patch.yml`、README 双语、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md`、`LICENSE`。`tests/`、`scripts/`、`docs/audit/` 与 `node_modules/` 不会进入发布包——`npm pack --dry-run` 的输出里若出现它们（或任何 `pt-` 样式的字符串），先修再发。
+**打包内容**：`package.json` 的 `files` 字段限定发布清单：`lib/`、`locale/`、`icons/`、`screenshots.json`、`cordis.patch.yml`、双语 README、`CHANGELOG.md`、`THIRD_PARTY_NOTICES.md`、`LICENSE`，以及 `docs/` 下明确列出的参考文档（`PAT.md`、`PRIVACY.md`、`DESIGN.md`、`PROMO_BADGE.md`、`SEMANTICS-OUTBOUND.md`、`docs/assets/` 与各份 `DSH-*-FOLLOWUP.md` 调研）。`tests/`、`scripts/`、`docs/audit/` 与 `node_modules/` 不会进入发布包——`npm pack --dry-run` 的输出里若出现它们（或任何 `pt-` 样式的字符串），先修再发。
 
 > **README 里相对链接到的 `docs/` 文件必须在这份清单里**：README 在 npm 页面上是正文，相对链接指向包内路径，清单漏一项就是一个 404（`docs/PROMO_BADGE.md` 首次加进来时就漏过一次）。改 `files` 时对照 README 双语里的 `](docs/…)` 全量核一遍。
 
@@ -252,14 +253,14 @@ npm pack --dry-run
 ### 8. 验证发布成功
 
 ```bash
-npm view @dmh2002/dsh-connect-qoder --prefer-online version            # 应显示 X.Y.Z
-npm view @dmh2002/dsh-connect-qoder --prefer-online dist-tags.latest   # 应为 X.Y.Z
+npm view @moyuboy2026/dsh-connect-qoder --prefer-online version            # 应显示 X.Y.Z
+npm view @moyuboy2026/dsh-connect-qoder --prefer-online dist-tags.latest   # 应为 X.Y.Z
 ```
 
 **权威验证（必须用这条，绕开本机代理缓存）**——作用域在 registry 路径里要写成 `%2f`：
 
 ```bash
-curl -s --noproxy '*' -H "Cache-Control: no-cache" https://registry.npmjs.org/@dmh2002%2Fdsh-connect-qoder \
+curl -s --noproxy '*' -H "Cache-Control: no-cache" https://registry.npmjs.org/@moyuboy2026%2Fdsh-connect-qoder \
   | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);console.log('latest:',j['dist-tags'].latest);console.log('has X.Y.Z:',!!j.versions['X.Y.Z']);console.log('published:',j.time['X.Y.Z'])})"
 ```
 
@@ -325,4 +326,4 @@ gh release view vX.Y.Z --json name,tagName,isDraft,isPrerelease,assets
   - `You cannot publish over the previously published versions: X.Y.Z` —— 这才是**已经发布成功**。此时第 8 步的直连核验会显示 `latest: X.Y.Z`。
 - **`npm error code E404 ... GET https://registry.npmjs.org/-/v1/done?authId=***`**：**2FA 会话过期**，不是包名错、也不是网络问题（npm 轮询约 92 次 ≈4.6 分钟后作废该 authId）。重跑 `npm publish` 生成新链接即可，**不需要改版本号**——此时包一个字节都没上传。
 - **想用 `authId` 判断「这条链接属于哪次运行」——做不到，别试**：npm **自己**就把 authId 遮蔽成 `***` 写进日志，所以它不可能在任何日志里出现。0.4.3 发布时我用「authId 在日志里搜不到」推出过『这条链接不是我的运行』——那是**无效推理**（必然搜不到）。要归属请换指纹：轮询次数（92 次 = 超时；十几次就 200 = 当场确认成功）、时间戳、`~/.zsh_history`。
-- **判定发布成败，先读日志再查 registry**：日志里**没有任何 `PUT` 行** = 请求未到达；`PUT 401` + 轮询 92 次 + `GET 404` = 2FA 超时（真失败）；`PUT 202` + "being processed" = 已受理、等约 2 分钟；`exit 0` 且输出里有 `+ @dmh2002/dsh-connect-qoder@X.Y.Z` = 真发布（暂存时**没有**这一行）。完整三态表见 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md) §2。
+- **判定发布成败，先读日志再查 registry**：日志里**没有任何 `PUT` 行** = 请求未到达；`PUT 401` + 轮询 92 次 + `GET 404` = 2FA 超时（真失败）；`PUT 202` + "being processed" = 已受理、等约 2 分钟；`exit 0` 且输出里有 `+ @moyuboy2026/dsh-connect-qoder@X.Y.Z` = 真发布（暂存时**没有**这一行）。完整三态表见 [`docs/RELEASE_EXPERIENCE.md`](docs/RELEASE_EXPERIENCE.md) §2。

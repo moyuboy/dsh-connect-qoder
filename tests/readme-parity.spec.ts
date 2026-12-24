@@ -132,10 +132,11 @@ describe('README 与当前发布事实一致', () => {
     }
   })
 
-  it('受支持宿主表含 0.3.0 线，并注明当前基线 0.3.0-rc.4 与 legacy 旧线', () => {
+  it('受支持宿主表含 0.3.0 / 0.4.0 线，并注明当前基线 0.4.0-alpha.1 与 legacy 旧线', () => {
     for (const [name, doc] of [['zh', zh], ['en', en]] as const) {
       expect(doc, `${name} 缺 0.3.0 分支`).toContain('>=0.3.0-rc.1 <0.4.0-0')
-      expect(doc, `${name} 缺当前基线`).toContain('0.3.0-rc.4')
+      expect(doc, `${name} 缺 0.4.0 分支`).toContain('>=0.4.0-alpha.1 <0.5.0-0')
+      expect(doc, `${name} 缺当前基线`).toContain('0.4.0-alpha.1')
       expect(doc, `${name} 缺 legacy 说明`).toMatch(/legacy/i)
     }
   })

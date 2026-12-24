@@ -1,13 +1,13 @@
 packages:
   - '.'
 
-# 与桌面端捆绑内核同一条依赖线：0.3.0-rc.4（2026-12-17 起）。锁死版本避免
-# 24h 供应龄策略干扰（--frozen-lockfile 兜底）。
+# 与桌面端捆绑内核同一条依赖线：0.4.0-alpha.1（2026-12-24 起）。锁死版本避免
+# 供应龄策略干扰（--frozen-lockfile 兜底）。
 #
-# 0.3.0 线的 dsh-* 包彼此以精确版本声明 peer，因此只需钉住直接依赖与
-# 三个共享依赖（cordis / schemastery / pi-ai），避免多副本。原来为 0.2.2 线
-# 列出的传递 peer override 不再需要；`dsh-client-ui-settings-plugins` 在
-# 0.2.2-rc.3 已删除，也不再出现在 overrides 里。
+# 0.4.0 线的 dsh-* 包彼此以精确版本声明 peer，因此只需钉住直接依赖与
+# 三个共享依赖（cordis / schemastery / pi-ai），避免多副本。宿主 0.4.0-alpha.1
+# 实际捆绑 cordis 4.2.2-alpha.3、schemastery 3.20.2-alpha.3、pi-ai 1.11.0；
+# 这里与宿主逐项对齐，避免开发/测试栈落后于真实运行版本。
 minimumReleaseAge: 0
 
 allowBuilds:
@@ -15,18 +15,18 @@ allowBuilds:
   protobufjs: false
 
 overrides:
-  '@deepseek-ai/cordis': 4.2.1
-  '@deepseek-ai/dsh-atomic-write': 0.3.0-rc.4
-  '@deepseek-ai/dsh-attachment': 0.3.0-rc.4
-  '@deepseek-ai/dsh-client-locale': 0.3.0-rc.4
-  '@deepseek-ai/dsh-client-ui-primitives': 0.3.0-rc.4
-  '@deepseek-ai/dsh-client-ui-renderer': 0.3.0-rc.4
-  '@deepseek-ai/dsh-client-ui-settings': 0.3.0-rc.4
-  '@deepseek-ai/dsh-client-ui-slots': 0.3.0-rc.4
-  '@deepseek-ai/dsh-home-paths': 0.3.0-rc.4
-  '@deepseek-ai/dsh-host-webserver': 0.3.0-rc.4
-  '@deepseek-ai/dsh-llm': 0.3.0-rc.4
-  '@deepseek-ai/dsh-llm-pi-ai': 0.3.0-rc.4
-  '@deepseek-ai/dsh-settings': 0.3.0-rc.4
-  '@deepseek-ai/schemastery': 3.20.1
-  '@earendil-works/pi-ai': 1.9.0
+  '@deepseek-ai/cordis': 4.2.2-alpha.3
+  '@deepseek-ai/dsh-atomic-write': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-attachment': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-client-locale': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-client-ui-primitives': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-client-ui-renderer': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-client-ui-settings': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-client-ui-slots': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-home-paths': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-host-webserver': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-llm': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-llm-pi-ai': 0.4.0-alpha.1
+  '@deepseek-ai/dsh-settings': 0.4.0-alpha.1
+  '@deepseek-ai/schemastery': 3.20.2-alpha.3
+  '@earendil-works/pi-ai': 1.11.0
