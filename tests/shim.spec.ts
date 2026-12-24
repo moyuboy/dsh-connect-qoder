@@ -1260,3 +1260,43 @@ describe('issue #29：排队时 shim 自己等掉申报的时长，再交给宿�
     expect(calls).toHaveLength(1)
   })
 })
+
+describe('onConversationRequest usage reporting', () => {
+  it('reports successful streaming requests with session id, account id and usage tokens, and skips failed requests', async () => {
+    const reports: Array<Record<string, unknown>> = []
+    const upstream = {
+      chatStream: async (_cred: string, _key: string, _msg: unknown[], opts: { onDelta: (d: Delta) => void }) => {
+        opts.onDelta({ role: 'assistant', content: 'ok', reasoningContent: '', toolCalls: undefined, inputTokens: 1200, outputTokens: 80, cachedTokens: 400 })
+      },
+    } as unknown as QoderUpstreamClient
+    const shim = await startShim({
+      upstream,
+      resolveServing: async () => ({ accountId: 'acct-123', accountName: 'Acct', pat: 'pt-a' }),
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const resp = await chat(shim, {}, { session_id: 'sess-xyz' })
+    expect(resp.status).toBe(200)
+    await resp.text()
+    expect(reports.length).toBe(1)
+    expect(reports[0]).toMatchObject({
+      sessionId: 'sess-xyz',
+      accountId: 'acct-123',
+      modelKey: 'dmodel',
+      inputTokens: 1200,
+      outputTokens: 80,
+      cachedTokens: 400,
+    })
+    expect(typeof reports[0]?.atMs).toBe('number')
+
+    // Failing request (pre-first-byte, failover disabled) must NOT report usage
+    const failShim = await startShim({
+      upstream: stubUpstream({ 'pt-bad': 'rate-limited' }),
+      credential: () => 'pt-bad',
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const bad = await chat(failShim, {})
+    expect(bad.status).toBe(429)
+    await bad.text()
+    expect(reports.length).toBe(1)
+  })
+})

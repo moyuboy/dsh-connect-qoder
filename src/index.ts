@@ -32,7 +32,7 @@ import { isQoderUpstreamError } from './upstream.ts'
 import type { QoderModelInfo } from './catalog.ts'
 import { QoderCatalog, fallbackModelInfo, deriveCatalog, initialEnabledKeys, parseUpstreamModel, applyContextBudgets, modelDisplayName, withoutRouters, withoutAbstractModels, withoutForeignRegionModels, mapContextTier, mapContextTiers, migrateContextBudgets } from './catalog.ts'
 import { QODER_FALLBACK_MODELS } from './catalog.ts'
-import { readPromotion, type QoderPromotion } from './promo.ts'
+import { displayMultiplierOf, readPromotion, type QoderPromotion } from './promo.ts'
 import { defaultOffModelIds, offCapabilityOf, withEffectiveOff } from './off-thinking.ts'
 import { imageDefaultFor } from './native-modality.ts'
 import { createQoderShim, type QoderShim, type QoderServingAccount } from './shim.ts'
@@ -49,6 +49,16 @@ import {
   type QoderCreditAlerts,
   type QoderCreditLedger,
 } from './credit-ledger.ts'
+import { localDayStartMs } from './credit-ledger.ts'
+import {
+  applyConversationBalanceSample,
+  emptyConversationCreditStore,
+  mergeConversationCreditStores,
+  recordConversationRequestEvent,
+  summarizeConversationCredits,
+  type QoderConversationCreditSummary,
+  type QoderConversationCreditStore,
+} from './conversation-credit.ts'
 import {
   registerQoderWebRoutes,
   QoderNoCredentialError,
@@ -1242,6 +1252,17 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         // into the normal gap rule instead of producing a fabricated spend.
         creditLedgers[region] = creditLedgerFromSnapshot(document.creditSnapshot)
       }
+      // 恢复「按对话统计」的积分账本；进程内已经先记到的请求不丢。
+      if (document.conversationCredit !== undefined) {
+        const memory = conversationCreditStores[region]
+        if (memory === undefined) {
+          conversationCreditStores[region] = document.conversationCredit
+        } else {
+          const merged = mergeConversationCreditStores(document.conversationCredit, memory)
+          conversationCreditStores[region] = merged
+          scheduleConversationCreditWrite(region, merged)
+        }
+      }
     })
     // 换号播报去重：与 `poolRuntime` 同生命周期、每区域一份。
     const announcedFailovers = new Map<string, number>()
@@ -1259,6 +1280,9 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         const key = catalog.keyOf(selector)
         if (key === undefined) return undefined
         return thinkingEffortsOf(config, region)[key]
+      },
+      onConversationRequest: report => {
+        recordConversationRequest(region, report)
       },
       logger: log,
       resolveServing: async () => {
@@ -1496,6 +1520,8 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   // -------------------------------------------------------------------------
   const creditLedgers: Partial<Record<QoderRegion, QoderCreditLedger>> = {}
   const creditLedgerWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
+  const conversationCreditStores: Partial<Record<QoderRegion, QoderConversationCreditStore>> = {}
+  const conversationCreditWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
   const activeProbeCount: Partial<Record<QoderRegion, number>> = {}
   const lastProbeAtMs: Partial<Record<QoderRegion, number>> = {}
 
@@ -1541,6 +1567,90 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       .then(() => writePoolDocument(region, { creditLedger: next }))
       .catch(() => {})
     creditLedgerWriteChains[region] = write
+    syncConversationBalanceSample(region, atMs, readings, attemptedAccountIds)
+  }
+
+  function scheduleConversationCreditWrite(region: QoderRegion, next: QoderConversationCreditStore): void {
+    const prior = conversationCreditWriteChains[region] ?? Promise.resolve()
+    const write = prior
+      .catch(() => {})
+      .then(() => writePoolDocument(region, { conversationCredit: next }))
+      .catch(() => {})
+    conversationCreditWriteChains[region] = write
+  }
+
+  /** 把一次请求事件记进按对话统计，并把超过阈值的待结算事件按当前已知余额基线试算（不强制截断窗口）。 */
+  function recordConversationRequest(
+    region: QoderRegion,
+    event: { sessionId?: string | undefined, accountId: string, modelKey: string, inputTokens: number, outputTokens: number, cachedTokens?: number | undefined, atMs: number },
+  ): void {
+    const modelInfo = stacks[region].catalog.current().find(m => m.key === event.modelKey)
+    const priceFactor = modelInfo !== undefined ? displayMultiplierOf(modelInfo, new Date(event.atMs)) : 1
+    const current = conversationCreditStores[region] ?? emptyConversationCreditStore()
+    const next = recordConversationRequestEvent(current, { ...event, priceFactor })
+    conversationCreditStores[region] = next
+    scheduleConversationCreditWrite(region, next)
+  }
+
+  /** 在每次余额读数处同步驱动「按对话积分」的真实余额差配对。 */
+  function syncConversationBalanceSample(
+    region: QoderRegion,
+    atMs: number,
+    readings: ReadonlyMap<string, { total: number, expiringSoon?: number | undefined, nearestExpiryMs?: number | undefined }>,
+    attemptedAccountIds: readonly string[],
+  ): void {
+    const current = conversationCreditStores[region]
+    if (current === undefined) return
+    const next = applyConversationBalanceSample(current, atMs, readings, attemptedAccountIds)
+    conversationCreditStores[region] = next
+    scheduleConversationCreditWrite(region, next)
+  }
+
+  /** 只读查询 DSH 会话标题（不触发模型请求、不读对话正文）。 */
+  function sessionTitleOfSessionKey(sessionId: string): string | undefined {
+    if (sessionId === '__unassigned__') return undefined
+    try {
+      const ctxAny = ctx as unknown as { get?: (name: string) => any }
+      const sessionTitle = ctxAny.get?.('sessionTitle')
+      const sessions = ctxAny.get?.('sessions')
+      if (sessionTitle === undefined || typeof sessionTitle.get !== 'function' || sessions === undefined) return undefined
+      const session = typeof sessions.get === 'function' ? sessions.get(sessionId) : undefined
+      if (session === undefined) return undefined
+      const snap = sessionTitle.get(session) as { title?: unknown } | undefined
+      if (snap !== undefined && snap !== null && typeof snap.title === 'string' && snap.title.trim() !== '') {
+        return snap.title.trim().slice(0, 120)
+      }
+    } catch {
+      // 老宿主没有 sessionTitle 服务时静默降级（面板显示 session id 尾缀）
+    }
+    return undefined
+  }
+
+  function attachTitles(summary: QoderConversationCreditSummary): QoderConversationCreditSummary {
+    return {
+      ...summary,
+      rows: summary.rows.map((row) => {
+        const title = sessionTitleOfSessionKey(row.sessionId)
+        return title === undefined ? row : { ...row, title }
+      }),
+    }
+  }
+
+  function conversationCreditWebSummaryOf(region: QoderRegion): {
+    byPeriod: { today: QoderConversationCreditSummary, '7d': QoderConversationCreditSummary, '30d': QoderConversationCreditSummary }
+  } {
+    const store = conversationCreditStores[region] ?? emptyConversationCreditStore()
+    const now = Date.now()
+    const todayStart = localDayStartMs(now)
+    const d = new Date(todayStart)
+    const tomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime()
+    return {
+      byPeriod: {
+        today: attachTitles(summarizeConversationCredits(store, todayStart, tomorrow)),
+        '7d': attachTitles(summarizeConversationCredits(store, localDayStartMs(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 6).getTime()), tomorrow)),
+        '30d': attachTitles(summarizeConversationCredits(store, localDayStartMs(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 29).getTime()), tomorrow)),
+      },
+    }
   }
 
   /** The numeric ranking/ledger shape of one fresh usage reading. */
@@ -2915,6 +3025,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       creditUsage: region => ({
         ledger: creditLedgers[region] ?? emptyCreditLedger(),
         alerts: creditAlertsOf(config, region),
+        conversation: conversationCreditWebSummaryOf(region),
       }),
       regionUsable: (region, usable) => {
         if (!usable) log(`region ${region} is signed out`)

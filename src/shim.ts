@@ -196,6 +196,24 @@ export interface QoderShimOptions {
   requestBodyLimit?: number
   userTypeOf?: () => string | undefined
   logger?: (message: string) => void
+  /**
+   * 模型参考倍率（活动折扣后）；未知时返回 undefined（该请求权重按 0 或缺省处理，
+   * 不产生虚假积分）。只用于「按对话积分消耗」的相对权重分摊。
+   */
+  priceFactorOf?: (displayName: string) => number | undefined
+  /**
+   * 一次模型请求成功完成（流正常结束且已写出 [DONE]）后的回调。
+   * 用于按会话统计 token 与相对权重；失败/中断/换号未成功不回调（失败请求不扣费）。
+   */
+  onConversationRequest?: (report: {
+    sessionId?: string | undefined
+    accountId: string
+    modelKey: string
+    inputTokens: number
+    outputTokens: number
+    cachedTokens?: number | undefined
+    atMs: number
+  }) => void
 }
 
 export interface QoderShim {
@@ -769,6 +787,21 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
         res.write(`data: ${JSON.stringify(done)}\n\n`)
         res.write('data: [DONE]\n\n')
         res.end()
+        // 正常完成并交付给调用方后才上报用量：失败请求按 Qoder 官方规则不扣费，
+        // 客户端中途断连也不会走到这里（res.destroyed 提前 return）。
+        try {
+          options.onConversationRequest?.({
+            ...(sessionId === undefined ? {} : { sessionId }),
+            accountId: serving.accountId,
+            modelKey: key,
+            inputTokens,
+            outputTokens,
+            ...(cachedTokens === undefined ? {} : { cachedTokens }),
+            atMs: Date.now(),
+          })
+        } catch {
+          // 统计回调绝不影响已经成功的响应
+        }
         return
       } catch (error) {
         if (wroteAny) {
