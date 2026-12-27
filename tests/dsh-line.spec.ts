@@ -58,16 +58,13 @@ const UPPER_BOUND = '<0.3.0-0'
 const BRANCH_0_3 = '>=0.3.0-rc.1'
 const UPPER_BOUND_0_4 = '<0.4.0-0'
 /**
- * 0.4.0 线的分支（2026-12-24 加上）：桌面端升到 **0.4.0-alpha.1**。
+ * 0.4.0 线的分支（2026-12-27 对齐）：桌面端当前实测 **0.4.0-rc.1**。
  *
- * 0.4.0-alpha.1 是一个新的 `major.minor.patch` 元组（0.4.0），且是 alpha
- * 预发布。旧范围只到 `<0.4.0-0`，于是插件被宿主兼容门禁以
- * `incompatible-version` 整包跳过。必须补一支**自带预发布标签**的比较符；
- * 只把上界从 `<0.4.0-0` 改到 `<0.5.0-0` 会让 `0.4.0-alpha.1` 在 npm 标准
- * 语义下仍判 false。新支同时覆盖同元组的后续 0.4.0-rc.* / 0.4.0 GA，直到
- * 下一条宿主线 `<0.5.0-0`。
+ * 0.4.0 是新的 `major.minor.patch` 元组，历史 alpha 线需要显式预发布分支。
+ * 1.34.0 以实测的 **0.4.0-rc.1** 为 0.4 线下界：rc.* 与 0.4.0 GA 放行，
+ * 未验证的更早 alpha 与新主版本 0.5.0 都不再宣称支持。
  */
-const BRANCH_0_4 = '>=0.4.0-alpha.1'
+const BRANCH_0_4 = '>=0.4.0-rc.1'
 const UPPER_BOUND_0_5 = '<0.5.0-0'
 const DECLARED_RANGE = `${LOWER_BOUND} <0.2.0-0 || ${BRANCH_0_2} ${UPPER_BOUND} || >=0.2.1-rc.1 ${UPPER_BOUND} || >=0.2.2-rc.1 ${UPPER_BOUND} || ${BRANCH_0_3} ${UPPER_BOUND_0_4} || ${BRANCH_0_4} ${UPPER_BOUND_0_5}`
 
@@ -142,9 +139,9 @@ const ADMITTED_PRERELEASES = [
   '0.3.0-rc.3',
   '0.3.0-rc.4',
   '0.3.0-rc.5',
-  // 0.4.0 线（2026-12-24）：桌面端升到 0.4.0-alpha.1。新元组的 alpha 同样
-  // 需要显式开闸；宿主 0.4.0-alpha.1 已实测，见 docs/DSH-0.4.0-ALPHA1-FOLLOWUP.md。
-  '0.4.0-alpha.1',
+  // 0.4.0 线（2026-12-27）：实测基线更新为 0.4.0-rc.1；同元组后续 rc/GA 由
+  // >=0.4.0-rc.1 这一支放行，更早的 alpha.1 不再宣称支持。
+  '0.4.0-rc.1',
 ]
 
 /** Published historical versions, plus representative versions above the ceiling. */
@@ -153,6 +150,7 @@ const EXCLUDED_PRERELEASES = [
   '0.1.7-alpha.2',
   '0.2.1-alpha.1', // only ever shipped on the `alpha` dist-tag, and sorts BEFORE 0.2.1-rc.1
   '0.2.1-alpha.2',
+  '0.4.0-alpha.1', // older than the now-tested rc.1 lower bound
   '0.5.0-rc.1', // above the declared ceiling (`<0.5.0-0`)
 ]
 
@@ -238,17 +236,17 @@ describe('declared DSH host line', () => {
     const ranges = new Set(dshPeers('peerDependencies').map(([, range]) => range))
     expect([...ranges]).toEqual([DECLARED_RANGE])
     // peer 声明的是兼容范围；devDependencies 则是**当前实际验证的宿主版本**。
-    // 0.4.0-alpha.1 起主树必须钉在实测宿主上（否则「兼容范围」会被误读成
+    // 0.4.0 起主树必须钉在实测宿主上（否则「兼容范围」会被误读成
     // 「所有旧线都验证过」；旧线支持是兼容声明，不是当前测试基线）。
     for (const [name, range] of dshPeers('devDependencies')) {
-      expect(range, `${name} must pin the tested host`).toBe('0.4.0-alpha.1')
+      expect(range, `${name} must pin the tested host`).toBe('0.4.0-rc.1')
     }
   })
 
-  it('devDependencies pin the tested host stack (0.4.0-alpha.1 / Node 24.22.3)', () => {
+  it('devDependencies pin the tested host stack (0.4.0-rc.1 / Node 24.22.3)', () => {
     const dev = manifest().devDependencies ?? {}
-    expect(dev['@deepseek-ai/cordis']).toBe('4.2.2-alpha.3')
-    expect(dev['@deepseek-ai/schemastery']).toBe('3.20.2-alpha.3')
+    expect(dev['@deepseek-ai/cordis']).toBe('4.3.0')
+    expect(dev['@deepseek-ai/schemastery']).toBe('3.21.0')
     expect(dev['@earendil-works/pi-ai']).toBe('1.11.0')
     expect(dev['react']).toBe('19.3.1')
     expect(dev['react-dom']).toBe('19.3.1')
@@ -271,11 +269,11 @@ describe('declared DSH host line', () => {
   })
 
   it('the upper bound really blocks the next line\'s prereleases', () => {
-    // 天花板已抬到 0.5.0 线（2026-12-24 宿主进 0.4.0-alpha.1）；0.4.x 现在放行。
+    // 天花板是 0.5.0 线（2026-12-27 宿主进 0.4.0-rc.1）；0.4.x 现在放行。
     expect(satisfiesRange('0.5.0-0', declaredRange())).toBe(false)
     expect(satisfiesRange('0.5.0-rc.1', declaredRange())).toBe(false)
     expect(satisfiesRange('0.5.0', declaredRange())).toBe(false)
-    expect(satisfiesRange('0.4.0-alpha.1', declaredRange())).toBe(true)
+    expect(satisfiesRange('0.4.0-alpha.1', declaredRange())).toBe(false)
     expect(satisfiesRange('0.4.0-rc.1', declaredRange())).toBe(true)
     expect(satisfiesRange('0.4.0', declaredRange())).toBe(true)
     expect(satisfiesRange('0.3.0-rc.1', declaredRange())).toBe(true)
@@ -363,13 +361,12 @@ describe('declared DSH host line', () => {
     expect(hostAdmits('0.3.0')).toBe(true)
   })
 
-  it('host gate: admits the 0.4.0 line the desktop app now ships (0.4.0-alpha.1)', () => {
-    // 回归（2026-12-24）：桌面端已运行 0.4.0-alpha.1，旧声明 `<0.4.0-0` 会
-    // 触发 `incompatible-version` 并整包跳过插件。宿主门禁与 npm 标准语义
-    // 都必须由新增的 `>=0.4.0-alpha.1 <0.5.0-0` 分支放行。
+  it('host gate: admits the 0.4.0 line the desktop app now ships (0.4.0-rc.1)', () => {
+    // 回归（2026-12-27）：桌面端已运行 0.4.0-rc.1，宿主门禁与 npm 标准语义
+    // 都必须由 `>=0.4.0-rc.1 <0.5.0-0` 分支放行；更早的 alpha.1 已低于下界。
     const hostAdmits = (v: string): boolean =>
       semver.satisfies(v, declaredRange(), { includePrerelease: true })
-    expect(hostAdmits('0.4.0-alpha.1')).toBe(true)
+    expect(hostAdmits('0.4.0-alpha.1')).toBe(false)
     expect(hostAdmits('0.4.0-rc.1')).toBe(true)
     expect(hostAdmits('0.4.0')).toBe(true)
   })

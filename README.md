@@ -23,7 +23,7 @@
 >
 > 上游：[dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder)（MIT，`Copyright (c) 2026 LaoDing`），作者已停止更新。本仓库自 2026-12 起由 [moyuboy](https://github.com/moyuboy) 作为**私有衍生版**维护，改动集中在两件事：
 >
-> 1. **适配 DeepSeek Harness 0.3.0-rc.1 与 0.4.0-alpha.1**：0.4 线新增 `>=0.4.0-alpha.1 <0.5.0-0`，开发/测试栈对齐宿主 0.4.0-alpha.1（cordis `4.2.2-alpha.3`、schemastery `3.20.2-alpha.3`、pi-ai `1.11.0`）；0.3 线包含移除已不存在的 `@deepseek-ai/dsh-client-ui-settings-plugins`、补齐图片预算字段（`requestImageBudgetCount` 必填、`requestImageMaxBytes` → `maxImageBytes`）、react peer 放宽到 18/19。
+> 1. **适配 DeepSeek Harness 0.4.0-rc.1**：0.4 线声明收紧为 `>=0.4.0-rc.1 <0.5.0-0`，开发/测试栈对齐已实测的宿主 rc.1（cordis `4.3.0`、schemastery `3.21.0`、pi-ai `1.11.0`），并保留 0.3.x 及更早的兼容声明。0.3 线包含移除已不存在的 `@deepseek-ai/dsh-client-ui-settings-plugins`、补齐图片预算字段（`requestImageBudgetCount` 必填、`requestImageMaxBytes` → `maxImageBytes`）、react peer 放宽到 18/19。
 > 2. **npm 发布与可更新安装**：以 `@moyuboy2026/dsh-connect-qoder` 发布到 npm registry，DSH 插件管理器刷新即可发现新版本并更新；开发时仍可用 `pack:local` + `install_bundle file:` + `verify:installed` 校验本地构建。
 >
 > npm 包名是 `@moyuboy2026/dsh-connect-qoder`，与上游的 `@dmh2002/dsh-connect-qoder` 是不同包，不会互相覆盖。插件在 DSH 内的配置标识仍是**不带作用域**的 entry id `dsh-connect-qoder`，所以切换包名后已有配置、账号库与账户池数据继续生效。许可证与上游版权声明保持不变，见 [LICENSE](LICENSE) 末尾的修改声明。上游同步方式见文末「上游同步」。
@@ -86,11 +86,11 @@ DSH PiAiAdapter（每个 provider 一套）
 
 ## 安装
 
-> **本仓库的发布包是 npm 上的 `@moyuboy2026/dsh-connect-qoder`。** 本包与上游旧包 `@dmh2002/dsh-connect-qoder`（latest 1.27.1）不同：上游旧包不含本仓库的修复，且其 peer 范围不覆盖 DSH 0.3.0 或 0.4.0，不要安装上游旧包。当前运行基线：DSH **`0.4.0-alpha.1`**（2026-12-24 实测）；`0.3.x` 及更早线保留兼容声明（见「受支持的宿主范围」）。Node.js `>=24.22.3`（DSH 桌面端自带运行时满足）。
+> **本仓库的发布包是 npm 上的 `@moyuboy2026/dsh-connect-qoder`。** 本包与上游旧包 `@dmh2002/dsh-connect-qoder`（latest 1.27.1）不同：上游旧包不含本仓库的修复，且其 peer 范围不覆盖 DSH 0.3.0 或 0.4.0，不要安装上游旧包。当前运行基线：DSH **`0.4.0-rc.1`**（2026-12-27 实测）；`0.3.x` 及更早线保留兼容声明（见「受支持的宿主范围」）。Node.js `>=24.22.3`（DSH 桌面端自带运行时满足）。
 
 ### 从 npm 安装（推荐）
 
-在 DSH 的「插件」页添加插件，安装 spec 填 `@moyuboy2026/dsh-connect-qoder`（或固定版本 `@moyuboy2026/dsh-connect-qoder@1.32.0`）。也可以让插件管理器执行 `install_bundle`，target 填同一个 spec；底层走 profile 的 pnpm，从 npm registry 安装。npm 包页：<https://www.npmjs.com/package/@moyuboy2026/dsh-connect-qoder>。
+在 DSH 的「插件」页添加插件，安装 spec 填 `@moyuboy2026/dsh-connect-qoder`（或固定版本 `@moyuboy2026/dsh-connect-qoder@1.34.0`）。也可以让插件管理器执行 `install_bundle`，target 填同一个 spec；底层走 profile 的 pnpm，从 npm registry 安装。npm 包页：<https://www.npmjs.com/package/@moyuboy2026/dsh-connect-qoder>。
 
 ### 更新
 
@@ -335,24 +335,36 @@ pnpm exec dsh-connect-qoder doctor --json        # 机器可读输出（含 patS
 
 | 宿主 | peer 范围 |
 | --- | --- |
-| DSH（`@deepseek-ai/*`） | `>=0.1.7-rc.1 <0.2.0-0 \|\| >=0.2.0-rc.1 <0.3.0-0 \|\| >=0.2.1-rc.1 <0.3.0-0 \|\| >=0.2.2-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0 \|\| >=0.4.0-alpha.1 <0.5.0-0` |
+| DSH（`@deepseek-ai/*`） | `>=0.1.7-rc.1 <0.2.0-0 \|\| >=0.2.0-rc.1 <0.3.0-0 \|\| >=0.2.1-rc.1 <0.3.0-0 \|\| >=0.2.2-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0 \|\| >=0.4.0-rc.1 <0.5.0-0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.0.0 <2.0.0` |
 | Node.js | `>=24.22.3` |
 
-> 范围由 `tests/dsh-line.spec.ts` 强制。DSH 至今只发预发布，而 node-semver 只有在范围里*某个*比较符的 `major.minor.patch` 元组完全一致、且自身带预发布标签时才会放行预发布版本：`0.3.0` 线必须显式写 `>=0.3.0-rc.1 <0.4.0-0`，`0.4.0` 线必须显式写 `>=0.4.0-alpha.1 <0.5.0-0`（alpha 元组同样要自带预发布标签的比较符），只抬上界不够；上界也必须带 `-0`（`<0.5.0` 等于不挡任何预发布）。
+> 范围由 `tests/dsh-line.spec.ts` 强制。DSH 至今只发预发布，而 node-semver 只有在范围里*某个*比较符的 `major.minor.patch` 元组完全一致、且自身带预发布标签时才会放行预发布版本：`0.3.0` 线必须显式写 `>=0.3.0-rc.1 <0.4.0-0`，`0.4.0` 线必须显式写 `>=0.4.0-rc.1 <0.5.0-0`；更早的 0.4.0-alpha.1 低于下界，不再宣称支持。上界也必须带 `-0`（`<0.5.0` 等于不挡任何预发布）。
 >
-> **当前主线、CI 与实测基线：DSH 0.4.0-alpha.1（2026-12-24）。** `0.3.x` 及更早的区间只保留为 **legacy 兼容**，不再作为新功能、修复与回归的主测试面。npm / pnpm 安装按标准语义，宿主兼容门禁使用 `includePrerelease: true`；两者对预发布版本的放行规则不同，`tests/dsh-line.spec.ts` 同时钉住。
+> **当前主线、CI 与实测基线：DSH 0.4.0-rc.1（2026-12-27）。** `0.3.x` 及更早的区间只保留为 **legacy 兼容**，不再作为新功能、修复与回归的主测试面。npm / pnpm 安装按标准语义，宿主兼容门禁使用 `includePrerelease: true`；两者对预发布版本的放行规则不同，`tests/dsh-line.spec.ts` 同时钉住。
 >
 > **pi-ai 单独列一行**是因为它换了主版本：0.2.1-rc.1 宿主把 pi-ai 从 0.85 换到 1.x，而两代的上下文契约不同（1.x 在 Models 层归一化）。声明与检测必须一致，否则就是 1.1.0 修掉的那个静默丢工具缺陷 —— 详见 [`docs/DSH-0.2.1-RC1-FOLLOWUP.md`](docs/DSH-0.2.1-RC1-FOLLOWUP.md)。
 
-### 当前宿主基线：0.4.0-alpha.1（2026-12-24 实测）
+### 当前宿主基线：0.4.0-rc.1（2026-12-27 实测）
+
+宿主已更新到 **`0.4.0-rc.1`**。实机 `@deepseek-ai/dsh-*` 都是 rc.1，配套 cordis `4.3.0`、schemastery `3.21.0`、pi-ai `1.11.0`。本轮把全部 `dsh-*` 直接依赖与 pnpm overrides 对齐 rc.1、重新解析锁文件，并把 0.4 线兼容下界从 `0.4.0-alpha.1` 收紧为已实测的 `0.4.0-rc.1`；不再为未验证的更早 alpha 宣称支持。审计与排除理由见 [`docs/DSH-0.4.0-RC1-FOLLOWUP.md`](docs/DSH-0.4.0-RC1-FOLLOWUP.md)。
+
+| 检查项 | 结论 |
+| --- | --- |
+| 宿主版本与依赖栈 | Desktop `0.4.0-rc.1`；devDependencies / overrides 中全部 `dsh-*` 钉 `0.4.0-rc.1`，cordis `4.3.0`、schemastery `3.21.0`、pi-ai `1.11.0`；Node `24.22.3` |
+| 升级指南 | 核对安装版 `v0.4.0-alpha.3`（1 项：LLM 映射表的 TypeScript 模块声明）与 `v0.4.0-alpha.2`（15 项）的摘要及涉及面。插件不声明 LLM 类型映射、不使用 `ctx.agentLoop.create()`、不注入 `timer`，也不使用指南涉及的 Forge、workspace 文件、输入触发、命令等接口；无运行时代码迁移项。安装版未提供 rc.1 专属升级指南 |
+| 类型与构建 | 在实际安装 rc.1 的 `node_modules` 上，宿主与客户端 `tsc --noEmit`、构建与入口产物校验通过 |
+| 夹具 | 从实机 rc.1 asar 重新提取 `host-piai-classifier.json`；分类器代码未变，仅来源版本、asar 哈希与日期更新 |
+| 回归 | 全量 vitest **1760 passed / 18 skipped / 0 failed**；隐私、README 双语、DSH 线路、locale 对称守卫通过；发布前构建、打包和安装校验见发布记录 |
+
+### 历史宿主基线：0.4.0-alpha.1（2026-12-24 实测）
 
 宿主从 `0.3.0-rc.4` 升到 **`0.4.0-alpha.1`**。1.31.1 的声明上界 `<0.4.0-0` 会让宿主兼容门禁以 `incompatible-version` **整包拒绝**；本轮新增 0.4 分支、更新配套开发/测试栈并重新提取两份夹具，**未改运行时代码**。逐条核查与排除理由见 [`docs/DSH-0.4.0-ALPHA1-FOLLOWUP.md`](docs/DSH-0.4.0-ALPHA1-FOLLOWUP.md)。
 
 | 检查项 | 结论 |
 | --- | --- |
 | 宿主版本与依赖栈 | Desktop `0.4.0-alpha.1`；全部 `dsh-*` 直接依赖钉 `0.4.0-alpha.1`，cordis `4.2.2-alpha.3`、schemastery `3.20.2-alpha.3`、pi-ai `1.11.0`（react/react-dom `19.3.1` 不变） |
-| 宿主门禁与声明 | 旧范围拒绝 0.4；新增 `>=0.4.0-alpha.1 <0.5.0-0` 后 npm 标准语义与宿主 `includePrerelease` 均放行 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0`，仍挡住 `0.5.0-*` |
+| 宿主门禁与声明 | 旧范围拒绝 0.4；新增 `>=0.4.0-rc.1 <0.5.0-0` 后 npm 标准语义与宿主 `includePrerelease` 均放行 `0.4.0-alpha.1` / `0.4.0-rc.1` / `0.4.0`，仍挡住 `0.5.0-*` |
 | `v0.3.0-rc.4` 升级指南（从原基线到目标） | 13 项逐条核对：Agent 工厂/事件、compaction、credentials 启动要求、CUA、forge/worktree、Session 目录读取、持久化后端、SSH、子代理、工具注册表均不在插件的调用面上；**无需改代码** |
 | `v0.4.0-alpha.1` 目录（同版本预发布核验，11 项） | 已按目标实际代码核对：0.4.0-alpha.1 **已包含**其中多项（`agentCarrier` 移除、`newFilePreview` 失效、pi-ai 1.11.0 升级），不能当作“目标之后”；`agentCarrier`、`parentAgentOptionsForDelegation`、workspace/schedule、关联服务键与 `ctx.on` 布尔第三参均未使用；插件唯一事件监听是两参数的 `loader/volatile-update`；pi-ai 内置目录变更不涉及 Qoder 自有目录 |
 | `v0.3.0-rc.3` 目录（补充核验，5 项） | 目标实际代码还包含 workflow/Ralph 移除等较早指南的变更；5 项均为执行主机、Session 历史与 workflow 面，插件均不涉及 |

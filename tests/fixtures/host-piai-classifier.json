@@ -3,9 +3,9 @@
   "_refresh": "node scripts/extract-host-classifier.mjs（--check 只比对不写）",
   "source": {
     "app": "DeepSeek Harness/resources/app.asar",
-    "dshVersion": "0.4.0-alpha.1",
-    "asarSha256": "a04e4340e28146a6c893922849457fd9122cc4ca430cdff356de010cfadc2f0b",
-    "extractedAt": "2026-12-24"
+    "dshVersion": "0.4.0-rc.1",
+    "asarSha256": "70b1a19993b7e88595710c83748ce4d870ef8fb4e3b0158fde3a39110796fd9a",
+    "extractedAt": "2026-12-27"
   },
   "quotaCodeConstant": {
     "QUOTA": "Account-token quota replenished through the first-party billing page",

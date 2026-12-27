@@ -2,6 +2,28 @@
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 1.34.0 — 2026-12-27
+
+### 适配 DeepSeek Harness 0.4.0-rc.1
+
+- **宿主声明与依赖栈对齐实机 rc.1**：`engines.dsh` 与全部 `dsh-*` peer 的 0.4 分支从
+  `>=0.4.0-alpha.1 <0.5.0-0` 收紧为 `>=0.4.0-rc.1 <0.5.0-0`，仍保留 0.3.x 及更早
+  的既有兼容声明。开发依赖与 pnpm overrides 从 alpha.1 升到 0.4.0-rc.1，cordis
+  `4.2.2-alpha.3` → `4.3.0`、schemastery `3.20.2-alpha.3` → `3.21.0`（运行时依赖也
+  同步），pi-ai 保持 `1.11.0`，重新解析锁文件。0.4.0-rc.1 更高、更低 alpha 不再
+  列入声明；0.5.0 预发布仍被上界挡住。
+- **升级指南核对**：实机安装说明包含 `v0.4.0-alpha.3`（1 项，LLM 映射表的 TypeScript
+  声明迁到 `@deepseek-ai/dsh-llm/types`）与 `v0.4.0-alpha.2`（15 项）指南，没有
+  rc.1 专属指南。插件不向 `@deepseek-ai/dsh-llm` 做模块扩充声明、不使用
+  `ctx.agentLoop.create()`、不注入 `timer` 或读取 `ctx.timer`，也不使用指南涉及的
+  Forge、workspace 文件、输入触发、客户端命令等接口；运行时代码无需迁移。
+- **夹具与文档**：从 rc.1 的 `app.asar` 重提 `tests/fixtures/host-piai-classifier.json`；
+  分类器代码一致，仅来源版本、asar SHA-256 与日期更新。README 双语与受支持范围守卫
+  更新为 rc.1 基线，新增 [`docs/DSH-0.4.0-RC1-FOLLOWUP.md`](docs/DSH-0.4.0-RC1-FOLLOWUP.md)。
+- **验证**：在当前实际安装的 0.4.0-rc.1 依赖栈上，宿主/客户端 `tsc --noEmit` 通过，
+  全量 vitest **1760 passed / 18 skipped / 0 failed**；构建、打包及本机安装验证见
+  对应发布记录。
+
 ## 1.33.1 — 2026-12-26
 
 ### 修复按对话积分统计的记账与持久化
