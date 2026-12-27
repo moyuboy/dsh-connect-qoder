@@ -291,3 +291,13 @@ describe('传输与账号池新增文案（中英成对）', () => {
     expect(zh['row.diagHint']).not.toContain('整段贴')
   })
 })
+
+describe('全量文案键与占位符对称', () => {
+  it('en 与 zh 键集合一致，每个模板的占位符集合也一致', () => {
+    expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort())
+    const placeholders = (template: string): string[] => [...template.matchAll(/\{(\w+)\}/g)].map(match => match[1]!).sort()
+    for (const key of Object.keys(en) as Array<keyof typeof en>) {
+      expect(placeholders(en[key]), key).toEqual(placeholders(zh[key]))
+    }
+  })
+})

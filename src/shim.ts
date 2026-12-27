@@ -197,15 +197,12 @@ export interface QoderShimOptions {
   userTypeOf?: () => string | undefined
   logger?: (message: string) => void
   /**
-   * 模型参考倍率（活动折扣后）；未知时返回 undefined（该请求权重按 0 或缺省处理，
-   * 不产生虚假积分）。只用于「按对话积分消耗」的相对权重分摊。
-   */
-  priceFactorOf?: (displayName: string) => number | undefined
-  /**
    * 一次模型请求成功完成（流正常结束且已写出 [DONE]）后的回调。
    * 用于按会话统计 token 与相对权重；失败/中断/换号未成功不回调（失败请求不扣费）。
    */
   onConversationRequest?: (report: {
+    /** 本次 HTTP 请求的唯一标识；统计去重与 React key 都用它。 */
+    requestId: string
     sessionId?: string | undefined
     accountId: string
     modelKey: string
@@ -791,6 +788,7 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
         // 客户端中途断连也不会走到这里（res.destroyed 提前 return）。
         try {
           options.onConversationRequest?.({
+            requestId,
             ...(sessionId === undefined ? {} : { sessionId }),
             accountId: serving.accountId,
             modelKey: key,

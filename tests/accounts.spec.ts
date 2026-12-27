@@ -332,4 +332,21 @@ describe('resolve (serving credential + selection lost)', () => {
     expect((await s.resolve({}, ''))?.source).toBe('vault')
     expect((await s.resolve({}, undefined))?.source).toBe('vault')
   })
+
+  it('preserves unknown top-level and entry fields when rewriting the vault', async () => {
+    await writeFile(qoderAccountsPath('cn'), JSON.stringify({
+      version: 1,
+      futureTop: { keep: true },
+      accounts: [{
+        id: 'acct-demo', accountName: 'Old', pat: 'pt-0123456789abcdef', addedAtMs: 1,
+        futureEntry: 'keep-entry',
+      }],
+    }), 'utf8')
+    await store('cn').rename('acct-demo', 'Renamed')
+    const saved = JSON.parse(await readFile(qoderAccountsPath('cn'), 'utf8'))
+    expect(saved).toMatchObject({
+      futureTop: { keep: true },
+      accounts: [{ id: 'acct-demo', accountName: 'Renamed', futureEntry: 'keep-entry' }],
+    })
+  })
 })

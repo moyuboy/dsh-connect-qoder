@@ -105,8 +105,12 @@ export async function writeAutoCheckinState(region: QoderRegion, state: AutoChec
       // empty. The refusal is caught below; the old file stays untouched.
       const existing = await readDocumentForWrite(path)
       const document: AutoCheckinDocument = {
+        ...existing.unknownFields,
         version: STORE_FORMAT_VERSION,
-        regions: { ...existing, [region]: state },
+        regions: {
+          ...existing.regions,
+          [region]: { ...(existing.regions[region] ?? {}), ...state },
+        },
       }
       await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, {
         mode: 0o600,
@@ -144,12 +148,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  * existing file byte-for-byte intact; the write wrapper swallows this refusal
  * to keep the module's no-throw contract.
  */
-async function readDocumentForWrite(path: string): Promise<Record<string, AutoCheckinState>> {
+async function readDocumentForWrite(path: string): Promise<{
+  regions: Record<string, AutoCheckinState>
+  unknownFields: Record<string, unknown>
+}> {
   let raw: string
   try {
     raw = await readFile(path, 'utf8')
   } catch (error) {
-    if (autoCheckinIoCode(error) === 'ENOENT') return {}
+    if (autoCheckinIoCode(error) === 'ENOENT') return { regions: {}, unknownFields: {} }
     throw autoCheckinWriteRefused(path, `cannot be read (${autoCheckinIoCode(error) ?? 'unknown error'})`)
   }
   let parsed: unknown
@@ -159,24 +166,22 @@ async function readDocumentForWrite(path: string): Promise<Record<string, AutoCh
     throw autoCheckinWriteRefused(path, 'is not valid JSON')
   }
   if (!isPlainRecord(parsed)) throw autoCheckinWriteRefused(path, 'is not a JSON object')
-  const document = parsed as Partial<AutoCheckinDocument>
+  const document = parsed as Partial<AutoCheckinDocument> & Record<string, unknown>
   if (document.version !== STORE_FORMAT_VERSION) {
     throw autoCheckinWriteRefused(path, `has unusable format version (expected ${STORE_FORMAT_VERSION})`)
   }
   if (!isPlainRecord(document.regions)) throw autoCheckinWriteRefused(path, 'has unusable regions')
-  const clean: Record<string, AutoCheckinState> = {}
+  const regions: Record<string, AutoCheckinState> = {}
   for (const [key, value] of Object.entries(document.regions as Record<string, unknown>)) {
     if (key === '' || !isState(value)) throw autoCheckinWriteRefused(path, 'has an unusable region state entry')
-    clean[key] = {
-      window: value.window,
-      doneAccountIds: [...value.doneAccountIds],
-      scopeSize: value.scopeSize,
-      failures: value.failures,
-      ...value.lastAttemptAtMs === undefined ? {} : { lastAttemptAtMs: value.lastAttemptAtMs },
-      ...value.lastError === undefined ? {} : { lastError: value.lastError },
-    }
+    // isState 已验过已知字段；原对象保留未来版本加的未知字段，严格写不再把它们
+    // 重建丢失。新状态由调用方完整给出，只替换当前区域。
+    regions[key] = value
   }
-  return clean
+  const unknownFields = Object.fromEntries(
+    Object.entries(document).filter(([key]) => key !== 'version' && key !== 'regions'),
+  )
+  return { regions, unknownFields }
 }
 
 /**

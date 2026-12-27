@@ -17,7 +17,7 @@ import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { QoderPoolCredits, QoderPoolProbe, QoderPoolProbeSource } from './account-pool.ts'
 import { normalizeCreditLedger } from './credit-ledger.ts'
 import type { QoderCreditLedger } from './credit-ledger.ts'
-import { normalizeConversationCreditStore } from './conversation-credit.ts'
+import { normalizeConversationCreditStore, validateConversationCreditStoreForWrite } from './conversation-credit.ts'
 import type { QoderConversationCreditStore } from './conversation-credit.ts'
 import type { QoderRegion } from './upstream.ts'
 
@@ -170,6 +170,8 @@ export interface QoderPoolDocument {
   creditLedger?: QoderCreditLedger
   /** 按对话统计的积分分摊账本。 */
   conversationCredit?: QoderConversationCreditStore
+  /** 严格写读取保留的未知顶层字段；仅供写路径原样带回，不参与业务读取。 */
+  unknownFields?: Record<string, unknown>
 }
 
 /**
@@ -302,6 +304,8 @@ async function readPoolDocumentForWrite(region: QoderRegion): Promise<QoderPoolD
   if (parsed['version'] !== STORE_FORMAT_VERSION) {
     throw poolWriteRefused(path, `has unusable format version (expected ${STORE_FORMAT_VERSION})`)
   }
+  const knownRootKeys = new Set(['version', 'probes', 'credits', 'windows', 'creditSnapshot', 'creditLedger', 'conversationCredit'])
+  const unknownFields = Object.fromEntries(Object.entries(parsed).filter(([key]) => !knownRootKeys.has(key)))
   const rawProbes = parsed['probes']
   if (!isPlainRecord(rawProbes)) throw poolWriteRefused(path, 'has unusable probes')
   const probes: Record<string, QoderPoolProbe> = {}
@@ -369,7 +373,7 @@ async function readPoolDocumentForWrite(region: QoderRegion): Promise<QoderPoolD
   let conversationCredit: QoderConversationCreditStore | undefined
   const rawConversation = parsed['conversationCredit']
   if (rawConversation !== undefined) {
-    conversationCredit = normalizeConversationCreditStore(rawConversation)
+    conversationCredit = validateConversationCreditStoreForWrite(rawConversation)
     if (conversationCredit === undefined) throw poolWriteRefused(path, 'has unusable conversationCredit')
   }
   return {
@@ -379,6 +383,7 @@ async function readPoolDocumentForWrite(region: QoderRegion): Promise<QoderPoolD
     ...(creditSnapshot === undefined ? {} : { creditSnapshot }),
     ...(creditLedger === undefined ? {} : { creditLedger }),
     ...(conversationCredit === undefined ? {} : { conversationCredit }),
+    ...(Object.keys(unknownFields).length === 0 ? {} : { unknownFields }),
   }
 }
 
@@ -505,6 +510,7 @@ export async function writePoolDocument(
         mergedCredits[accountId] = [...batches]
       }
       const document: PoolDocument = {
+        ...(existing.unknownFields ?? {}),
         version: STORE_FORMAT_VERSION,
         probes: { ...existing.probes, ...probes },
         credits: mergedCredits,

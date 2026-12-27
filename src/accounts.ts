@@ -172,13 +172,16 @@ export class QoderAccountStore {
    * 含路径与失败类别，不含 PAT、不含文件正文（`vaultIoLabel` 只取 fs 错误码
    * 或首行 syscall，`vaultValueLabel` 只描述类型）。
    */
-  async readVaultForWrite(): Promise<QoderStoredAccount[]> {
+  async readVaultForWrite(): Promise<{
+    accounts: QoderStoredAccount[]
+    unknownFields: Record<string, unknown>
+  }> {
     const path = qoderAccountsPath(this.region)
     let raw: string
     try {
       raw = await readFile(path, 'utf8')
     } catch (error) {
-      if (vaultIoLabel(error) === 'ENOENT') return []
+      if (vaultIoLabel(error) === 'ENOENT') return { accounts: [], unknownFields: {} }
       throw vaultWriteRefused(`cannot be read (${vaultIoLabel(error)})`, path)
     }
     let parsed: unknown
@@ -210,7 +213,10 @@ export class QoderAccountStore {
       }
       accounts.push(entry)
     }
-    return accounts
+    const unknownFields = Object.fromEntries(
+      Object.entries(document).filter(([key]) => key !== 'version' && key !== 'accounts'),
+    )
+    return { accounts, unknownFields }
   }
 
   /**
@@ -363,8 +369,9 @@ export class QoderAccountStore {
       // Strict read, lenient read, two different questions: `mutate` must know
       // what it is about to replace, so a degraded answer must not reach the
       // atomic write below. Throwing here leaves the file exactly as it was.
-      const accounts = edit(await this.readVaultForWrite())
-      const document: VaultDocument = { version: VAULT_FORMAT_VERSION, accounts }
+      const existing = await this.readVaultForWrite()
+      const accounts = edit(existing.accounts)
+      const document: VaultDocument = { ...existing.unknownFields, version: VAULT_FORMAT_VERSION, accounts }
       await writeFileAtomic(path, `${JSON.stringify(document, null, 2)}\n`, {
         mode: 0o600,
         dirMode: 0o700,

@@ -53,9 +53,13 @@ import { localDayStartMs } from './credit-ledger.ts'
 import {
   applyConversationBalanceSample,
   emptyConversationCreditStore,
-  mergeConversationCreditStores,
+  hydrateConversationCreditStore,
   recordConversationRequestEvent,
+  seedConversationCreditFromLedger,
+  summarizeConversationCreditDays,
   summarizeConversationCredits,
+  type QoderConversationCreditDaySummary,
+  type QoderConversationCreditOperation,
   type QoderConversationCreditSummary,
   type QoderConversationCreditStore,
 } from './conversation-credit.ts'
@@ -1252,17 +1256,15 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         // into the normal gap rule instead of producing a fabricated spend.
         creditLedgers[region] = creditLedgerFromSnapshot(document.creditSnapshot)
       }
-      // 恢复「按对话统计」的积分账本；进程内已经先记到的请求不丢。
-      if (document.conversationCredit !== undefined) {
-        const memory = conversationCreditStores[region]
-        if (memory === undefined) {
-          conversationCreditStores[region] = document.conversationCredit
-        } else {
-          const merged = mergeConversationCreditStores(document.conversationCredit, memory)
-          conversationCreditStores[region] = merged
-          scheduleConversationCreditWrite(region, merged)
-        }
-      }
+      // 恢复「按对话统计」的积分账本。读完成前到达的请求/样本排队，恢复完成
+      // 后按顺序回放；不再拿空账本的另外一半去和磁盘快照“取较大值”。
+      hydrateConversationCredit(
+        region,
+        document.conversationCredit,
+        document.creditLedger ?? (document.creditSnapshot === undefined ? undefined : creditLedgerFromSnapshot(document.creditSnapshot)),
+      )
+    }).catch(() => {
+      hydrateConversationCredit(region, undefined, undefined)
     })
     // 换号播报去重：与 `poolRuntime` 同生命周期、每区域一份。
     const announcedFailovers = new Map<string, number>()
@@ -1522,6 +1524,8 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   const creditLedgerWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
   const conversationCreditStores: Partial<Record<QoderRegion, QoderConversationCreditStore>> = {}
   const conversationCreditWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
+  const conversationCreditHydrated: Partial<Record<QoderRegion, boolean>> = {}
+  const conversationCreditQueues: Partial<Record<QoderRegion, QoderConversationCreditOperation[]>> = {}
   const activeProbeCount: Partial<Record<QoderRegion, number>> = {}
   const lastProbeAtMs: Partial<Record<QoderRegion, number>> = {}
 
@@ -1579,31 +1583,78 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     conversationCreditWriteChains[region] = write
   }
 
-  /** 把一次请求事件记进按对话统计，并把超过阈值的待结算事件按当前已知余额基线试算（不强制截断窗口）。 */
-  function recordConversationRequest(
+  /** 恢复完成前，所有变更排队；完成后顺序回放，防止异步读覆盖更早的请求或样本。 */
+  function hydrateConversationCredit(
     region: QoderRegion,
-    event: { sessionId?: string | undefined, accountId: string, modelKey: string, inputTokens: number, outputTokens: number, cachedTokens?: number | undefined, atMs: number },
+    stored: QoderConversationCreditStore | undefined,
+    persistedLedger: QoderCreditLedger | undefined,
   ): void {
-    const modelInfo = stacks[region].catalog.current().find(m => m.key === event.modelKey)
-    const priceFactor = modelInfo !== undefined ? displayMultiplierOf(modelInfo, new Date(event.atMs)) : 1
+    if (conversationCreditHydrated[region] === true) return
+    const queued = conversationCreditQueues[region] ?? []
+    const base = stored ?? emptyConversationCreditStore()
+    // 只用**磁盘上的**旧基线给迁移起步。`creditLedgers[region]` 可能已包含
+    // 启动期间刚采样到的较新余额；拿它做种子再回放更早排队的请求，会把首个
+    // 请求留在基线之前。内存样本必须按队列顺序自己推进对话基线。
+    const seeded = seedConversationCreditFromLedger(base, persistedLedger) !== base
+    const next = hydrateConversationCreditStore(stored, persistedLedger, queued)
+    conversationCreditQueues[region] = []
+    conversationCreditStores[region] = next
+    conversationCreditHydrated[region] = true
+    if (stored !== undefined || queued.length > 0 || seeded) scheduleConversationCreditWrite(region, next)
+  }
+
+  function updateConversationCredit(
+    region: QoderRegion,
+    operation: QoderConversationCreditOperation,
+  ): void {
+    if (conversationCreditHydrated[region] !== true) {
+      const queue = conversationCreditQueues[region] ?? []
+      queue.push(operation)
+      conversationCreditQueues[region] = queue
+      return
+    }
     const current = conversationCreditStores[region] ?? emptyConversationCreditStore()
-    const next = recordConversationRequestEvent(current, { ...event, priceFactor })
+    const next = operation(current)
+    if (next === current) return
     conversationCreditStores[region] = next
     scheduleConversationCreditWrite(region, next)
   }
 
-  /** 在每次余额读数处同步驱动「按对话积分」的真实余额差配对。 */
+  /** 从完整目录找倍率；找不到返回 null，绝不默认成 1 倍。 */
+  function conversationPriceFactorOf(region: QoderRegion, modelKey: string, atMs: number): number | null {
+    const candidates = [...fullCatalog[region], ...cardCatalog[region], ...stacks[region].catalog.current()]
+    const info = candidates.find(model => model.key === modelKey)
+    return info === undefined ? null : displayMultiplierOf(info, new Date(atMs))
+  }
+
+  /** 把一次成功请求记进按对话统计；排队期间倍率已按完成时目录算好，不随恢复延迟漂移。 */
+  function recordConversationRequest(
+    region: QoderRegion,
+    event: {
+      requestId: string
+      sessionId?: string | undefined
+      accountId: string
+      modelKey: string
+      inputTokens: number
+      outputTokens: number
+      cachedTokens?: number | undefined
+      atMs: number
+    },
+  ): void {
+    const { requestId, ...usage } = event
+    const priced = { ...usage, id: requestId, priceFactor: conversationPriceFactorOf(region, event.modelKey, event.atMs) }
+    updateConversationCredit(region, current => recordConversationRequestEvent(current, priced))
+  }
+
+  /** 在每次余额读数处同步驱动「按对话积分」的真实余额差配对；加载前先排队。 */
   function syncConversationBalanceSample(
     region: QoderRegion,
     atMs: number,
     readings: ReadonlyMap<string, { total: number, expiringSoon?: number | undefined, nearestExpiryMs?: number | undefined }>,
     attemptedAccountIds: readonly string[],
   ): void {
-    const current = conversationCreditStores[region]
-    if (current === undefined) return
-    const next = applyConversationBalanceSample(current, atMs, readings, attemptedAccountIds)
-    conversationCreditStores[region] = next
-    scheduleConversationCreditWrite(region, next)
+    updateConversationCredit(region, current =>
+      applyConversationBalanceSample(current, atMs, readings, attemptedAccountIds))
   }
 
   /** 只读查询 DSH 会话标题（不触发模型请求、不读对话正文）。 */
@@ -1636,20 +1687,27 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     }
   }
 
+  function attachTitlesToDays(days: QoderConversationCreditDaySummary[]): QoderConversationCreditDaySummary[] {
+    return days.map(day => ({ ...day, ...attachTitles(day) }))
+  }
+
   function conversationCreditWebSummaryOf(region: QoderRegion): {
     byPeriod: { today: QoderConversationCreditSummary, '7d': QoderConversationCreditSummary, '30d': QoderConversationCreditSummary }
+    days: QoderConversationCreditDaySummary[]
   } {
     const store = conversationCreditStores[region] ?? emptyConversationCreditStore()
     const now = Date.now()
     const todayStart = localDayStartMs(now)
     const d = new Date(todayStart)
     const tomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime()
+    const thirtyDayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 29).getTime()
     return {
       byPeriod: {
         today: attachTitles(summarizeConversationCredits(store, todayStart, tomorrow)),
         '7d': attachTitles(summarizeConversationCredits(store, localDayStartMs(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 6).getTime()), tomorrow)),
-        '30d': attachTitles(summarizeConversationCredits(store, localDayStartMs(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 29).getTime()), tomorrow)),
+        '30d': attachTitles(summarizeConversationCredits(store, thirtyDayStart, tomorrow)),
       },
+      days: attachTitlesToDays(summarizeConversationCreditDays(store, thirtyDayStart, tomorrow)),
     }
   }
 

@@ -533,13 +533,13 @@ describe('conversationCredit persistence', () => {
   it('persists conversationCredit alongside creditLedger and survives restarts without dropping probes', async () => {
     const atMs = Date.now() - 10_000
     const store: import('../src/conversation-credit.ts').QoderConversationCreditStore = {
-      version: 1,
+      version: 2,
       startedAtMs: atMs,
       accounts: { 'acct-a': { lastBalanceAtMs: atMs, lastBalanceTotal: 888, lastAttemptAtMs: atMs } },
       buckets: [{
         dayStartMs: new Date(atMs).setHours(0, 0, 0, 0),
         events: [{
-          atMs: atMs + 1000, sessionId: 'sess-demo-1', accountId: 'acct-a', modelKey: 'qmodel_latest',
+          id: 'request-demo-1', atMs: atMs + 1000, sessionId: 'sess-demo-1', accountId: 'acct-a', modelKey: 'qmodel_latest',
           inputTokens: 1200, outputTokens: 80, priceFactor: 0.5,
         }],
       }],
@@ -566,5 +566,83 @@ describe('conversationCredit persistence', () => {
     const after = await readFile(qoderPoolStorePath('cn'), 'utf8')
     expect(after).toBe(tampered)
     expect(after).not.toBe(rawBefore)
+  })
+
+  it('preserves unknown conversation fields on strict reads and rejects clamped v2 values', async () => {
+    const atMs = Date.now() - 10_000
+    const store = {
+      version: 2,
+      unknownTop: 'keep-top',
+      accounts: { 'acct-a': { lastBalanceAtMs: atMs, lastBalanceTotal: 888, futureAccount: 'keep-account' } },
+      buckets: [{
+        dayStartMs: new Date(atMs).setHours(0, 0, 0, 0),
+        unknownBucket: 'keep-bucket',
+        events: [{
+          id: 'request-demo-2', atMs: atMs + 1000, sessionId: 'sess-demo-2', accountId: 'acct-a', modelKey: 'qmodel_latest',
+          inputTokens: 1200, outputTokens: 80, cachedTokens: 400, priceFactor: 0.5, unknownEvent: 'keep-event',
+        }],
+      }],
+      aggregates: [{
+        dayStartMs: new Date(atMs).setHours(0, 0, 0, 0), sessionId: 'sess-demo-2', accountIds: ['acct-a'],
+        firstAtMs: atMs + 1000, lastAtMs: atMs + 1000, turns: 1, inputTokens: 1200, outputTokens: 80,
+        cachedTokens: 400, estimatedCredits: 7, unmeasuredTurns: 0, models: { qmodel_latest: 1 },
+        eventIds: ['request-demo-2'], unknownAggregate: 'keep-aggregate',
+        recentTurns: [{
+          key: 'request-demo-2', atMs: atMs + 1000, accountId: 'acct-a', modelKey: 'qmodel_latest',
+          inputTokens: 1200, outputTokens: 80, cachedTokens: 400, estimatedCredits: 7, weight: 900,
+          unknownTurn: 'keep-turn',
+        }],
+      }],
+      unattributed: [{ id: 'spend-demo', dayStartMs: new Date(atMs).setHours(0, 0, 0, 0), spent: 1, unknownUnattributed: 'keep-unattributed' }],
+      unknownFuture: { keep: true },
+    }
+    await writePoolDocument('cn', { conversationCredit: store as never })
+    const after = JSON.parse(await readFile(qoderPoolStorePath('cn'), 'utf8'))
+    expect(after.conversationCredit).toMatchObject({
+      unknownTop: 'keep-top',
+      unknownFuture: { keep: true },
+      accounts: { 'acct-a': { futureAccount: 'keep-account' } },
+      buckets: [{ unknownBucket: 'keep-bucket', events: [{ unknownEvent: 'keep-event' }] }],
+      aggregates: [{
+        unknownAggregate: 'keep-aggregate',
+        recentTurns: [{ unknownTurn: 'keep-turn' }],
+      }],
+      unattributed: [{ unknownUnattributed: 'keep-unattributed' }],
+    })
+    const raw = await readFile(qoderPoolStorePath('cn'), 'utf8')
+    const tampered = JSON.parse(raw)
+    tampered.conversationCredit.aggregates[0].recentTurns[0].cachedTokens = 1201
+    await writeFile(qoderPoolStorePath('cn'), JSON.stringify(tampered, null, 2) + '\n', 'utf8')
+    const before = await readFile(qoderPoolStorePath('cn'), 'utf8')
+    await writePoolDocument('cn', { probes: { 'acct-a': { outcome: 'ok', atMs } } })
+    expect(await readFile(qoderPoolStorePath('cn'), 'utf8')).toBe(before)
+  })
+
+  it('preserves unknown root fields while keeping legacy ledger DTO-only fields sanitized', async () => {
+    const atMs = Date.now() - 10_000
+    const day = new Date(atMs).setHours(0, 0, 0, 0)
+    const original = JSON.stringify({
+      version: 1,
+      probes: { 'acct-a': { outcome: 'ok', atMs } },
+      futureRoot: { keep: true },
+      creditLedger: {
+        version: 1,
+        futureLedger: 'keep-ledger',
+      accounts: { 'acct-a': { baseline: { atMs, total: 888, expiringSoon: 0 }, accountName: 'acct-demo', pat: 'pt-example' } },
+        buckets: [{
+          dayStartMs: day, accountId: 'acct-a', spent: 0, granted: 0, expired: 0, unknown: 0, samples: 1,
+          futureBucket: 'keep-bucket',
+        }],
+      },
+    }, null, 2)
+    await writeFile(qoderPoolStorePath('cn'), original, 'utf8')
+    await writePoolDocument('cn', { probes: { 'acct-a': { outcome: 'ok', atMs: atMs + 1 } } })
+    const saved = JSON.parse(await readFile(qoderPoolStorePath('cn'), 'utf8'))
+    expect(saved.futureRoot).toEqual({ keep: true })
+    // 旧积分账本曾明确测试“只留已知数值字段”：意外混入的账号名/凭据不得进入 DTO。
+    expect(saved.creditLedger.futureLedger).toBeUndefined()
+    expect(saved.creditLedger.accounts['acct-a'].accountName).toBeUndefined()
+    expect(saved.creditLedger.accounts['acct-a'].pat).toBeUndefined()
+    expect(saved.creditLedger.buckets[0].futureBucket).toBeUndefined()
   })
 })

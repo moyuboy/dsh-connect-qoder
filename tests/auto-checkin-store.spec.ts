@@ -215,4 +215,21 @@ describe('strict write-path read + missing home', () => {
       + '{"window":"w","doneAccountIds":[],"scopeSize":1,"failures":0,"lastAttemptAtMs":1e999}}}')
     expect(await readAutoCheckinState('cn')).toBeUndefined()
   })
+
+  it('preserves unknown root and nested fields on a valid rewrite', async () => {
+    await seed('cn', JSON.stringify({
+      version: 1,
+      futureTop: 'keep-root',
+      regions: {
+        cn: { window: 'w', doneAccountIds: [], scopeSize: 1, failures: 0, futureState: 'keep-state' },
+        global: { window: 'g', doneAccountIds: [], scopeSize: 1, failures: 0, futureState: 'keep-other' },
+      },
+    }))
+    await writeAutoCheckinState('cn', stateOf('w-new'))
+    const saved = JSON.parse(await readFile(autoCheckinStorePath('cn'), 'utf8'))
+    expect(saved.futureTop).toBe('keep-root')
+    expect(saved.regions.global.futureState).toBe('keep-other')
+    expect(saved.regions.cn.window).toBe('w-new')
+    expect(saved.regions.cn.futureState).toBe('keep-state')
+  })
 })

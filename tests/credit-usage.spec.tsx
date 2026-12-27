@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CreditUsagePanel } from '../src/client/CreditUsage.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { localDayStartMs, type QoderCreditAlerts, type QoderCreditLedger } from '../src/credit-ledger.ts'
-import type { QoderConversationCreditSummary } from '../src/conversation-credit.ts'
+import type { QoderConversationCreditDaySummary, QoderConversationCreditSummary, QoderConversationStat } from '../src/conversation-credit.ts'
 import type { QoderWebUsage } from '../src/status-paths.ts'
 
 const t = ((key: string, params?: Record<string, unknown>): string => {
@@ -195,6 +195,7 @@ describe('CreditUsagePanel · 按对话统计', () => {
       conversations: rows.filter(row => row.sessionId !== '__unassigned__').length,
       turns: rows.reduce((sum, row) => sum + row.turns, 0),
       pendingTurns: 0,
+      unmeasuredTurns: 0,
       inputTokens: rows.reduce((sum, row) => sum + row.inputTokens, 0),
       outputTokens: rows.reduce((sum, row) => sum + row.outputTokens, 0),
       rows,
@@ -214,7 +215,7 @@ describe('CreditUsagePanel · 按对话统计', () => {
     } as unknown as QoderWebUsage
   }
 
-  const rows = [
+  const rows: QoderConversationStat[] = [
     {
       sessionId: 'sess-abcdef1234567890',
       title: '重构积分面板',
@@ -308,17 +309,76 @@ describe('CreditUsagePanel · 按对话统计', () => {
     expect(turns[1]!.textContent).toContain('12.34')
   })
 
-  it('shows a friendly empty state for missing data or empty rows and falls back to filtered legacy summary', async () => {
+  it('shows a friendly empty state for missing data or empty rows', async () => {
     await render(usageWithConversation(undefined))
     expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('当前周期内暂无模型调用记录')
 
     const emptySummary = convSummary([])
-    await render(usageWithConversation(emptySummary))
+    await render(usageWithConversation({ byPeriod: { today: emptySummary, '7d': emptySummary, '30d': emptySummary }, days: [] }))
     expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('当前周期内暂无模型调用记录')
+  })
 
-    // 无 byPeriod 的固定区间数据：切到今日仍可按本地明细过滤出来
-    await render(usageWithConversation({ ...convSummary(rows), rows }))
-    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('重构积分面板')
+  it('sums complete day summaries for custom dates instead of recomputing from capped detail', async () => {
+    const detail = Array.from({ length: 50 }, (_, i) => ({
+      key: `detail-${i}`, atMs: at(23, 11) - i * 1000, accountId: 'a', modelKey: 'qoder-model-pro',
+      inputTokens: 1000, outputTokens: 50, cachedTokens: 0, estimatedCredits: 10, weight: 100,
+    }))
+    const many: QoderConversationStat = {
+      sessionId: 's-many', title: '密集对话', firstAtMs: at(23, 0), lastAtMs: at(23, 11), turns: 51,
+      inputTokens: 51_000, outputTokens: 2550, cachedTokens: 0, estimatedCredits: 510,
+      accountIds: ['a'], primaryModelKey: 'qoder-model-pro', turnsDetail: detail,
+    }
+    const todaySummary = convSummary([many], { estimatedCredits: 510, totalMeasuredSpent: 510, turns: 51 })
+    const todayDay: QoderConversationCreditDaySummary = { ...todaySummary, dayStartMs: today }
+    await render(usageWithConversation({
+      byPeriod: { today: todaySummary, '7d': convSummary([...rows, many]), '30d': convSummary([...rows, many]) },
+      days: [todayDay],
+    }))
+    const cards = (): string[] => Array.from(container.querySelectorAll('.dsm-qoder-credit-conv-card b')).map(node => node.textContent ?? '')
+    expect(cards()).toEqual(['1', '51', '510.0'])
+    const custom = Array.from(container.querySelectorAll('.dsm-qoder-credit-period-btn'))
+      .find(button => button.textContent === '自定义')!
+    await act(async () => { custom.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    // 今日仍显示 51 次 / 510 分；明细只有最近 50 条，并明确说明截断。
+    expect(cards()).toEqual(['1', '51', '510.0'])
+    expect(container.querySelectorAll('.dsm-qoder-credit-conv-turn')).toHaveLength(50)
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('仅显示最近 50 条，共 51 次调用')
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('自定义周期累加完整的本地日汇总')
+  })
+
+  it('shows unmeasured turns explicitly instead of calling them pending or free', async () => {
+    const turn = {
+      key: 'unmeasured-1', atMs: at(23, 9), accountId: 'a', modelKey: 'qoder-model-pro',
+      inputTokens: 1000, outputTokens: 50, estimatedCredits: 0, weight: 100, unmeasured: true as const,
+    }
+    const row: QoderConversationStat = { ...rows[0]!, turns: 1, estimatedCredits: 0, turnsDetail: [turn] }
+    const summary = convSummary([row], { pendingTurns: 0, unmeasuredTurns: 1 })
+    await render(usageWithConversation({ byPeriod: { today: summary, '7d': summary, '30d': summary }, days: [{ ...summary, dayStartMs: today }] }))
+    const section = container.querySelector('.dsm-qoder-credit-conv')!
+    expect(section.textContent).toContain('1 次调用的窗口无法可靠计量')
+    expect(section.textContent).toContain('未计量')
+    expect(section.querySelector('.dsm-qoder-credit-conv-list')?.textContent).not.toContain('待结算')
+  })
+
+  it('hides conversation statistics when the custom date range is invalid', async () => {
+    const summary = convSummary(rows)
+    await render(usageWithConversation({
+      byPeriod: { today: summary, '7d': summary, '30d': summary },
+      days: [{ ...summary, dayStartMs: today }],
+    }))
+    const custom = Array.from(container.querySelectorAll('.dsm-qoder-credit-period-btn'))
+      .find(button => button.textContent === '自定义')!
+    await act(async () => { custom.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    const input = container.querySelector<HTMLInputElement>('.dsm-qoder-credit-custom input[type="date"]')!
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    await act(async () => {
+      setter?.call(input, '')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const section = container.querySelector('.dsm-qoder-credit-conv')!
+    expect(section.textContent).toContain('请选择有效的起止日期')
+    expect(section.querySelector('.dsm-qoder-credit-conv-list')).toBeNull()
+    expect(section.textContent).not.toContain('重构积分面板')
   })
 
   it('keeps en and zh creditUsage.conv* keys symmetric with identical placeholders', () => {

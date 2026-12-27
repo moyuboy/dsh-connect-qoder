@@ -14,7 +14,13 @@ import {
   type QoderCreditLedger,
   type QoderCreditUsageTotals,
 } from '../credit-ledger.ts'
-import type { QoderConversationCreditSummary, QoderConversationStat, QoderConversationTurnStat } from '../conversation-credit.ts'
+import {
+  UNASSIGNED_SESSION_KEY,
+  type QoderConversationCreditDaySummary,
+  type QoderConversationCreditSummary,
+  type QoderConversationStat,
+  type QoderConversationTurnStat,
+} from '../conversation-credit.ts'
 import type { QoderWebCreditUsage, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
 import type { Translate } from './locales.ts'
 
@@ -32,66 +38,107 @@ export interface CreditUsagePanelProps {
 
 type Period = 'today' | '7d' | '30d' | 'custom'
 
-interface ConversationByPeriod {
-  today: QoderConversationCreditSummary
-  '7d': QoderConversationCreditSummary
-  '30d': QoderConversationCreditSummary
-}
+type ConversationData = NonNullable<QoderWebCreditUsage['conversation']>
 
-/** 运行时宽容视图：宿主可能只给 `byPeriod`，也可能同时给顶层汇总字段。 */
-interface ConversationLike {
-  byPeriod?: ConversationByPeriod | undefined
-  rows?: QoderConversationStat[] | undefined
-  estimatedCredits?: number | undefined
-  unattributedSpent?: number | undefined
-  totalMeasuredSpent?: number | undefined
-  conversations?: number | undefined
-  turns?: number | undefined
-  pendingTurns?: number | undefined
-  inputTokens?: number | undefined
-  outputTokens?: number | undefined
+function readConversationLike(credit: QoderWebCreditUsage | undefined): ConversationData | undefined {
+  const conversation = credit?.conversation
+  if (conversation === null || typeof conversation !== 'object') return undefined
+  const byPeriod = conversation.byPeriod
+  if (byPeriod === null || typeof byPeriod !== 'object'
+    || byPeriod.today === null || typeof byPeriod.today !== 'object'
+    || byPeriod['7d'] === null || typeof byPeriod['7d'] !== 'object'
+    || byPeriod['30d'] === null || typeof byPeriod['30d'] !== 'object') return undefined
+  return conversation
 }
-
-function readConversationLike(credit: QoderWebCreditUsage | undefined): ConversationLike | undefined {
-  const raw = (credit as { conversation?: unknown } | undefined)?.conversation
-  if (raw === null || typeof raw !== 'object') return undefined
-  const record = raw as Record<string, unknown>
-  const byPeriod = record['byPeriod']
-  const hasByPeriod = byPeriod !== null && typeof byPeriod === 'object'
-    && (byPeriod as Record<string, unknown>)['today'] !== undefined
-    && (byPeriod as Record<string, unknown>)['7d'] !== undefined
-    && (byPeriod as Record<string, unknown>)['30d'] !== undefined
-  const hasRows = Array.isArray(record['rows'])
-  if (!hasByPeriod && !hasRows) return undefined
-  return raw as ConversationLike
-}
-
-function summaryFromLike(conv: ConversationLike): QoderConversationCreditSummary | undefined {
-  if (!Array.isArray(conv.rows)) return undefined
-  return {
-    estimatedCredits: conv.estimatedCredits ?? 0,
-    unattributedSpent: conv.unattributedSpent ?? 0,
-    totalMeasuredSpent: conv.totalMeasuredSpent ?? (conv.estimatedCredits ?? 0) + (conv.unattributedSpent ?? 0),
-    conversations: conv.conversations ?? conv.rows.filter(row => row.sessionId !== UNASSIGNED_SESSION_ID).length,
-    turns: conv.turns ?? 0,
-    pendingTurns: conv.pendingTurns ?? 0,
-    inputTokens: conv.inputTokens ?? 0,
-    outputTokens: conv.outputTokens ?? 0,
-    rows: conv.rows,
-  }
-}
-
-const UNASSIGNED_SESSION_ID = '__unassigned__'
 
 interface ConversationView {
   summary: QoderConversationCreditSummary
   isCustomFiltered: boolean
 }
 
+function emptyConversationSummary(): QoderConversationCreditSummary {
+  return {
+    estimatedCredits: 0,
+    unattributedSpent: 0,
+    totalMeasuredSpent: 0,
+    conversations: 0,
+    turns: 0,
+    pendingTurns: 0,
+    unmeasuredTurns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    rows: [],
+  }
+}
+
+/** 只相加宿主返回的完整自然日汇总；展示明细最多 50 条，不参与任何合计。 */
+function combineDaySummaries(days: readonly QoderConversationCreditDaySummary[]): QoderConversationCreditSummary {
+  const bySession = new Map<string, { row: QoderConversationStat; primaryWeight: number }>()
+  let estimatedCredits = 0
+  let unattributedSpent = 0
+  let turns = 0
+  let pendingTurns = 0
+  let unmeasuredTurns = 0
+  let inputTokens = 0
+  let outputTokens = 0
+  for (const day of days) {
+    estimatedCredits += day.estimatedCredits
+    unattributedSpent += day.unattributedSpent
+    turns += day.turns
+    pendingTurns += day.pendingTurns
+    unmeasuredTurns += day.unmeasuredTurns
+    inputTokens += day.inputTokens
+    outputTokens += day.outputTokens
+    for (const row of day.rows) {
+      const prior = bySession.get(row.sessionId)
+      if (prior === undefined) {
+        bySession.set(row.sessionId, {
+          row: { ...row, accountIds: [...row.accountIds], turnsDetail: [...row.turnsDetail] },
+          primaryWeight: row.turns,
+        })
+        continue
+      }
+      const merged = prior.row
+      merged.turns += row.turns
+      merged.inputTokens += row.inputTokens
+      merged.outputTokens += row.outputTokens
+      merged.cachedTokens += row.cachedTokens
+      merged.estimatedCredits += row.estimatedCredits
+      merged.firstAtMs = Math.min(merged.firstAtMs, row.firstAtMs)
+      merged.lastAtMs = Math.max(merged.lastAtMs, row.lastAtMs)
+      merged.turnsDetail.push(...row.turnsDetail)
+      for (const accountId of row.accountIds) if (!merged.accountIds.includes(accountId)) merged.accountIds.push(accountId)
+      if (row.turns > prior.primaryWeight) {
+        prior.primaryWeight = row.turns
+        merged.primaryModelKey = row.primaryModelKey
+      }
+    }
+  }
+  const rows = [...bySession.values()].map(({ row }) => ({
+    ...row,
+    turnsDetail: row.turnsDetail
+      .sort((a, b) => b.atMs - a.atMs || a.key.localeCompare(b.key))
+      .slice(0, 50),
+  })).sort((a, b) => b.estimatedCredits - a.estimatedCredits || b.lastAtMs - a.lastAtMs)
+  return {
+    estimatedCredits,
+    unattributedSpent,
+    totalMeasuredSpent: estimatedCredits + unattributedSpent,
+    conversations: rows.filter(row => row.sessionId !== UNASSIGNED_SESSION_KEY).length,
+    turns,
+    pendingTurns,
+    unmeasuredTurns,
+    inputTokens,
+    outputTokens,
+    rows,
+  }
+}
+
 /**
  * 选择当前周期对应的对话汇总：
- * - `today` / `7d` / `30d` 在 `byPeriod` 存在时直接用宿主预汇总；`byPeriod` 缺失时 `7d` 直接用顶层 `conversation`，其余档按本地 `[fromMs, toMs)` 过滤明细；
- * - `custom` 从可用的最宽汇总里按本地 `[fromMs, toMs)` 过滤 `turnsDetail` 重算，避免把 7 天总量冒充自定义区间（此时不展示未归属扣减）。
+ * - `today` / `7d` / `30d` 直接使用宿主对完整聚合的预汇总；
+ * - `custom` 只组合宿主给出的自然日完整汇总（含未归属扣减），绝不从截断的
+ *   `turnsDetail` 倒推次数、token 或积分。
  */
 function conversationViewForPeriod(
   credit: QoderWebCreditUsage | undefined,
@@ -101,67 +148,15 @@ function conversationViewForPeriod(
 ): ConversationView | undefined {
   const conv = readConversationLike(credit)
   if (conv === undefined) return undefined
-  const topSummary = summaryFromLike(conv)
-  const byPeriod = conv.byPeriod !== undefined && conv.byPeriod.today !== undefined ? conv.byPeriod : undefined
-
-  const filterSummary = (base: QoderConversationCreditSummary, unattributedSpent: number): QoderConversationCreditSummary => {
-    const rows: QoderConversationStat[] = []
-    let turns = 0
-    let pendingTurns = 0
-    let inputTokens = 0
-    let outputTokens = 0
-    let estimatedCredits = 0
-    for (const row of base.rows) {
-      const turnsDetail = row.turnsDetail.filter(turn => turn.atMs >= fromMs && turn.atMs < toMs)
-      if (turnsDetail.length === 0) continue
-      const rowInput = turnsDetail.reduce((sum, turn) => sum + turn.inputTokens, 0)
-      const rowOutput = turnsDetail.reduce((sum, turn) => sum + turn.outputTokens, 0)
-      const rowPending = turnsDetail.filter(turn => turn.pending === true).length
-      const rowCredits = turnsDetail.reduce((sum, turn) => sum + (turn.pending === true ? 0 : turn.estimatedCredits), 0)
-      rows.push({
-        ...row,
-        firstAtMs: Math.min(...turnsDetail.map(turn => turn.atMs)),
-        lastAtMs: Math.max(...turnsDetail.map(turn => turn.atMs)),
-        turns: turnsDetail.length,
-        inputTokens: rowInput,
-        outputTokens: rowOutput,
-        estimatedCredits: rowCredits,
-        turnsDetail,
-      })
-      turns += turnsDetail.length
-      pendingTurns += rowPending
-      inputTokens += rowInput
-      outputTokens += rowOutput
-      estimatedCredits += rowCredits
-    }
-    rows.sort((a, b) => b.estimatedCredits - a.estimatedCredits || b.lastAtMs - a.lastAtMs)
-    return {
-      estimatedCredits,
-      unattributedSpent,
-      totalMeasuredSpent: estimatedCredits + unattributedSpent,
-      conversations: rows.filter(row => row.sessionId !== UNASSIGNED_SESSION_ID).length,
-      turns,
-      pendingTurns,
-      inputTokens,
-      outputTokens,
-      rows,
-    }
-  }
-
   if (period === 'custom') {
-    const sources: Array<QoderConversationCreditSummary | undefined> = [byPeriod?.['30d'], byPeriod?.['7d'], byPeriod?.today, topSummary]
-    const base = sources.find((source): source is QoderConversationCreditSummary => source !== undefined && source.rows.length > 0)
-      ?? topSummary
-      ?? { estimatedCredits: 0, unattributedSpent: 0, totalMeasuredSpent: 0, conversations: 0, turns: 0, pendingTurns: 0, inputTokens: 0, outputTokens: 0, rows: [] }
-    return { isCustomFiltered: true, summary: filterSummary(base, 0) }
+    if (!Array.isArray(conv.days)) return { isCustomFiltered: true, summary: emptyConversationSummary() }
+    return {
+      isCustomFiltered: true,
+      summary: combineDaySummaries(conv.days.filter(day => day.dayStartMs >= fromMs && day.dayStartMs < toMs)),
+    }
   }
-  if (byPeriod !== undefined) {
-    const selected = period === 'today' ? byPeriod.today : period === '7d' ? byPeriod['7d'] : byPeriod['30d']
-    return { summary: selected, isCustomFiltered: false }
-  }
-  if (topSummary === undefined) return undefined
-  if (period === '7d') return { summary: topSummary, isCustomFiltered: false }
-  return { summary: filterSummary(topSummary, 0), isCustomFiltered: false }
+  const selected = period === 'today' ? conv.byPeriod.today : period === '7d' ? conv.byPeriod['7d'] : conv.byPeriod['30d']
+  return { summary: selected, isCustomFiltered: false }
 }
 
 function formatTokenCount(value: number): string {
@@ -173,7 +168,7 @@ function formatAllocatedCredits(value: number): string {
 }
 
 function conversationTitleOf(row: QoderConversationStat, t: Translate): string {
-  if (row.sessionId === UNASSIGNED_SESSION_ID) return t('creditUsage.convUnassigned')
+  if (row.sessionId === UNASSIGNED_SESSION_KEY) return t('creditUsage.convUnassigned')
   if (row.title !== undefined && row.title.trim() !== '') return row.title
   return row.sessionId.length <= 8 ? row.sessionId : row.sessionId.slice(-8)
 }
@@ -186,8 +181,10 @@ function ConversationTurnRow({ turn, t }: { turn: QoderConversationTurnStat, t: 
       <span className="dsm-qoder-credit-conv-turn-tokens">
         {t('creditUsage.convTokens', { input: formatTokenCount(turn.inputTokens), output: formatTokenCount(turn.outputTokens) })}
       </span>
-      <span className={`dsm-qoder-credit-conv-turn-credits${turn.pending === true ? ' dsm-qoder-credit-conv-pending' : ''}`}>
-        {turn.pending === true ? t('creditUsage.convPending') : formatAllocatedCredits(turn.estimatedCredits)}
+      <span className={`dsm-qoder-credit-conv-turn-credits${turn.pending === true || turn.unmeasured === true ? ' dsm-qoder-credit-conv-pending' : ''}`}>
+        {turn.pending === true
+          ? t('creditUsage.convPending')
+          : turn.unmeasured === true ? t('creditUsage.convUnmeasured') : formatAllocatedCredits(turn.estimatedCredits)}
       </span>
     </li>
   )
@@ -406,7 +403,9 @@ export function CreditUsagePanel({
     }
   }
 
-  const convView = convCredit === undefined ? undefined : conversationViewForPeriod(convCredit, period, fromMs, toMs)
+  const convView = convCredit === undefined || customInvalid
+    ? undefined
+    : conversationViewForPeriod(convCredit, period, fromMs, toMs)
 
   return (
     <section className="dsm-qoder-credit-usage" aria-label={t('creditUsage.title')}>
@@ -579,7 +578,9 @@ export function CreditUsagePanel({
       <div className="dsm-qoder-credit-conv" aria-label={t('creditUsage.convTitle')}>
         <h4 className="dsm-qoder-credit-conv-title">{t('creditUsage.convTitle')}</h4>
         <p className="dsm-qoder-credit-conv-hint">{t('creditUsage.convHint')}</p>
-        {convView === undefined
+        {customInvalid
+          ? <p className="dsm-qoder-credit-conv-empty" role="alert">{t('creditUsage.invalidRange')}</p>
+          : convView === undefined
           ? <p className="dsm-qoder-credit-conv-empty" role="status">{t('creditUsage.convEmpty')}</p>
           : (
               <>
@@ -610,6 +611,9 @@ export function CreditUsagePanel({
                 {convView.summary.pendingTurns > 0
                   ? <p className="dsm-qoder-credit-conv-pending-note">{t('creditUsage.convPendingSummary', { count: convView.summary.pendingTurns })}</p>
                   : null}
+                {convView.summary.unmeasuredTurns > 0
+                  ? <p className="dsm-qoder-credit-conv-pending-note">{t('creditUsage.convUnmeasuredSummary', { count: convView.summary.unmeasuredTurns })}</p>
+                  : null}
                 {convView.isCustomFiltered
                   ? <p className="dsm-qoder-credit-conv-subnote">{t('creditUsage.convCustomNote')}</p>
                   : null}
@@ -618,7 +622,7 @@ export function CreditUsagePanel({
                   : (
                       <div className="dsm-qoder-credit-conv-list">
                         {convView.summary.rows.map((row) => {
-                          const detailTurns = row.turnsDetail.filter(turn => turn.atMs >= (period === 'custom' ? fromMs : Number.NEGATIVE_INFINITY) && (period !== 'custom' || turn.atMs < toMs))
+                          const detailTurns = row.turnsDetail
                           return (
                             <details key={row.sessionId} className="dsm-qoder-credit-conv-row">
                               <summary className="dsm-qoder-credit-conv-row-summary">
@@ -647,6 +651,9 @@ export function CreditUsagePanel({
                                         {detailTurns.map(turn => <ConversationTurnRow key={turn.key} turn={turn} t={t} />)}
                                       </ul>
                                     )}
+                                {row.turns > row.turnsDetail.length
+                                  ? <p className="dsm-qoder-credit-conv-subnote">{t('creditUsage.convTurnsTruncated', { shown: formatTokenCount(row.turnsDetail.length), total: formatTokenCount(row.turns) })}</p>
+                                  : null}
                               </div>
                             </details>
                           )

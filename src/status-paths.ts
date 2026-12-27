@@ -22,7 +22,7 @@
 // 拖进来——但 `promo.ts` 本身就无依赖，只借它的形状，不借它的代码。
 import type { QoderPromotion } from './promo.ts'
 import type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
-import type { QoderConversationCreditSummary } from './conversation-credit.ts'
+import type { QoderConversationCreditDaySummary, QoderConversationCreditSummary } from './conversation-credit.ts'
 
 export type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
 
@@ -1343,6 +1343,8 @@ export interface QoderWebCreditUsage {
       '7d': QoderConversationCreditSummary
       '30d': QoderConversationCreditSummary
     }
+    /** 最近 30 个本地自然日的完整汇总；自定义日期只组合这些日桶，不读截断明细。 */
+    days?: QoderConversationCreditDaySummary[]
   }
 }
 
