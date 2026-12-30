@@ -3,10 +3,11 @@ import {
   MAX_TURNS_DETAIL,
   UNASSIGNED_SESSION_KEY,
   applyConversationBalanceSample,
+  applyCreditStateBalanceSample,
   conversationKeyOf,
   emptyConversationCreditStore,
+  hydrateCreditState,
   hydrateConversationCreditStore,
-  mergeConversationCreditStores,
   normalizeConversationCreditStore,
   recordConversationRequestEvent,
   requestWeightOf,
@@ -17,6 +18,13 @@ import {
   type QoderConversationCreditStore,
   type QoderConversationRequestEvent,
 } from '../src/conversation-credit.ts'
+import {
+  applyCreditLedgerSample,
+  creditLedgerTotalsInRange,
+  emptyCreditLedger,
+  localDayStartMs,
+  type QoderCreditLedger,
+} from '../src/credit-ledger.ts'
 
 const BASE = new Date(2026, 11, 25, 10, 0, 0).getTime()
 const DAY_START = new Date(2026, 11, 25, 0, 0, 0).getTime()
@@ -48,6 +56,28 @@ function settled(id: string, sessionId: string, totalBefore: number, totalAfter:
   store = applyConversationBalanceSample(store, BASE, sampleTotal(totalBefore))
   store = recordConversationRequestEvent(store, ev(BASE + MIN, sessionId, { id, ...overrides }))
   return applyConversationBalanceSample(store, BASE + 2 * MIN, sampleTotal(totalAfter))
+}
+
+function multiDayStore(
+  days: Array<{ dayStartMs: number, sessionId: string, models: Array<[string, number]> }>,
+): QoderConversationCreditStore {
+  let store = emptyConversationCreditStore()
+  let balance = 10_000
+  for (const day of days) {
+    const openAt = day.dayStartMs + 9 * 3_600_000
+    const closeAt = day.dayStartMs + 10 * 3_600_000
+    store = applyConversationBalanceSample(store, openAt, sampleTotal(balance))
+    let offset = 0
+    for (const [modelKey, count] of day.models) {
+      for (let index = 0; index < count; index++) {
+        store = recordConversationRequestEvent(store, ev(openAt + MIN + offset * 1000, day.sessionId, { modelKey }))
+        offset += 1
+      }
+    }
+    balance -= 1
+    store = applyConversationBalanceSample(store, closeAt, sampleTotal(balance))
+  }
+  return store
 }
 
 describe('conversation credit allocation', () => {
@@ -199,6 +229,45 @@ describe('conversation credit allocation', () => {
     expect(summary.rows.every(row => row.estimatedCredits === 0 && row.turnsDetail[0]?.unmeasured === true)).toBe(true)
   })
 
+  it('treats missing or invalid multipliers as unknown null instead of dropping or defaulting them to 1', () => {
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, sampleTotal(100))
+    const missing = ev(BASE + MIN, 'sess-missing') as unknown as Record<string, unknown>
+    delete missing['priceFactor']
+    store = recordConversationRequestEvent(store, missing as unknown as QoderConversationRequestEvent)
+    store = recordConversationRequestEvent(store, ev(BASE + 2 * MIN, 'sess-negative', { priceFactor: -1 }))
+    store = recordConversationRequestEvent(store, ev(BASE + 3 * MIN, 'sess-nan', { priceFactor: Number.NaN }))
+    store = applyConversationBalanceSample(store, BASE + 4 * MIN, sampleTotal(90))
+    const summary = summaryOf(store)
+    expect(summary.turns).toBe(3)
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(3)
+    expect(summary.estimatedCredits).toBe(0)
+    expect(summary.unattributedSpent).toBe(10)
+    expect(summary.rows.every(row => row.turnsDetail[0]?.unmeasured === true && row.turnsDetail[0]?.weight === 0)).toBe(true)
+  })
+
+  it('keeps probe calls at zero weight so spend is allocated only to real calls', () => {
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, sampleTotal(100))
+    store = recordConversationRequestEvent(store, ev(BASE + MIN, 'sess-real', {
+      inputTokens: 1000, outputTokens: 100, priceFactor: 0.5,
+    }))
+    store = recordConversationRequestEvent(store, ev(BASE + 2 * MIN, 'sess-probe', {
+      inputTokens: 5000, outputTokens: 500, priceFactor: 1, probe: true,
+    }))
+    store = applyConversationBalanceSample(store, BASE + 3 * MIN, sampleTotal(90))
+    const summary = summaryOf(store)
+    expect(summary.estimatedCredits).toBe(10)
+    expect(summary.unattributedSpent).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(0)
+    expect(summary.rows.find(row => row.sessionId === 'sess-real')?.estimatedCredits).toBe(10)
+    const probeRow = summary.rows.find(row => row.sessionId === 'sess-probe')!
+    expect(probeRow.estimatedCredits).toBe(0)
+    expect(probeRow.turnsDetail[0]?.unmeasured).toBeUndefined()
+    expect(probeRow.turnsDetail[0]?.weight).toBe(0)
+  })
+
   it('seeds the first post-upgrade request from the existing ledger baseline', () => {
     const ledger = {
       version: 1 as const,
@@ -242,6 +311,122 @@ describe('conversation credit allocation', () => {
     expect(summary.estimatedCredits).toBe(10)
     expect(summary.rows[0]).toMatchObject({ sessionId: 'first', estimatedCredits: 10 })
     expect(summary.pendingTurns).toBe(0)
+  })
+
+  it('does not allocate a mixed expiry drop as spend when the ledger classifies it as unknown', () => {
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, new Map([[
+      'acct-a', { total: 1000, expiringSoon: 100, nearestExpiryMs: BASE + 5 * MIN },
+    ]]))
+    store = recordConversationRequestEvent(store, ev(BASE + 2 * MIN, 'mixed-expiry'))
+    store = applyConversationBalanceSample(store, BASE + 5 * MIN, new Map([['acct-a', { total: 800, expiringSoon: 0 }]]))
+    const summary = summaryOf(store)
+    expect(summary.estimatedCredits).toBe(0)
+    expect(summary.unattributedSpent).toBe(0)
+    expect(summary.totalMeasuredSpent).toBe(0)
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(1)
+    expect(summary.rows[0]?.turnsDetail[0]?.unmeasured).toBe(true)
+  })
+
+  it('uses the same default max-gap threshold as the credit ledger', () => {
+    const sample = (total: number, atMs: number) => ({
+      atMs,
+      attemptedAccountIds: ['acct-a'],
+      readings: new Map([['acct-a', { total, expiringSoon: 0 }]]),
+    })
+    let ledger = applyCreditLedgerSample(emptyCreditLedger(), sample(1000, BASE))
+    ledger = applyCreditLedgerSample(ledger, sample(990, BASE + 90 * MIN))
+    expect(ledger.buckets.reduce((sum, bucket) => sum + bucket.spent, 0)).toBe(10)
+
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, sampleTotal(1000))
+    store = recordConversationRequestEvent(store, ev(BASE + MIN, 'within-default-gap'))
+    store = applyConversationBalanceSample(store, BASE + 90 * MIN, sampleTotal(990))
+    const summary = summaryOf(store)
+    expect(summary.estimatedCredits).toBe(10)
+    expect(summary.unmeasuredTurns).toBe(0)
+    expect(summary.pendingTurns).toBe(0)
+  })
+
+  it('does not allocate across a gap that exceeds the sample maxGapMs shared with the ledger', () => {
+    const sampleWithMaxGap = applyConversationBalanceSample as unknown as (
+      store: QoderConversationCreditStore,
+      atMs: number,
+      readings: Map<string, { total: number }>,
+      attemptedAccountIds?: readonly string[],
+      maxGapMs?: number,
+    ) => QoderConversationCreditStore
+    let store = emptyConversationCreditStore()
+    store = sampleWithMaxGap(store, BASE, sampleTotal(1000), [], 15 * MIN)
+    store = recordConversationRequestEvent(store, ev(BASE + MIN, 'gap-too-long'))
+    store = sampleWithMaxGap(store, BASE + 30 * MIN, sampleTotal(990), [], 15 * MIN)
+    const summary = summaryOf(store)
+    expect(summary.estimatedCredits).toBe(0)
+    expect(summary.unattributedSpent).toBe(0)
+    expect(summary.totalMeasuredSpent).toBe(0)
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(1)
+  })
+
+  it('keeps conversation measured spend equal to ledger-confirmed spend across every balance-change kind', () => {
+    const dayStart = localDayStartMs(BASE)
+    const dayEnd = localDayStartMs(BASE + 86_400_000)
+    let state = { ledger: emptyCreditLedger(), conversation: emptyConversationCreditStore() }
+    const sampleWith = (
+      atMs: number,
+      total: number,
+      extra: { expiringSoon?: number, nearestExpiryMs?: number } = {},
+    ) => ({
+      atMs,
+      attemptedAccountIds: ['acct-a'],
+      readings: new Map([['acct-a', {
+        total,
+        expiringSoon: extra.expiringSoon ?? 0,
+        ...(extra.nearestExpiryMs === undefined ? {} : { nearestExpiryMs: extra.nearestExpiryMs }),
+      }]]),
+      maxGapMs: 60 * MIN,
+    })
+    const check = (): ReturnType<typeof summarizeConversationCredits> => {
+      const ledgerSpent = creditLedgerTotalsInRange(state.ledger, dayStart, dayEnd).total.spent
+      const summary = summaryOf(state.conversation, dayStart, dayEnd)
+      expect(summary.totalMeasuredSpent).toBeCloseTo(ledgerSpent, 9)
+      expect(summary.totalMeasuredSpent).toBeCloseTo(summary.estimatedCredits + summary.unattributedSpent, 9)
+      return summary
+    }
+    const apply = (atMs: number, total: number, extra?: { expiringSoon?: number, nearestExpiryMs?: number }) => {
+      state = applyCreditStateBalanceSample(state, sampleWith(atMs, total, extra))
+      return check()
+    }
+    const add = (atMs: number, sessionId: string) => {
+      state = { ...state, conversation: recordConversationRequestEvent(state.conversation, ev(atMs, sessionId)) }
+    }
+
+    apply(BASE, 1000)
+    add(BASE + MIN, 'spend-session')
+    let summary = apply(BASE + 5 * MIN, 900)
+    expect(summary.estimatedCredits).toBeCloseTo(100, 9)
+
+    add(BASE + 6 * MIN, 'grant-session')
+    apply(BASE + 7 * MIN, 950)
+    add(BASE + 8 * MIN, 'free-session')
+    apply(BASE + 9 * MIN, 950)
+    apply(BASE + 10 * MIN, 950, { expiringSoon: 200, nearestExpiryMs: BASE + 15 * MIN })
+    add(BASE + 11 * MIN, 'expired-session')
+    apply(BASE + 15 * MIN, 850, { expiringSoon: 0 })
+    apply(BASE + 16 * MIN, 850, { expiringSoon: 50, nearestExpiryMs: BASE + 20 * MIN })
+    add(BASE + 17 * MIN, 'mixed-session')
+    apply(BASE + 20 * MIN, 750, { expiringSoon: 0 })
+    add(BASE + 21 * MIN, 'gap-session')
+    apply(BASE + 90 * MIN, 700)
+    add(BASE + 91 * MIN, 'after-gap')
+    summary = apply(BASE + 92 * MIN, 690)
+
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.estimatedCredits).toBeCloseTo(110, 9)
+    expect(summary.unattributedSpent).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(4)
+    expect(summary.turns).toBe(7)
   })
 
   it('keeps cached-token weighting and distinct concurrent event ids', () => {
@@ -297,7 +482,113 @@ describe('conversation credit allocation', () => {
   })
 })
 
-describe('conversation credit persistence and merge', () => {
+describe('conversation period model selection', () => {
+  // 前一条 DST 用例会改过进程时区；范围必须按运行时区现算，别用模块加载时的常量。
+  const localMidnight = (day: number): number => new Date(2026, 11, day, 0, 0, 0).getTime()
+
+  it('exposes complete model counts and picks the range-wide primary model across days', () => {
+    const day1 = localMidnight(25)
+    const day2 = localMidnight(26)
+    const day3 = localMidnight(27)
+    const store = multiDayStore([
+      { dayStartMs: day1, sessionId: 'sess-mix', models: [['model-a', 6], ['model-b', 4]] },
+      { dayStartMs: day2, sessionId: 'sess-mix', models: [['model-b', 5]] },
+    ])
+
+    const full = summarizeConversationCredits(store, day1, day3)
+    const row = full.rows.find(entry => entry.sessionId === 'sess-mix')!
+    expect(row.turns).toBe(15)
+    expect(row.modelCounts).toEqual({ 'model-a': 6, 'model-b': 9 })
+    expect(row.primaryModelKey).toBe('model-b')
+
+    const firstDay = summarizeConversationCredits(store, day1, day2)
+    expect(firstDay.rows[0]).toMatchObject({
+      turns: 10,
+      primaryModelKey: 'model-a',
+      modelCounts: { 'model-a': 6, 'model-b': 4 },
+    })
+
+    const days = summarizeConversationCreditDays(store, day1, day3)
+    expect(days).toHaveLength(2)
+    expect(days.map(day => day.rows[0]?.primaryModelKey)).toEqual(['model-a', 'model-b'])
+    expect(days.map(day => day.rows[0]?.modelCounts)).toEqual([
+      { 'model-a': 6, 'model-b': 4 },
+      { 'model-b': 5 },
+    ])
+  })
+
+  it('breaks model-count ties by traversal order so daily and range summaries stay deterministic', () => {
+    const day1 = localMidnight(25)
+    const day2 = localMidnight(26)
+    const day3 = localMidnight(27)
+    const store = multiDayStore([
+      { dayStartMs: day1, sessionId: 'sess-tie', models: [['model-b', 1], ['model-a', 3]] },
+      { dayStartMs: day2, sessionId: 'sess-tie', models: [['model-b', 3], ['model-a', 1]] },
+    ])
+    const full = summarizeConversationCredits(store, day1, day3)
+    const row = full.rows[0]!
+    expect(row.modelCounts).toEqual({ 'model-b': 4, 'model-a': 4 })
+    expect(row.primaryModelKey).toBe('model-b')
+  })
+
+  it('returns empty model counts and no primary model when a session has no model calls', () => {
+    const day1 = localMidnight(25)
+    const day2 = localMidnight(26)
+    const store: QoderConversationCreditStore = {
+      version: 2,
+      accounts: {},
+      buckets: [],
+      unattributed: [],
+      aggregates: [{
+        dayStartMs: day1,
+        sessionId: 'sess-empty',
+        accountIds: ['acct-a'],
+        firstAtMs: day1 + 1,
+        lastAtMs: day1 + 1,
+        turns: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedTokens: 0,
+        estimatedCredits: 0,
+        unmeasuredTurns: 0,
+        models: {},
+        eventIds: [],
+        recentTurns: [],
+      }],
+    }
+    const summary = summarizeConversationCredits(store, day1, day2)
+    expect(summary.rows[0]).toMatchObject({
+      sessionId: 'sess-empty',
+      modelCounts: {},
+      primaryModelKey: '',
+    })
+  })
+
+  it('keeps complete model counts and primary selection when detail is capped at 50', () => {
+    const day1 = localDayStartMs(BASE)
+    const day2 = localDayStartMs(BASE + 86_400_000)
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, sampleTotal(1000))
+    let offset = 0
+    for (let i = 0; i < MAX_TURNS_DETAIL + 1; i++) {
+      store = recordConversationRequestEvent(store, ev(BASE + MIN + offset++ * 1000, 'sess-cap', { modelKey: 'model-b' }))
+    }
+    for (let i = 0; i < MAX_TURNS_DETAIL; i++) {
+      store = recordConversationRequestEvent(store, ev(BASE + MIN + offset++ * 1000, 'sess-cap', { modelKey: 'model-a' }))
+    }
+    store = applyConversationBalanceSample(store, BASE + 5 * MIN, sampleTotal(899))
+
+    const summary = summarizeConversationCredits(store, day1, day2)
+    const row = summary.rows[0]!
+    expect(row.turns).toBe(101)
+    expect(row.turnsDetail).toHaveLength(MAX_TURNS_DETAIL)
+    expect(row.turnsDetail.every(turn => turn.modelKey === 'model-a')).toBe(true)
+    expect(row.modelCounts).toEqual({ 'model-b': 51, 'model-a': 50 })
+    expect(row.primaryModelKey).toBe('model-b')
+  })
+})
+
+describe('conversation credit persistence', () => {
   it('round-trips v2, validates malformed stores and migrates v1 without losing calls', () => {
     expect(normalizeConversationCreditStore(null)).toBeUndefined()
     expect(normalizeConversationCreditStore({ version: 99, accounts: {}, buckets: [] })).toBeUndefined()
@@ -365,35 +656,6 @@ describe('conversation credit persistence and merge', () => {
     expect(normalizeConversationCreditStore(raw)?.aggregates[0]?.recentTurns).toHaveLength(61)
   })
 
-  it('merges disjoint snapshots additively and replaying the same snapshot is idempotent', () => {
-    const left = settled('left-1', 'same-session', 100, 90)
-    const right = settled('right-2', 'same-session', 200, 190)
-    const merged = mergeConversationCreditStores(left, right)
-    const summary = summaryOf(merged)
-    expect(summary.turns).toBe(2)
-    expect(summary.estimatedCredits).toBeCloseTo(20, 6)
-    expect(summary.pendingTurns).toBe(0)
-    expect(merged.aggregates[0]?.eventIds.sort()).toEqual(['left-1', 'right-2'])
-    expect(summaryOf(mergeConversationCreditStores(left, left)).estimatedCredits).toBeCloseTo(10, 6)
-    expect(summaryOf(mergeConversationCreditStores(merged, left)).estimatedCredits).toBeCloseTo(20, 6)
-
-    let first = applyConversationBalanceSample(emptyConversationCreditStore(), BASE, sampleTotal(100))
-    first = applyConversationBalanceSample(first, BASE + MIN, sampleTotal(90))
-    let second = emptyConversationCreditStore()
-    second = applyConversationBalanceSample(second, BASE + 2 * MIN, sampleTotal(90))
-    second = applyConversationBalanceSample(second, BASE + 3 * MIN, sampleTotal(85))
-    expect(summaryOf(mergeConversationCreditStores(first, second)).unattributedSpent).toBe(15)
-  })
-
-  it('rejects divergent aggregates with a partial id overlap instead of silently dropping one side', () => {
-    const left = settled('shared-id', 'same', 100, 90)
-    left.aggregates[0]!.eventIds.push('only-left')
-    left.aggregates[0]!.turns += 1
-    const right = JSON.parse(JSON.stringify(left)) as QoderConversationCreditStore
-    right.aggregates[0]!.eventIds = ['shared-id', 'only-right']
-    expect(() => mergeConversationCreditStores(left, right)).toThrow(/partial id overlap/)
-  })
-
   it('seeds v1 migration with distinct ids even for otherwise identical events', () => {
     const event = { atMs: BASE + 10, accountId: 'a', modelKey: 'm', inputTokens: 1, outputTokens: 1, priceFactor: 1 }
     const migrated = normalizeConversationCreditStore({
@@ -404,5 +666,149 @@ describe('conversation credit persistence and merge', () => {
     })
     expect(migrated?.buckets).toHaveLength(2)
     expect(migrated?.buckets[0]?.events[0]?.id).not.toBe(migrated?.buckets[1]?.events[0]?.id)
+  })
+
+  it('settles legacy pending events before a newer ledger baseline as unmeasured after a mismatched snapshot restart', () => {
+    // 磁盘上总账已经到了 t2（余额 100 -> 90，spent=10），对话账本仍是崩溃前的
+    // t1 快照（基线 100，带一个 t1 之后、t2 之前的待结算请求）。
+    const persistedLedger: QoderCreditLedger = {
+      version: 1,
+      startedAtMs: BASE,
+      lastAttemptAtMs: BASE + 2 * MIN,
+      lastSuccessAtMs: BASE + 2 * MIN,
+      accounts: {
+        'acct-a': {
+          baseline: { atMs: BASE + 2 * MIN, total: 90, expiringSoon: 0 },
+          lastAttemptAtMs: BASE + 2 * MIN,
+          lastSuccessAtMs: BASE + 2 * MIN,
+        },
+      },
+      buckets: [{
+        dayStartMs: DAY_START, accountId: 'acct-a', spent: 10, granted: 0, expired: 0, unknown: 0, samples: 2,
+      }],
+    }
+    let old = emptyConversationCreditStore()
+    old = applyConversationBalanceSample(old, BASE, sampleTotal(100))
+    old = recordConversationRequestEvent(old, ev(BASE + MIN, 'before-crash'))
+
+    const replayed = hydrateConversationCreditStore(JSON.parse(JSON.stringify(old)), persistedLedger, [])
+    let summary = summaryOf(replayed)
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(1)
+    expect(summary.estimatedCredits).toBe(0)
+    expect(summary.unattributedSpent).toBe(0)
+    expect(summary.totalMeasuredSpent).toBe(0)
+
+    // 升后的基线不会再回头配对；连续两次成功样本也不得让旧事件永远 pending。
+    let after = applyConversationBalanceSample(replayed, BASE + 4 * MIN, sampleTotal(80))
+    after = applyConversationBalanceSample(after, BASE + 6 * MIN, sampleTotal(70))
+    summary = summaryOf(after)
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(1)
+    expect(summary.estimatedCredits).toBe(0)
+    expect(summary.unattributedSpent).toBe(20)
+    expect(summary.totalMeasuredSpent).toBe(20)
+  })
+
+  it('heals orphaned pending events even when the stored conversation baseline has already been advanced', () => {
+    const persistedLedger: QoderCreditLedger = {
+      version: 1,
+      accounts: {
+        'acct-a': {
+          baseline: { atMs: BASE + 2 * MIN, total: 90, expiringSoon: 0 },
+          lastAttemptAtMs: BASE + 2 * MIN,
+          lastSuccessAtMs: BASE + 2 * MIN,
+        },
+      },
+      buckets: [],
+    }
+    let corrupted = emptyConversationCreditStore()
+    corrupted = applyConversationBalanceSample(corrupted, BASE, sampleTotal(100))
+    corrupted = recordConversationRequestEvent(corrupted, ev(BASE + MIN, 'orphaned'))
+    // 旧版本恢复时把对话基线推进到 t2，却把 t1 之后的事件留在待结算里。
+    corrupted = seedConversationCreditFromLedger(corrupted, persistedLedger)
+    expect(summaryOf(corrupted).pendingTurns).toBe(1)
+
+    const healed = hydrateConversationCreditStore(corrupted, persistedLedger, [])
+    const summary = summaryOf(healed)
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.unmeasuredTurns).toBe(1)
+    expect(summary.estimatedCredits).toBe(0)
+    expect(summary.totalMeasuredSpent).toBe(0)
+    expect(summary.rows[0]?.turnsDetail[0]?.unmeasured).toBe(true)
+  })
+
+  it('keeps pending events at or after the persisted baseline so the next sample can still allocate them', () => {
+    const persistedLedger: QoderCreditLedger = {
+      version: 1,
+      accounts: {
+        'acct-a': {
+          baseline: { atMs: BASE + 2 * MIN, total: 90, expiringSoon: 0 },
+          lastAttemptAtMs: BASE + 2 * MIN,
+          lastSuccessAtMs: BASE + 2 * MIN,
+        },
+      },
+      buckets: [],
+    }
+    let old = emptyConversationCreditStore()
+    old = applyConversationBalanceSample(old, BASE, sampleTotal(100))
+    old = recordConversationRequestEvent(old, ev(BASE + MIN, 'before-baseline'))
+    old = recordConversationRequestEvent(old, ev(BASE + 3 * MIN, 'after-baseline'))
+
+    const replayed = hydrateConversationCreditStore(old, persistedLedger, [])
+    expect(summaryOf(replayed)).toMatchObject({ pendingTurns: 1, unmeasuredTurns: 1, estimatedCredits: 0 })
+    const settled = applyConversationBalanceSample(replayed, BASE + 5 * MIN, sampleTotal(80))
+    const summary = summaryOf(settled)
+    expect(summary.pendingTurns).toBe(0)
+    expect(summary.estimatedCredits).toBe(10)
+    expect(summary.rows.find(row => row.sessionId === 'after-baseline')?.estimatedCredits).toBe(10)
+    expect(summary.rows.find(row => row.sessionId === 'before-baseline')).toMatchObject({ estimatedCredits: 0 })
+  })
+
+  it('replays queued startup operations against the persisted ledger in original order without duplication or loss', () => {
+    const persisted: QoderCreditLedger = {
+      version: 1,
+      startedAtMs: BASE,
+      lastAttemptAtMs: BASE,
+      lastSuccessAtMs: BASE,
+      accounts: {
+        'acct-a': {
+          baseline: { atMs: BASE, total: 100, expiringSoon: 0 },
+          lastAttemptAtMs: BASE,
+          lastSuccessAtMs: BASE,
+        },
+      },
+      buckets: [],
+    }
+    const sampleOp = (atMs: number, total: number) => ({
+      atMs,
+      attemptedAccountIds: ['acct-a'],
+      readings: new Map([['acct-a', { total, expiringSoon: 0 }]]),
+    })
+    const failedOp = (atMs: number) => ({
+      atMs,
+      attemptedAccountIds: ['acct-a'],
+      readings: new Map<string, { total: number, expiringSoon: number }>(),
+    })
+    const { ledger, conversation } = hydrateCreditState(persisted, undefined, [
+      state => applyCreditStateBalanceSample(state, sampleOp(BASE + MIN, 90)),
+      state => applyCreditStateBalanceSample(state, failedOp(BASE + 2 * MIN)),
+      state => applyCreditStateBalanceSample(state, sampleOp(BASE + 3 * MIN, 80)),
+      state => applyCreditStateBalanceSample(state, sampleOp(BASE + 2 * MIN, 95)),
+      state => applyCreditStateBalanceSample(state, sampleOp(BASE + 4 * MIN, 75)),
+    ])
+    // 前一条 DST 用例会改过进程时区；范围按当前运行时区现算，别用模块加载时的常量。
+    const dayStart = localDayStartMs(BASE)
+    const dayEnd = localDayStartMs(BASE + 86_400_000)
+    expect(ledger.startedAtMs).toBe(BASE)
+    expect(creditLedgerTotalsInRange(ledger, dayStart, dayEnd).total.spent).toBe(25)
+    expect(ledger.buckets.reduce((sum, bucket) => sum + bucket.samples, 0)).toBe(3)
+    expect(ledger.accounts['acct-a']?.baseline).toMatchObject({ atMs: BASE + 4 * MIN, total: 75 })
+    const summary = summaryOf(conversation, dayStart, dayEnd)
+    expect(summary.totalMeasuredSpent).toBe(25)
+    expect(summary.unattributedSpent).toBe(25)
+    expect(summary.estimatedCredits).toBe(0)
+    expect(summary.pendingTurns).toBe(0)
+    expect(conversation.accounts['acct-a']).toMatchObject({ lastBalanceAtMs: BASE + 4 * MIN, lastBalanceTotal: 75 })
   })
 })

@@ -11,7 +11,9 @@
  *    与 `credit-ledger.ts` 的 `spent` 同一口径）。
  * 2. **归属权重**：落在窗口内完成的模型请求，按
  *    `(非缓存输入 + 输出 + 0.1 × 缓存命中输入) × 模型参考倍率` 算相对权重；
- *    每个请求归属积分 = `真实扣减 × (该请求权重 / 窗口总权重)`。
+ *    每个请求归属积分 = `真实扣减 × (该请求权重 / 窗口总权重)`。倍率由宿主按
+ *    「明确免费固定 0；付费用原始精度基准倍率（活动折扣不舍入）；未知为 null」
+ *    给出，这里不默认成 1，也不复用展示层的两位小数舍入。
  *
  * 每个成功余额读数都会关闭上一窗口：没有扣减的免费调用记 0 分并保留次数/token；
  * 到期、长缺口、余额上升或倍率未知时，调用记 `unmeasured`（未计量），不冒充免费，
@@ -23,11 +25,22 @@
  * @module dsh-connect-qoder/conversation-credit
  */
 
-import { localDayStartMs, type QoderCreditLedger } from './credit-ledger.ts'
+import {
+  DEFAULT_MAX_GAP_MS,
+  applyCreditLedgerSample,
+  classifyCreditBalanceChange,
+  emptyCreditLedger,
+  localDayStartMs,
+  type QoderCreditLedger,
+  type QoderCreditLedgerSample,
+} from './credit-ledger.ts'
 
 const DAY_MS = 86_400_000
-/** 单次配对窗口最长 1 小时（更长的间隔无法判断哪些请求对应这段扣费）。 */
-export const MAX_PAIR_GAP_MS = 60 * 60_000
+/**
+ * 单次配对窗口上限与总账的默认 `maxGapMs` 保持一致；调用方（index）还会传入
+ * 当次采样实际使用的动态阈值，确保同一个样本在两本账上不会一边算消费一边算缺口。
+ */
+export const MAX_PAIR_GAP_MS = DEFAULT_MAX_GAP_MS
 /** 缓存命中 token 在分摊权重上按 1/10 折算（只影响相对比例，不产生金额）。 */
 const CACHE_READ_WEIGHT = 0.1
 /** 返回给面板的最近调用条数。它只是展示上限，绝不用于计算周期合计。 */
@@ -55,8 +68,10 @@ export interface QoderConversationRequestEvent {
   outputTokens: number
   cachedTokens?: number | undefined
   /**
-   * 生效的模型积分参考倍率（活动折扣后）。`null` 表示该请求找不到可靠倍率：
-   * 不默认成 1 倍，对应扣费窗口不向对话分摊。
+   * 对话统计权重倍率（不是上游真实扣费）：明确免费（`isFree`）为 0；付费模型取
+   * 可信原始基准倍率的原始精度（不采用展示两位小数舍入），活动此刻生效且折扣可信
+   * 时乘未舍入的 discountFactor。`null` 表示找不到可靠倍率：绝不默认成 1 倍，
+   * 对应扣费窗口记未计量/未归属，不向对话分摊。
    */
   priceFactor: number | null
   /** 插件内部探针/模型测试（不参与积分权重分摊）。 */
@@ -91,7 +106,15 @@ export interface QoderConversationStat {
   cachedTokens: number
   estimatedCredits: number
   accountIds: string[]
+  /** 主模型：按 `modelCounts` 在整个选中范围内的完整调用计数选最大；同票取遍历顺序首个。 */
   primaryModelKey: string
+  /**
+   * 选中范围内的完整模型调用次数（含未计量与待结算调用，不受 turnsDetail 的
+   * 50 条展示上限影响），按「日升序、同日聚合先于待结算事件」的遍历顺序累积。
+   * 客户端自定义周期必须合并这份计数后再选主模型，不能从截断明细推断；旧宿主
+   * 可能缺席该字段，客户端需降级。
+   */
+  modelCounts?: Record<string, number>
   /** 最近调用明细（新→旧，最多 50 条）；不是周期合计的数据源。 */
   turnsDetail: QoderConversationTurnStat[]
 }
@@ -218,6 +241,27 @@ function retentionCutoffMs(atMs: number): number {
 
 type RawRecord = Record<string, unknown>
 
+const ACCOUNT_LEDGER_KEYS = [
+  'lastBalanceAtMs',
+  'lastBalanceTotal',
+  'lastExpiringSoon',
+  'lastNearestExpiryMs',
+  'lastAttemptAtMs',
+] as const
+
+/**
+ * 替换账号账本已知字段时保留未知扩展字段。成功读数会清掉旧到期字段，
+ * 但未来版本写入的扩展字段必须原样跟随，不能在正常采样中被抹掉。
+ */
+function withAccountLedgerFields(
+  prior: QoderConversationAccountLedger,
+  known: QoderConversationAccountLedger,
+): QoderConversationAccountLedger {
+  const out: RawRecord = { ...(prior as unknown as RawRecord) }
+  for (const key of ACCOUNT_LEDGER_KEYS) delete out[key]
+  return { ...out, ...known } as unknown as QoderConversationAccountLedger
+}
+
 /** 校验一个已落盘事件；v1 没有稳定 id，按位置补一个持久的迁移 id。 */
 function cleanEvent(raw: unknown, strict: boolean, version: 1 | 2, fallbackId: string): QoderConversationRequestEvent | undefined {
   if (!isRecord(raw)) return undefined
@@ -236,10 +280,19 @@ function cleanEvent(raw: unknown, strict: boolean, version: 1 | 2, fallbackId: s
     if (strict) return undefined
   }
   const price = raw['priceFactor']
-  const priceOk = version === 1
-    ? isNonNegativeFinite(price)
-    : price === null || isNonNegativeFinite(price)
-  if (!priceOk) return undefined
+  let normalizedPrice: number | null
+  if (price === null || price === undefined) {
+    // v2 的新写入恒显式写 null；缺席只来自旧/损坏数据，按未知处理，绝不默认 1。
+    if (strict && version === 2) return undefined
+    normalizedPrice = null
+  } else if (isNonNegativeFinite(price)) {
+    normalizedPrice = price
+  } else {
+    // 负数 / NaN / Infinity 等非法值：宽松读取与实时事件归一为未知 null；
+    // 严格写前校验仍拒绝损坏的 v2 存档，不把坏值悄悄洗白后写回。
+    if (strict && version === 2) return undefined
+    normalizedPrice = null
+  }
   const rawCached = raw['cachedTokens']
   let cached: number | undefined
   if (rawCached !== undefined) {
@@ -260,7 +313,7 @@ function cleanEvent(raw: unknown, strict: boolean, version: 1 | 2, fallbackId: s
     modelKey,
     inputTokens,
     outputTokens,
-    priceFactor: price as number | null,
+    priceFactor: normalizedPrice,
   }
   if (cached === undefined) delete out['cachedTokens']
   else out['cachedTokens'] = cached
@@ -478,104 +531,6 @@ export function validateConversationCreditStoreForWrite(raw: unknown): QoderConv
   return parseConversationCreditStore(raw, true)
 }
 
-function mergedAccountLedger(
-  a: QoderConversationAccountLedger,
-  b: QoderConversationAccountLedger,
-): QoderConversationAccountLedger {
-  const base = (b.lastBalanceAtMs ?? 0) >= (a.lastBalanceAtMs ?? 0) ? b : a
-  const lastAttemptAtMs = Math.max(a.lastAttemptAtMs ?? 0, b.lastAttemptAtMs ?? 0)
-  return {
-    ...base,
-    ...(lastAttemptAtMs === 0 ? {} : { lastAttemptAtMs }),
-  }
-}
-
-function combinedAggregate(
-  left: QoderConversationBucketAggregate,
-  right: QoderConversationBucketAggregate,
-): QoderConversationBucketAggregate {
-  const rightIds = new Set(right.eventIds)
-  const overlap = left.eventIds.filter(id => rightIds.has(id)).length
-  if (overlap === left.eventIds.length && left.eventIds.length <= right.eventIds.length) return right
-  if (overlap === right.eventIds.length && right.eventIds.length <= left.eventIds.length) return left
-  if (overlap > 0) throw new Error('cannot merge diverging conversation credit aggregates with a partial id overlap')
-  const models = { ...left.models }
-  for (const [key, count] of Object.entries(right.models)) models[key] = (models[key] ?? 0) + count
-  const recent = [...left.recentTurns, ...right.recentTurns]
-    .sort((a, b) => b.atMs - a.atMs || a.key.localeCompare(b.key))
-    .slice(0, MAX_TURNS_DETAIL)
-  return {
-    ...left,
-    accountIds: [...new Set([...left.accountIds, ...right.accountIds])],
-    firstAtMs: Math.min(left.firstAtMs, right.firstAtMs),
-    lastAtMs: Math.max(left.lastAtMs, right.lastAtMs),
-    turns: left.turns + right.turns,
-    inputTokens: left.inputTokens + right.inputTokens,
-    outputTokens: left.outputTokens + right.outputTokens,
-    cachedTokens: left.cachedTokens + right.cachedTokens,
-    estimatedCredits: left.estimatedCredits + right.estimatedCredits,
-    unmeasuredTurns: left.unmeasuredTurns + right.unmeasuredTurns,
-    models,
-    eventIds: [...left.eventIds, ...right.eventIds],
-    recentTurns: recent,
-  }
-}
-
-/**
- * 合并两个来自同一宿主的快照：待结算事件与已结算聚合都按稳定 id 合并，
- * 互不重叠的增量相加，重复快照幂等；部分重叠的分叉无法无损相加，直接报错，
- * 不再静默取较大值丢掉一边。
- */
-export function mergeConversationCreditStores(
-  disk: QoderConversationCreditStore,
-  memory: QoderConversationCreditStore,
-): QoderConversationCreditStore {
-  const accounts: Record<string, QoderConversationAccountLedger> = { ...disk.accounts }
-  for (const [id, entry] of Object.entries(memory.accounts)) {
-    const prior = accounts[id]
-    accounts[id] = prior === undefined ? entry : mergedAccountLedger(prior, entry)
-  }
-  const eventById = new Map<string, QoderConversationRequestEvent>()
-  for (const bucket of [...disk.buckets, ...memory.buckets]) {
-    for (const event of bucket.events) {
-      if (!eventById.has(event.id)) eventById.set(event.id, event)
-    }
-  }
-  const byDay = new Map<number, QoderConversationRequestEvent[]>()
-  for (const event of eventById.values()) {
-    const day = localDayStartMs(event.atMs)
-    const events = byDay.get(day) ?? []
-    events.push(event)
-    byDay.set(day, events)
-  }
-  const buckets = [...byDay.entries()].sort((a, b) => a[0] - b[0]).map(([dayStartMs, events]) => ({
-    dayStartMs,
-    events: events.sort((a, b) => a.atMs - b.atMs || a.id.localeCompare(b.id)),
-  }))
-
-  const aggMap = new Map<string, QoderConversationBucketAggregate>()
-  for (const agg of [...disk.aggregates, ...memory.aggregates]) {
-    const key = `${agg.dayStartMs}|${agg.sessionId}`
-    const prior = aggMap.get(key)
-    aggMap.set(key, prior === undefined ? agg : combinedAggregate(prior, agg))
-  }
-
-  const unattributedById = new Map<string, QoderUnattributedEntry>()
-  for (const item of [...disk.unattributed, ...memory.unattributed]) {
-    const prior = unattributedById.get(item.id)
-    if (prior === undefined || item.spent > prior.spent) unattributedById.set(item.id, item)
-  }
-  const startedAtCandidates = [disk.startedAtMs, memory.startedAtMs].filter((v): v is number => v !== undefined)
-  return {
-    version: STORE_VERSION,
-    ...(startedAtCandidates.length === 0 ? {} : { startedAtMs: Math.min(...startedAtCandidates) }),
-    accounts,
-    buckets,
-    aggregates: [...aggMap.values()].sort((a, b) => a.dayStartMs - b.dayStartMs || a.sessionId.localeCompare(b.sessionId)),
-    unattributed: [...unattributedById.values()].sort((a, b) => a.dayStartMs - b.dayStartMs || a.id.localeCompare(b.id)),
-  }
-}
-
 /**
  * 升级时用已有积分总账的真实余额基线补上对话账本的起点。
  * 只用同一账号且更新的读数，不猜测未知账号或未来读数。
@@ -619,9 +574,64 @@ export function hydrateConversationCreditStore(
   persistedLedger: QoderCreditLedger | undefined,
   operations: readonly QoderConversationCreditOperation[],
 ): QoderConversationCreditStore {
-  let next = seedConversationCreditFromLedger(stored ?? emptyConversationCreditStore(), persistedLedger)
+  // 先用磁盘基线起步（含从总账补基线），再把基线之前的遗留待结算事件收口。
+  // 旧版本「只有对话写盘、总账写盘先落地」的崩溃快照会让这些事件永远落在
+  // 配对窗口之外；没有余额证据时只能记为 unmeasured，不能伪造消费。
+  const seeded = seedConversationCreditFromLedger(stored ?? emptyConversationCreditStore(), persistedLedger)
+  let next = settleOrphanedPendingEvents(seeded)
   for (const operation of operations) next = operation(next)
   return next
+}
+
+/** 一次余额采样之后两本账的完整状态。 */
+export interface QoderCreditState {
+  ledger: QoderCreditLedger
+  conversation: QoderConversationCreditStore
+}
+
+/** 两本账一起推进的原子操作：启动恢复前排队，恢复后按原始顺序应用。 */
+export type QoderCreditStateOperation = (state: QoderCreditState) => QoderCreditState
+
+/**
+ * 用同一份采样同时推进总账与对话账本。两边共享
+ * {@link classifyCreditBalanceChange} 的同一个分类、同一个 `maxGapMs` 与同一套
+ * 到期容差，因此不会出现「总账记 unknown/gap、对话却拿去分摊」的漂移。
+ */
+export function applyCreditStateBalanceSample(
+  state: QoderCreditState,
+  sample: QoderCreditLedgerSample,
+): QoderCreditState {
+  return {
+    ledger: applyCreditLedgerSample(state.ledger, sample),
+    conversation: applyConversationBalanceSample(
+      state.conversation,
+      sample.atMs,
+      sample.readings,
+      sample.attemptedAccountIds,
+      sample.maxGapMs,
+    ),
+  }
+}
+
+/**
+ * 恢复两本账的启动状态：先以**磁盘上的持久化账本**初始化（对话账本同时完成
+ * 旧快照遗留事件收口），再按原始到达顺序回放磁盘读完成前排队的操作。
+ *
+ * 不能用 `mergeCreditLedgers` 合并「空账本上先算出的内存结果」：那样内存基线
+ * 已推进到最新读数，磁盘基线到该读数之间的差额（如 100 -> 90 的 10）会永久
+ * 丢失。这里内存样本必须对着持久基线重放，才会被正确分类。
+ */
+export function hydrateCreditState(
+  storedLedger: QoderCreditLedger | undefined,
+  storedConversation: QoderConversationCreditStore | undefined,
+  operations: readonly QoderCreditStateOperation[],
+): QoderCreditState {
+  let state: QoderCreditState = {
+    ledger: storedLedger ?? emptyCreditLedger(),
+    conversation: hydrateConversationCreditStore(storedConversation, storedLedger, []),
+  }
+  for (const operation of operations) state = operation(state)
+  return state
 }
 
 /** 记录一次完成的模型请求（按稳定 id 幂等，返回新对象）。 */
@@ -711,6 +721,71 @@ function turnForEvent(
   }
 }
 
+function emptyAggregateForEvent(event: QoderConversationRequestEvent): QoderConversationBucketAggregate {
+  return {
+    dayStartMs: localDayStartMs(event.atMs),
+    sessionId: conversationKeyOf(event.sessionId),
+    accountIds: [],
+    firstAtMs: event.atMs,
+    lastAtMs: event.atMs,
+    turns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    estimatedCredits: 0,
+    unmeasuredTurns: 0,
+    models: {},
+    eventIds: [],
+    recentTurns: [],
+  }
+}
+
+/**
+ * 结算基线之前的孤立待结算事件。
+ *
+ * 配对窗口总是从账号当前的 `lastBalanceAtMs` 开始；早于它的事件不可能再被
+ * 任何未来样本选中。它们要么来自旧版两个账本分开落盘的崩溃快照，要么来自
+ * 已经推进过基线的旧版恢复。这里把它们移入已结算聚合并标 `unmeasured`：
+ * 次数与 token 保留，积分记 0 且不冒充免费或消费。
+ */
+function settleOrphanedPendingEvents(store: QoderConversationCreditStore): QoderConversationCreditStore {
+  const baselines = new Map<string, number>()
+  for (const [accountId, account] of Object.entries(store.accounts)) {
+    if (accountId !== '' && account.lastBalanceAtMs !== undefined) baselines.set(accountId, account.lastBalanceAtMs)
+  }
+  if (baselines.size === 0) return store
+  const orphaned: QoderConversationRequestEvent[] = []
+  const buckets: QoderConversationDayBucket[] = []
+  for (const bucket of store.buckets) {
+    const kept: QoderConversationRequestEvent[] = []
+    for (const event of bucket.events) {
+      const baseline = baselines.get(event.accountId)
+      if (baseline !== undefined && event.atMs < baseline) orphaned.push(event)
+      else kept.push(event)
+    }
+    if (kept.length === bucket.events.length) buckets.push(bucket)
+    else if (kept.length > 0) buckets.push({ ...bucket, events: kept })
+  }
+  if (orphaned.length === 0) return store
+
+  const aggMap = new Map<string, QoderConversationBucketAggregate>()
+  for (const agg of store.aggregates) aggMap.set(`${agg.dayStartMs}|${agg.sessionId}`, cloneAggregate(agg))
+  for (const event of orphaned) {
+    const key = `${localDayStartMs(event.atMs)}|${conversationKeyOf(event.sessionId)}`
+    let agg = aggMap.get(key)
+    if (agg === undefined) {
+      agg = emptyAggregateForEvent(event)
+      aggMap.set(key, agg)
+    }
+    pushTurnToAggregate(agg, turnForEvent(event, 0, { unmeasured: true }))
+  }
+  return {
+    ...store,
+    buckets,
+    aggregates: [...aggMap.values()].sort((a, b) => a.dayStartMs - b.dayStartMs || a.sessionId.localeCompare(b.sessionId)),
+  }
+}
+
 /**
  * 写入一次余额样本并关闭上一窗口。
  *
@@ -725,6 +800,7 @@ export function applyConversationBalanceSample(
   atMs: number,
   readings: ReadonlyMap<string, { total: number, expiringSoon?: number | undefined, nearestExpiryMs?: number | undefined }>,
   attemptedAccountIds: readonly string[] = [],
+  maxGapMs: number = DEFAULT_MAX_GAP_MS,
 ): QoderConversationCreditStore {
   const accounts: Record<string, QoderConversationAccountLedger> = {}
   for (const [id, value] of Object.entries(store.accounts)) accounts[id] = { ...value }
@@ -746,15 +822,20 @@ export function applyConversationBalanceSample(
     const lastTotal = prior.lastBalanceTotal
     if (lastAt !== undefined && atMs <= lastAt) continue
     if (lastAt !== undefined && lastTotal !== undefined) {
-      const delta = reading.total - lastTotal
-      const gapMs = atMs - lastAt
-      const expiryDrop = delta < 0 && prior.lastNearestExpiryMs !== undefined
-        && prior.lastNearestExpiryMs > lastAt
-        && prior.lastNearestExpiryMs <= atMs + 60_000
-        && -delta <= (prior.lastExpiringSoon ?? 0) + 1e-9
-      if (delta < 0 && !expiryDrop && gapMs <= MAX_PAIR_GAP_MS) {
-        plans.push({ kind: 'spend', accountId, fromMs: lastAt, toMs: atMs, spent: -delta })
-      } else if (delta === 0) {
+      const change = classifyCreditBalanceChange(
+        {
+          atMs: lastAt,
+          total: lastTotal,
+          expiringSoon: prior.lastExpiringSoon ?? 0,
+          ...(prior.lastNearestExpiryMs === undefined ? {} : { nearestExpiryMs: prior.lastNearestExpiryMs }),
+        },
+        reading,
+        atMs,
+        maxGapMs,
+      )
+      if (change.kind === 'spend') {
+        plans.push({ kind: 'spend', accountId, fromMs: lastAt, toMs: atMs, spent: change.amount })
+      } else if (change.kind === 'zero') {
         plans.push({ kind: 'zero', accountId, fromMs: lastAt, toMs: atMs })
       } else {
         plans.push({ kind: 'unmeasured', accountId, fromMs: lastAt, toMs: atMs })
@@ -762,7 +843,7 @@ export function applyConversationBalanceSample(
     } else {
       plans.push({ kind: 'unmeasured', accountId, fromMs: undefined, toMs: atMs })
     }
-    accounts[accountId] = {
+    accounts[accountId] = withAccountLedgerFields(prior, {
       lastBalanceAtMs: atMs,
       lastBalanceTotal: reading.total,
       ...(isNonNegativeFinite(reading.expiringSoon) ? { lastExpiringSoon: reading.expiringSoon } : {}),
@@ -770,7 +851,7 @@ export function applyConversationBalanceSample(
         ? { lastNearestExpiryMs: reading.nearestExpiryMs }
         : {}),
       lastAttemptAtMs: atMs,
-    }
+    })
   }
 
   const cutoff = retentionCutoffMs(atMs)
@@ -845,7 +926,7 @@ export function applyConversationBalanceSample(
       settle(picked, undefined, plan.kind === 'unmeasured' ? { unmeasured: true } : undefined)
       continue
     }
-    const unknownMultiplier = picked.some(event => event.priceFactor === null)
+    const unknownMultiplier = picked.some(event => event.priceFactor === null || !isNonNegativeFinite(event.priceFactor))
     const weights = picked.map(requestWeightOf)
     const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
     if (unknownMultiplier) {
@@ -866,6 +947,7 @@ export function applyConversationBalanceSample(
     .filter(agg => agg.dayStartMs >= cutoff)
     .sort((a, b) => a.dayStartMs - b.dayStartMs || a.sessionId.localeCompare(b.sessionId))
   return {
+    ...store,
     version: STORE_VERSION,
     startedAtMs: store.startedAtMs ?? atMs,
     accounts,
@@ -880,142 +962,308 @@ export function applyConversationBalanceSample(
  * 周期边界按本地日历日取整；每行 `turnsDetail` 最多保留最近 50 条，仅作展示，
  * 所有权威合计来自完整聚合，不再从明细倒推。
  */
+/** 客户端 DTO 只暴露已知字段，磁盘里的未来扩展字段不能随对象透传。 */
+function conversationTurnDtoOf(turn: QoderConversationTurnStat): QoderConversationTurnStat {
+  return {
+    key: turn.key,
+    atMs: turn.atMs,
+    accountId: turn.accountId,
+    modelKey: turn.modelKey,
+    inputTokens: turn.inputTokens,
+    outputTokens: turn.outputTokens,
+    ...(turn.cachedTokens === undefined ? {} : { cachedTokens: turn.cachedTokens }),
+    estimatedCredits: turn.estimatedCredits,
+    weight: turn.weight,
+    ...(turn.pending === true ? { pending: true } : {}),
+    ...(turn.unmeasured === true ? { unmeasured: true } : {}),
+  }
+}
+
+/**
+ * 从完整模型调用计数选出主模型：计数最大者胜；同票沿传入对象的键遍历顺序取
+ * 首个最大计数。宿主预汇总与客户端自定义周期共用本函数，且两侧的 modelCounts
+ * 都按「日升序、同日聚合先于待结算事件」的同一顺序累积，避免跨日合并时因
+ * 「单日 turns 最大」或键顺序不同选出不同主模型；无正计数时返回空串。
+ */
+export function primaryModelKeyOf(modelCounts: Readonly<Record<string, number>>): string {
+  let primaryModelKey = ''
+  let best = 0
+  for (const [modelKey, count] of Object.entries(modelCounts)) {
+    if (typeof count === 'number' && Number.isFinite(count) && count > best) {
+      best = count
+      primaryModelKey = modelKey
+    }
+  }
+  return primaryModelKey
+}
+
+/** 只把合法模型键与有限非负计数写进面板 DTO，不把磁盘里的扩展字段带出。 */
+function conversationModelCountsDtoOf(models: Readonly<Record<string, number>>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [modelKey, count] of Object.entries(models)) {
+    if (modelKey !== '' && isNonNegativeFinite(count)) out[modelKey] = count
+  }
+  return out
+}
+
+/** A local-day aligned query window for {@link summarizeConversationCreditWindows}. */
+export interface QoderConversationCreditWindow {
+  fromMs: number
+  toMs: number
+}
+
+/** The complete on-demand conversation report (titles are attached per request). */
+export interface QoderConversationCreditReport {
+  byPeriod: {
+    today: QoderConversationCreditSummary
+    '7d': QoderConversationCreditSummary
+    '30d': QoderConversationCreditSummary
+  }
+  days: QoderConversationCreditDaySummary[]
+}
+
+interface MutableConversationRow {
+  sessionId: string
+  title?: string
+  firstAtMs: number
+  lastAtMs: number
+  turns: number
+  inputTokens: number
+  outputTokens: number
+  cachedTokens: number
+  estimatedCredits: number
+  accountIds: string[]
+  primaryModelKey: string
+  models: Record<string, number>
+  turnsDetail: QoderConversationTurnStat[]
+}
+
+interface WindowAccumulator {
+  fromDay: number
+  toDay: number
+  hasRange: boolean
+  bySession: Map<string, MutableConversationRow>
+  estimatedCredits: number
+  turns: number
+  pendingTurns: number
+  unmeasuredTurns: number
+  inputTokens: number
+  outputTokens: number
+  unattributedSpent: number
+}
+
+function createWindowAccumulator(fromMs: number, toMs: number): WindowAccumulator {
+  const fromDay = localDayStartMs(fromMs)
+  const hasRange = toMs > fromMs
+  const toDay = hasRange ? nextLocalDayStartMs(toMs - 1) : fromDay
+  return {
+    fromDay,
+    toDay,
+    hasRange,
+    bySession: new Map(),
+    estimatedCredits: 0,
+    turns: 0,
+    pendingTurns: 0,
+    unmeasuredTurns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    unattributedSpent: 0,
+  }
+}
+
+function windowContainsDay(acc: WindowAccumulator, dayStartMs: number): boolean {
+  return acc.hasRange && dayStartMs >= acc.fromDay && dayStartMs < acc.toDay
+}
+
+function createWindowRow(
+  sessionId: string,
+  firstAtMs: number,
+  lastAtMs: number,
+  primaryModelKey: string,
+): MutableConversationRow {
+  return {
+    sessionId,
+    firstAtMs,
+    lastAtMs,
+    turns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    estimatedCredits: 0,
+    accountIds: [],
+    primaryModelKey,
+    models: {},
+    turnsDetail: [],
+  }
+}
+
+function addClosedTurnToWindow(
+  acc: WindowAccumulator,
+  turn: QoderConversationTurnStat,
+  sessionId: string,
+): void {
+  let row = acc.bySession.get(sessionId)
+  if (row === undefined) {
+    row = createWindowRow(sessionId, turn.atMs, turn.atMs, turn.modelKey)
+    acc.bySession.set(sessionId, row)
+  }
+  row.turns += 1
+  row.inputTokens += turn.inputTokens
+  row.outputTokens += turn.outputTokens
+  row.cachedTokens += turn.cachedTokens ?? 0
+  row.estimatedCredits += turn.estimatedCredits
+  if (!row.accountIds.includes(turn.accountId)) row.accountIds.push(turn.accountId)
+  if (turn.atMs < row.firstAtMs) row.firstAtMs = turn.atMs
+  if (turn.atMs > row.lastAtMs) row.lastAtMs = turn.atMs
+  row.models[turn.modelKey] = (row.models[turn.modelKey] ?? 0) + 1
+  row.turnsDetail.push(conversationTurnDtoOf(turn))
+}
+
+function addAggregateToWindow(acc: WindowAccumulator, agg: QoderConversationBucketAggregate): void {
+  let row = acc.bySession.get(agg.sessionId)
+  if (row === undefined) {
+    row = createWindowRow(
+      agg.sessionId,
+      agg.firstAtMs,
+      agg.lastAtMs,
+      Object.keys(agg.models)[0] ?? '',
+    )
+    acc.bySession.set(agg.sessionId, row)
+  }
+  row.turns += agg.turns
+  row.inputTokens += agg.inputTokens
+  row.outputTokens += agg.outputTokens
+  row.cachedTokens += agg.cachedTokens
+  row.estimatedCredits += agg.estimatedCredits
+  row.firstAtMs = Math.min(row.firstAtMs, agg.firstAtMs)
+  row.lastAtMs = Math.max(row.lastAtMs, agg.lastAtMs)
+  for (const id of agg.accountIds) if (!row.accountIds.includes(id)) row.accountIds.push(id)
+  for (const [model, count] of Object.entries(agg.models)) row.models[model] = (row.models[model] ?? 0) + count
+  for (const turn of agg.recentTurns) {
+    row.turnsDetail.push(conversationTurnDtoOf(turn))
+    if (turn.atMs < row.firstAtMs) row.firstAtMs = turn.atMs
+    if (turn.atMs > row.lastAtMs) row.lastAtMs = turn.atMs
+    if (!row.accountIds.includes(turn.accountId)) row.accountIds.push(turn.accountId)
+  }
+  acc.estimatedCredits += agg.estimatedCredits
+  acc.turns += agg.turns
+  acc.unmeasuredTurns += agg.unmeasuredTurns
+  acc.inputTokens += agg.inputTokens
+  acc.outputTokens += agg.outputTokens
+}
+
+function addPendingBucketToWindow(acc: WindowAccumulator, bucket: QoderConversationDayBucket): void {
+  for (const event of bucket.events) {
+    addClosedTurnToWindow(acc, turnForEvent(event, 0, { pending: true }), conversationKeyOf(event.sessionId))
+    acc.pendingTurns += 1
+    acc.turns += 1
+    acc.inputTokens += event.inputTokens
+    acc.outputTokens += event.outputTokens
+  }
+}
+
+function finalizeWindow(acc: WindowAccumulator): QoderConversationCreditSummary {
+  const rows: QoderConversationStat[] = [...acc.bySession.values()].map((row) => {
+    const modelCounts = conversationModelCountsDtoOf(row.models)
+    const turnsDetail = row.turnsDetail
+      .map(conversationTurnDtoOf)
+      .sort((a, b) => b.atMs - a.atMs || a.key.localeCompare(b.key))
+      .slice(0, MAX_TURNS_DETAIL)
+    return {
+      sessionId: row.sessionId,
+      ...(row.title === undefined ? {} : { title: row.title }),
+      firstAtMs: row.firstAtMs,
+      lastAtMs: row.lastAtMs,
+      turns: row.turns,
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      cachedTokens: row.cachedTokens,
+      estimatedCredits: row.estimatedCredits,
+      accountIds: [...row.accountIds],
+      primaryModelKey: primaryModelKeyOf(modelCounts),
+      modelCounts,
+      turnsDetail,
+    }
+  }).sort((a, b) => b.estimatedCredits - a.estimatedCredits || b.lastAtMs - a.lastAtMs
+    || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
+
+  return {
+    estimatedCredits: acc.estimatedCredits,
+    unattributedSpent: acc.unattributedSpent,
+    totalMeasuredSpent: acc.estimatedCredits + acc.unattributedSpent,
+    conversations: rows.filter(row => row.sessionId !== UNASSIGNED_SESSION_KEY).length,
+    turns: acc.turns,
+    pendingTurns: acc.pendingTurns,
+    unmeasuredTurns: acc.unmeasuredTurns,
+    inputTokens: acc.inputTokens,
+    outputTokens: acc.outputTokens,
+    rows,
+  }
+}
+
+/**
+ * 一次遍历为多个本地日窗汇总（宿主一次算出 today / 7d / 30d 与 30 个日桶）。
+ *
+ * 旧实现每个周期/每天各调用一次 summarize，每次都要 filter+sort 整份账本并
+ * 重建按会话 Map；33 个窗口就是 33 次全量遍历。这里只读一次
+ * `store.aggregates / buckets / unattributed`，排序一次，再按「日升序、同日
+ * 聚合先于待结算事件」的统一时间线同时喂给覆盖该日的窗口。每个窗口收到的
+ * 元素顺序与旧实现逐字一致，因此合计、主模型 modelCounts 的键插入顺序（同票
+ * 取首个）与截断明细都保持一致。
+ */
+export function summarizeConversationCreditWindows(
+  store: QoderConversationCreditStore,
+  windows: readonly QoderConversationCreditWindow[],
+): QoderConversationCreditSummary[] {
+  if (windows.length === 0) return []
+  const accumulators = windows.map(window => createWindowAccumulator(window.fromMs, window.toMs))
+  const sourceAggregates = store.aggregates
+  const sourceBuckets = store.buckets
+  const sourceUnattributed = store.unattributed
+  const aggregates = [...sourceAggregates]
+    .sort((a, b) => a.dayStartMs - b.dayStartMs || a.sessionId.localeCompare(b.sessionId))
+  const buckets = [...sourceBuckets].sort((a, b) => a.dayStartMs - b.dayStartMs)
+
+  let aggregateIndex = 0
+  let bucketIndex = 0
+  while (aggregateIndex < aggregates.length || bucketIndex < buckets.length) {
+    const nextAggregateDay = aggregates[aggregateIndex]?.dayStartMs ?? Number.POSITIVE_INFINITY
+    const nextBucketDay = buckets[bucketIndex]?.dayStartMs ?? Number.POSITIVE_INFINITY
+    const dayStartMs = Math.min(nextAggregateDay, nextBucketDay)
+    while (aggregateIndex < aggregates.length && aggregates[aggregateIndex]!.dayStartMs === dayStartMs) {
+      const agg = aggregates[aggregateIndex]!
+      for (const acc of accumulators) {
+        if (windowContainsDay(acc, dayStartMs)) addAggregateToWindow(acc, agg)
+      }
+      aggregateIndex += 1
+    }
+    while (bucketIndex < buckets.length && buckets[bucketIndex]!.dayStartMs === dayStartMs) {
+      const bucket = buckets[bucketIndex]!
+      for (const acc of accumulators) {
+        if (windowContainsDay(acc, dayStartMs)) addPendingBucketToWindow(acc, bucket)
+      }
+      bucketIndex += 1
+    }
+  }
+  for (const entry of sourceUnattributed) {
+    for (const acc of accumulators) {
+      if (windowContainsDay(acc, entry.dayStartMs)) acc.unattributedSpent += entry.spent
+    }
+  }
+  return accumulators.map(finalizeWindow)
+}
+
+/**
+ * 汇总覆盖到的本地自然日的所有已结算调用与待结算调用。
+ * 周期边界按本地日历日取整；每行 `turnsDetail` 最多保留最近 50 条，仅作展示，
+ * 所有权威合计来自完整聚合，不再从明细倒推。
+ */
 export function summarizeConversationCredits(
   store: QoderConversationCreditStore,
   fromMs: number,
   toMs: number,
 ): QoderConversationCreditSummary {
-  const fromDay = localDayStartMs(fromMs)
-  const hasRange = toMs > fromMs
-  const toDay = hasRange ? nextLocalDayStartMs(toMs - 1) : fromDay
-  const inRange = (dayStartMs: number): boolean => hasRange && dayStartMs >= fromDay && dayStartMs < toDay
-
-  type MutableRow = QoderConversationStat & { models: Record<string, number> }
-  const bySession = new Map<string, MutableRow>()
-  let estimatedCredits = 0
-  let turns = 0
-  let unmeasuredTurns = 0
-  let inputTokens = 0
-  let outputTokens = 0
-
-  const addClosedTurn = (t: QoderConversationTurnStat, sessionId: string): void => {
-    let row = bySession.get(sessionId)
-    if (row === undefined) {
-      row = {
-        sessionId,
-        firstAtMs: t.atMs,
-        lastAtMs: t.atMs,
-        turns: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedTokens: 0,
-        estimatedCredits: 0,
-        accountIds: [],
-        primaryModelKey: t.modelKey,
-        turnsDetail: [],
-        models: {},
-      }
-      bySession.set(sessionId, row)
-    }
-    row.turns += 1
-    row.inputTokens += t.inputTokens
-    row.outputTokens += t.outputTokens
-    row.cachedTokens += t.cachedTokens ?? 0
-    row.estimatedCredits += t.estimatedCredits
-    if (!row.accountIds.includes(t.accountId)) row.accountIds.push(t.accountId)
-    if (t.atMs < row.firstAtMs) row.firstAtMs = t.atMs
-    if (t.atMs > row.lastAtMs) row.lastAtMs = t.atMs
-    row.models[t.modelKey] = (row.models[t.modelKey] ?? 0) + 1
-    row.turnsDetail.push(t)
-  }
-
-  for (const agg of store.aggregates) {
-    if (!inRange(agg.dayStartMs)) continue
-    let row = bySession.get(agg.sessionId)
-    if (row === undefined) {
-      row = {
-        sessionId: agg.sessionId,
-        firstAtMs: agg.firstAtMs,
-        lastAtMs: agg.lastAtMs,
-        turns: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedTokens: 0,
-        estimatedCredits: 0,
-        accountIds: [],
-        primaryModelKey: Object.keys(agg.models)[0] ?? '',
-        turnsDetail: [],
-        models: {},
-      }
-      bySession.set(agg.sessionId, row)
-    }
-    row.turns += agg.turns
-    row.inputTokens += agg.inputTokens
-    row.outputTokens += agg.outputTokens
-    row.cachedTokens += agg.cachedTokens
-    row.estimatedCredits += agg.estimatedCredits
-    row.firstAtMs = Math.min(row.firstAtMs, agg.firstAtMs)
-    row.lastAtMs = Math.max(row.lastAtMs, agg.lastAtMs)
-    for (const id of agg.accountIds) if (!row.accountIds.includes(id)) row.accountIds.push(id)
-    for (const [model, count] of Object.entries(agg.models)) row.models[model] = (row.models[model] ?? 0) + count
-    for (const turn of agg.recentTurns) {
-      row.turnsDetail.push(turn)
-      if (turn.atMs < row.firstAtMs) row.firstAtMs = turn.atMs
-      if (turn.atMs > row.lastAtMs) row.lastAtMs = turn.atMs
-      if (!row.accountIds.includes(turn.accountId)) row.accountIds.push(turn.accountId)
-    }
-    estimatedCredits += agg.estimatedCredits
-    turns += agg.turns
-    unmeasuredTurns += agg.unmeasuredTurns
-    inputTokens += agg.inputTokens
-    outputTokens += agg.outputTokens
-  }
-
-  let pendingTurns = 0
-  for (const bucket of store.buckets) {
-    if (!inRange(bucket.dayStartMs)) continue
-    for (const event of bucket.events) {
-      addClosedTurn(turnForEvent(event, 0, { pending: true }), conversationKeyOf(event.sessionId))
-      pendingTurns += 1
-      turns += 1
-      inputTokens += event.inputTokens
-      outputTokens += event.outputTokens
-    }
-  }
-
-  const rows: QoderConversationStat[] = [...bySession.values()].map((row) => {
-    let primaryModelKey = row.primaryModelKey
-    let best = -1
-    for (const [modelKey, count] of Object.entries(row.models)) {
-      if (count > best) {
-        best = count
-        primaryModelKey = modelKey
-      }
-    }
-    const turnsDetail = row.turnsDetail
-      .sort((a, b) => b.atMs - a.atMs || a.key.localeCompare(b.key))
-      .slice(0, MAX_TURNS_DETAIL)
-    const { models: _models, ...rest } = row
-    void _models
-    return { ...rest, primaryModelKey, turnsDetail }
-  }).sort((a, b) => b.estimatedCredits - a.estimatedCredits || b.lastAtMs - a.lastAtMs)
-
-  const unattributedSpent = store.unattributed
-    .filter(entry => inRange(entry.dayStartMs))
-    .reduce((sum, entry) => sum + entry.spent, 0)
-
-  return {
-    estimatedCredits,
-    unattributedSpent,
-    totalMeasuredSpent: estimatedCredits + unattributedSpent,
-    conversations: rows.filter(row => row.sessionId !== UNASSIGNED_SESSION_KEY).length,
-    turns,
-    pendingTurns,
-    unmeasuredTurns,
-    inputTokens,
-    outputTokens,
-    rows,
-  }
+  return summarizeConversationCreditWindows(store, [{ fromMs, toMs }])[0]!
 }
 
 /** 按本地自然日分别汇总，供前端自定义日期直接相加完整日聚合（不读截断明细）。 */
@@ -1026,9 +1274,169 @@ export function summarizeConversationCreditDays(
 ): QoderConversationCreditDaySummary[] {
   const fromDay = localDayStartMs(fromMs)
   const toDay = toMs > fromMs ? nextLocalDayStartMs(toMs - 1) : fromDay
-  const days: QoderConversationCreditDaySummary[] = []
+  const dayStarts: number[] = []
+  const windows: QoderConversationCreditWindow[] = []
   for (let day = fromDay; day < toDay; day = nextLocalDayStartMs(day)) {
-    days.push({ dayStartMs: day, ...summarizeConversationCredits(store, day, nextLocalDayStartMs(day)) })
+    dayStarts.push(day)
+    windows.push({ fromMs: day, toMs: nextLocalDayStartMs(day) })
   }
-  return days
+  const summaries = summarizeConversationCreditWindows(store, windows)
+  return dayStarts.map((dayStartMs, index) => ({ dayStartMs, ...summaries[index]! }))
+}
+
+/**
+ * 宿主一次请求所需的完整纯汇总报告：today / 7d / 30d + 最近 30 个本地自然日。
+ *
+ * 不含标题、不读写磁盘；标题属于易变的展示层，由请求方拿到副本后再附加。
+ */
+export function buildConversationCreditReport(
+  store: QoderConversationCreditStore,
+  nowMs: number,
+): QoderConversationCreditReport {
+  const todayStart = localDayStartMs(nowMs)
+  const today = new Date(todayStart)
+  const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime()
+  const daysEnd = nextLocalDayStartMs(tomorrow - 1)
+  const sevenDayStart = localDayStartMs(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6).getTime())
+  const thirtyDayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 29).getTime()
+  const dayStarts: number[] = []
+  for (let day = localDayStartMs(thirtyDayStart); day < daysEnd; day = nextLocalDayStartMs(day)) {
+    dayStarts.push(day)
+  }
+  const windows: QoderConversationCreditWindow[] = [
+    { fromMs: todayStart, toMs: tomorrow },
+    { fromMs: sevenDayStart, toMs: tomorrow },
+    { fromMs: thirtyDayStart, toMs: tomorrow },
+    ...dayStarts.map(day => ({ fromMs: day, toMs: nextLocalDayStartMs(day) })),
+  ]
+  const summaries = summarizeConversationCreditWindows(store, windows)
+  return {
+    byPeriod: {
+      today: summaries[0]!,
+      '7d': summaries[1]!,
+      '30d': summaries[2]!,
+    },
+    days: dayStarts.map((dayStartMs, index) => ({ dayStartMs, ...summaries[3 + index]! })),
+  }
+}
+
+function cloneConversationCreditSummary(
+  summary: QoderConversationCreditSummary,
+): QoderConversationCreditSummary {
+  return {
+    ...summary,
+    rows: summary.rows.map(row => ({
+      ...row,
+      accountIds: [...row.accountIds],
+      ...(row.modelCounts === undefined ? {} : { modelCounts: { ...row.modelCounts } }),
+      turnsDetail: row.turnsDetail.map(turn => ({ ...turn })),
+    })),
+  }
+}
+
+function cloneConversationCreditReport(
+  report: QoderConversationCreditReport,
+): QoderConversationCreditReport {
+  return {
+    byPeriod: {
+      today: cloneConversationCreditSummary(report.byPeriod.today),
+      '7d': cloneConversationCreditSummary(report.byPeriod['7d']),
+      '30d': cloneConversationCreditSummary(report.byPeriod['30d']),
+    },
+    days: report.days.map(day => ({
+      dayStartMs: day.dayStartMs,
+      ...cloneConversationCreditSummary(day),
+    })),
+  }
+}
+
+function attachConversationTitlesInPlace(
+  report: QoderConversationCreditReport,
+  titleOf: (sessionId: string) => string | undefined,
+): void {
+  // 同一次响应里同 sessionId 会出现在多个周期与多个日桶；标题只查一次。
+  // Map 存在即代表查过（值可以是 undefined），不会对缺失标题的会话重复查询。
+  const titles = new Map<string, string | undefined>()
+  const titleFor = (sessionId: string): string | undefined => {
+    if (titles.has(sessionId)) return titles.get(sessionId)
+    const title = titleOf(sessionId)
+    titles.set(sessionId, title)
+    return title
+  }
+  const apply = (summary: QoderConversationCreditSummary): void => {
+    for (const row of summary.rows) {
+      const title = titleFor(row.sessionId)
+      if (title !== undefined) row.title = title
+    }
+  }
+  apply(report.byPeriod.today)
+  apply(report.byPeriod['7d'])
+  apply(report.byPeriod['30d'])
+  for (const day of report.days) apply(day)
+}
+
+/**
+ * 复制一份纯报告并附加标题；源报告不被修改，标题不写回缓存。
+ * 同一次调用内同 sessionId 只调用一次 `titleOf`。
+ */
+export function withConversationCreditTitles(
+  report: QoderConversationCreditReport,
+  titleOf: (sessionId: string) => string | undefined,
+): QoderConversationCreditReport {
+  const copy = cloneConversationCreditReport(report)
+  attachConversationTitlesInPlace(copy, titleOf)
+  return copy
+}
+
+export interface QoderConversationCreditReportRequest {
+  /** 区域键：缓存按区域隔离。 */
+  region: string
+  /** 每次有效账本更新/恢复递增的版本号。 */
+  revision: number
+  nowMs: number
+  store: QoderConversationCreditStore
+}
+
+export interface QoderConversationCreditReportCache {
+  /** Return a fresh copy of the cached pure report (no titles). */
+  report(request: QoderConversationCreditReportRequest): QoderConversationCreditReport
+  /** Return a fresh copy with titles attached once per unique sessionId. */
+  titledReport(
+    request: QoderConversationCreditReportRequest & {
+      titleOf: (sessionId: string) => string | undefined
+    },
+  ): QoderConversationCreditReport
+  clear(): void
+}
+
+/**
+ * 按区域缓存「纯汇总报告」。缓存键 = 账本版本（revision）+ 当前本地日边界；
+ * 任一变化（账本有效更新/恢复、跨日）都重新汇总。每次返回都是深拷贝，
+ * 调用方附加标题或修改响应不会污染缓存；标题不进入缓存，每次请求重新附加。
+ */
+export function createConversationCreditReportCache(
+  build: (
+    store: QoderConversationCreditStore,
+    nowMs: number,
+  ) => QoderConversationCreditReport = buildConversationCreditReport,
+): QoderConversationCreditReportCache {
+  const entries = new Map<string, { key: string, report: QoderConversationCreditReport }>()
+  const report = (request: QoderConversationCreditReportRequest): QoderConversationCreditReport => {
+    const todayStart = localDayStartMs(request.nowMs)
+    const key = `${String(request.revision)}\u0000${String(todayStart)}`
+    const existing = entries.get(request.region)
+    if (existing !== undefined && existing.key === key) return cloneConversationCreditReport(existing.report)
+    const built = build(request.store, request.nowMs)
+    entries.set(request.region, { key, report: cloneConversationCreditReport(built) })
+    return built
+  }
+  return {
+    report,
+    titledReport: (request) => {
+      const copy = report(request)
+      attachConversationTitlesInPlace(copy, request.titleOf)
+      return copy
+    },
+    clear: () => { entries.clear() },
+  }
 }

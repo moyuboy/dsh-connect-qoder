@@ -29,6 +29,7 @@ import {
   QODER_ACCOUNTS_PATH,
   QODER_ACCOUNTS_REFRESH_PATH,
   QODER_CAMPAIGNS_PATH,
+  QODER_CREDIT_USAGE_PATH,
   QODER_MODELS_REFRESH_PATH,
   QODER_POOL_PATH,
   QODER_PROBE_PATH,
@@ -51,6 +52,7 @@ import {
   type QoderWebUsage,
   type QoderWebAccount,
   type QoderWebAccountCredit,
+  type QoderWebCreditHistory,
   type QoderWebCreditUsage,
   type QoderWebAutoCheckinToday,
   type QoderWebCredits,
@@ -293,8 +295,16 @@ export interface QoderWebRouteDeps {
   /**
    * 积分消耗估算账本 + 该区域的预警配置。可选：旧宿主不提供时，卡片不渲染
    * 消耗面板（已有余额/账号功能不受影响）。
+   *
+   * 只返回轻量余额/总账/预警；按对话统计的大历史改由
+   * {@link QoderWebRouteDeps.creditHistory} 在设置面板按需读取。
    */
   creditUsage?(region: QoderRegion): QoderWebCreditUsage
+  /**
+   * 按对话统计的完整历史报告（只读、按需）。与 `creditUsage` 分开：后者被
+   * 输入框余额轮询与模型标签高频读取，不能每次重算 33 个窗口并携带历史明细。
+   */
+  creditHistory?(region: QoderRegion): QoderWebCreditHistory | undefined
   regionUsable?(region: QoderRegion, usable: boolean): void
   store(region: QoderRegion): QoderAccountDeps
   credentialSources(region: QoderRegion): { settingsPat?: string | undefined, envPat?: string | undefined }
@@ -610,6 +620,27 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
     const detail: QoderStatusDetail = fastDetailOf(req.url ?? '') ? 'fast' : 'full'
     const usage = await buildWebUsage(deps, region, { detail })
     return json(res, 200, usage)
+  })
+
+  // -------------------------------------------------------------------------
+  // GET /credit-history — on-demand conversation credit history (settings panel).
+  // -------------------------------------------------------------------------
+  mount(QODER_CREDIT_USAGE_PATH, async (req, res) => {
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    const region = regionOf(res, req.url ?? '')
+    if (region === undefined) return
+    if (deps.creditHistory === undefined) {
+      return json(res, 503, { reason: 'credit-history-unavailable', error: 'credit history unavailable' })
+    }
+    try {
+      const history = deps.creditHistory(region)
+      if (history === undefined) {
+        return json(res, 503, { reason: 'credit-history-unavailable', error: 'credit history unavailable' })
+      }
+      return json(res, 200, history)
+    } catch (error: unknown) {
+      return json(res, 502, { error: safeMessage(error) })
+    }
   })
 
   // -------------------------------------------------------------------------
@@ -1055,6 +1086,19 @@ async function freshUsageEntryOf(deps: QoderWebRouteDeps, region: QoderRegion, a
 }
 
 /**
+ * The balance document never carries conversation history: that report is heavy
+ * (30 daily buckets + three period summaries) and belongs to the on-demand
+ * history route. Strip it even if a legacy/test dep still returns it inline.
+ */
+function lightweightCreditUsageOf(
+  creditUsage: QoderWebCreditUsage | undefined,
+): QoderWebCreditUsage | undefined {
+  return creditUsage === undefined
+    ? undefined
+    : { ledger: creditUsage.ledger, alerts: creditUsage.alerts }
+}
+
+/**
  * How much of the usage document a caller wants.
  *
  * `full` is the default and the only thing that existed before: it awaits a
@@ -1094,7 +1138,7 @@ export async function buildWebUsage(
     const lastQuotaExhaustion = deps.lastQuotaExhaustion?.(region)
     // Built AFTER buildPoolView: that may await member reads which append to
     // the ledger, and the response must carry what this very request measured.
-    const creditUsage = deps.creditUsage?.(region)
+    const creditUsage = lightweightCreditUsageOf(deps.creditUsage?.(region))
     return {
       status: 'signed-out',
       accounts: accounts.map(webAccountOf(deps, region)),
@@ -1183,7 +1227,7 @@ export async function buildWebUsage(
   const selectionLost = selectionExplicit && serving.id !== selectedId
   // 读账本必须发生在本次 usage 刷新（refreshUsage / memberCredits）之后：
   // 它们会当场把新样本并入内存账本，提前取值会让首个响应仍拿旧账本。
-  const creditUsage = deps.creditUsage?.(region)
+  const creditUsage = lightweightCreditUsageOf(deps.creditUsage?.(region))
   return {
     status: 'signed-in',
     accountId: serving.id,

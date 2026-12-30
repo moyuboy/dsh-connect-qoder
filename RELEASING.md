@@ -114,9 +114,10 @@ grep -F "dsh-codex-connect" README.md README.en.md   # 唯一的 Apache-2.0 参�
 # 所有 dsh-* peer 必须是同一条范围，且上界带 -0（DSH 至今只发预发布）
 # ⚠️ 1.5.1 起多了 >=0.2.1-rc.1 一支、1.17.6 起多了 >=0.2.2-rc.1 一支、
 #    1.28.0（2026-12-14）宿主进 0.3.0-rc.1 后又多了 >=0.3.0-rc.1 一支、
-#    1.32.0（2026-12-24）宿主进 0.4.0-alpha.1 时曾加过该线分支，1.34.0（2026-12-27）按实测 rc.1 收紧为 >=0.4.0-rc.1 一支：
+#    1.32.0（2026-12-24）宿主进 0.4.0-alpha.1 时曾加过该线分支，1.34.0（2026-12-27）按实测 rc.1 收紧为 >=0.4.0-rc.1，
+#    1.35.0（2026-12-30）为宿主 0.4.1-alpha.1 新元组追加 >=0.4.1-alpha.1 分支（旧的 0.4.0-rc.1 分支保留）：
 #    每次开新宿主线，下面这条断言都必须跟着改，否则它恒为 0、恒假失败
-grep -c '">=0.1.7-rc.1 <0.2.0-0 || >=0.2.0-rc.1 <0.3.0-0 || >=0.2.1-rc.1 <0.3.0-0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0"' package.json
+grep -c '">=0.1.7-rc.1 <0.2.0-0 || >=0.2.0-rc.1 <0.3.0-0 || >=0.2.1-rc.1 <0.3.0-0 || >=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0 || >=0.4.1-alpha.1 <0.5.0-0"' package.json
 
 # 宿主线是否已经前进？有 0.4.x 的 tag 就说明该复核上界了
 git -C ../deepseek-harness tag -l 'dsh-v0.4.*'
@@ -126,7 +127,7 @@ git -C ../deepseek-harness tag -l 'dsh-v0.4.*'
 
 - [ ] `package.json` 里全部 `dsh-*` peer 范围完全一致（`tests/dsh-line.spec.ts` 会强制这一点）
 - [ ] **下界之后的每一条宿主线都要有自己的预发布分支**：node-semver 只有当范围里*某个*比较符与该版本的 `major.minor.patch` 元组完全一致、且自身带预发布标签时，才放行预发布版本。只写 `>=0.1.7-rc.1 <0.3.0-0` 会静默排除整条 `0.2.0-rc.*`——而那正是 `@deepseek-ai/dsh` 当前的 `latest`，用户侧报 `ERESOLVE`。宿主开新线时**同时补一条分支**（`tests/dsh-line.spec.ts` 会挡）
-- [ ] 上界是 `<0.5.0-0`（2026-12-27 起，宿主已在 0.4.0-rc.1）；**新开宿主线时只抬上界是不够的**，必须同时为新 `major.minor.patch` 元组补一支带预发布标签的比较符（0.4 线当前是 `>=0.4.0-rc.1`，更早 alpha 不再宣称支持），否则该线的 alpha / rc 会被静默排除（`tests/dsh-line.spec.ts` 会挡）
+- [ ] 上界是 `<0.5.0-0`（2026-12-30 起实测宿主为 0.4.1-alpha.1）；**新开宿主线时只抬上界是不够的**，必须同时为新 `major.minor.patch` 元组补一支带预发布标签的比较符（当前保留 `>=0.4.0-rc.1` 并追加 `>=0.4.1-alpha.1`，更早 0.4.0 alpha 不再宣称支持）；同一实机栈的 Cordis `4.3.1-alpha.1` 与 Schemastery `3.21.1-alpha.1` peer 也需各自显式分支，否则 npm 仍会报不匹配（`tests/dsh-line.spec.ts` 会挡）
 - [ ] 上界带 `-0` 后缀（写成 `<0.5.0` 等于不挡：DSH 至今全部 tag 都是预发布，围栏会静默失效）
 - [ ] 两条 README 的「受支持的宿主范围」表与 `package.json` 三者一致
 - [ ] 若本次放宽了上界，已在 `CHANGELOG.md` 说明**依据**（哪些包、如何复核），而不是只写「支持新版本」
@@ -272,19 +273,18 @@ curl -s --noproxy '*' -H "Cache-Control: no-cache" https://registry.npmjs.org/@m
 
 ### 9. 创建 GitHub Release（**最容易漏的一步**）
 
-**npm 发布成功不等于发布完成。** 每个版本都在 GitHub 上有一份 Release——它是用户从 GitHub 进入时的第一屏。做完第 8 步请立刻做这一步。
+**npm 发布成功不等于发布完成。** 每个版本都在 GitHub 上有一份 Release——它是用户从 GitHub 进入时的第一屏。`release.yml` 在第 8 步之后会自动创建 Release 并上传 tarball 与 `SHA256SUMS`；维护者随后用 `gh release edit` 将通用自动说明替换为可独立阅读的发布公告（不要重复 `create`）。
 
 ```bash
-gh release create vX.Y.Z \
+gh release edit vX.Y.Z \
   --title "vX.Y.Z — <一句话说明>" \
-  --notes-file /tmp/release-X.Y.Z.md \
-  --verify-tag
+  --notes-file /tmp/release-X.Y.Z.md
 ```
 
-- **`--verify-tag`（务必带上）**：tag 必须已存在（第 5 步推过）。漏了它，命令会在 tag 不存在时**悄悄新建一个指向当前 HEAD 的 tag**。
+- **先确认 tag 与归档已由工作流创建**：`gh release view vX.Y.Z --json tagName,isDraft,isPrerelease,assets`；不得在 tag 未推送时手工新建 Release。
 - **`--title` 的形态是 `vX.Y.Z — <一句话>`**（破折号 `—`，不是 tag message 里的冒号 `:`）。
 - **`--notes-file` 指向临时文件**。不要用 `--notes-from-tag`（正文会空得离谱），也不要用 `--generate-notes`。
-- 不加 `--draft`、不加 `--prerelease`；**不附任何构建产物**（本插件经 npm 分发）。
+- 保持非 draft、非 prerelease；附件应为本次 `release.yml` 上传的 tarball 与 `SHA256SUMS`。
 
 **正文的形态**（注意：它与 `CHANGELOG.md` 里那一节**不是同一份文本**）：
 
@@ -307,7 +307,7 @@ gh release create vX.Y.Z \
 - [ ] `gh release list` 里能看到本次版本，标题以 `vX.Y.Z — ` 开头（破折号）
 - [ ] Release 指向的 tag 与第 5 步推的是同一个：`gh release view vX.Y.Z --json tagName`
 - [ ] 不是 draft、不是 prerelease
-- [ ] `assets` 为空
+- [ ] `assets` 含本次 tarball 与 `SHA256SUMS`，且名称中的版本号正确
 - [ ] 正文不是 CHANGELOG 的复制粘贴，单独读也讲得通
 
 ```bash

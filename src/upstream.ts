@@ -177,6 +177,14 @@ const CAMPAIGNS_QUERY = '?forceRefresh=true'
 const SASH_CLIENT_TYPE = '10'
 const SASH_USER_AGENT = 'Qoder'
 /**
+ * 专用令牌提前多久视为临期（问题 05），与 chat 会话的 5 分钟窗口同量级。
+ *
+ * 专用令牌的到期时刻来自交换响应 `expires_at`；以前存了却没人读，`isSessionValid`
+ * 只看 chat 令牌、`sashBearerOf` 只看非空，于是过期的专用令牌会一直被拿去打
+ * sash 接口，换回一个 401 —— 那个 401 还会被当成「PAT 被拒」。
+ */
+const SASH_TOKEN_SKEW_MS = 5 * 60_000
+/**
  * **cosy 面**（chat + models）的客户端身份：`cosy-clienttype` 与 `cosy-version`。
  *
  * 上游按这两个头决定下发哪一套模型目录。旧值 `5` / `0.1.43` 是 2026-10-11 写下
@@ -470,6 +478,26 @@ export interface QoderChatDelta {
   cachedTokens?: number
 }
 
+/**
+ * 一个增量是否携带**有效输出**（问题 02）。
+ *
+ * 判据只有三项：`content` / `reasoningContent` 实际非空，或 `toolCalls` 是非空
+ * 数组。角色帧（`role: 'assistant'`）、usage 统计帧、结束帧都**不算**输出：
+ * 上游可能 HTTP 200 却只吐这些帧就关流，此前 `chatStream` 正常返回，shim 于是
+ * 补一个 `finish_reason: 'stop'` 并上报用量，探针也判成功——把一个空响应包装成
+ * 一次成功的回答，还失去了首字节前换号的机会。
+ *
+ * 定义放这里、只此一份：`chatStream` 的收尾判定与 shim 的首字节闸门必须用同
+ * 一个判据，否则「上游认为没输出、shim 认为已经有字节」又会重新分裂。
+ */
+export function hasMeaningfulOutput(
+  delta: Pick<QoderChatDelta, 'content' | 'reasoningContent' | 'toolCalls'>,
+): boolean {
+  return delta.content !== ''
+    || delta.reasoningContent !== ''
+    || (Array.isArray(delta.toolCalls) && delta.toolCalls.length > 0)
+}
+
 // ---------------------------------------------------------------------------
 // 客户端
 // ---------------------------------------------------------------------------
@@ -513,6 +541,13 @@ export interface QoderSessionHolder {
   sashExpireAtMs?: number
 }
 
+/** 一次 sash 专用令牌交换的结果（网络层拿到、尚未应用到某个 holder）。 */
+interface SashTokenGrant {
+  token: string
+  /** 0 表示上游没给 `expires_at`（未知，不视为已过期）。 */
+  expireAtMs: number
+}
+
 /**
  * cosy 面（chat + models）的公共请求头。
  *
@@ -549,6 +584,10 @@ export class QoderUpstreamClient {
    * 会话不可再交换，必须绑定到它交换来的那份凭证。
    */
   private readonly holders = new Map<string, QoderSessionHolder>()
+  /** 同一凭据的 jobToken 交换合流（冷启动并发只换一次）。 */
+  private readonly exchangesInFlight = new Map<string, Promise<QoderJobToken>>()
+  /** 同一凭据的 sash 令牌刷新合流（并发请求只换一次）。 */
+  private readonly sashRefreshesInFlight = new Map<string, Promise<SashTokenGrant | undefined>>()
   /** 最近使用的主会话（默认解析路径复用它）。 */
   private currentKey: string | undefined
 
@@ -570,6 +609,10 @@ export class QoderUpstreamClient {
     if (holder === undefined) return false
     const remaining = holder.expireAtMs - nowMs
     // 提前 5 分钟视为过期，给续期留时间。
+    //
+    // **只判 chat 会话**（问题 05）：sash 专用令牌有独立的 `sashExpireAtMs`，
+    // 由 `ensureSashToken` 单独检查与刷新。把它并进这里会让「积分令牌过期」
+    // 触发 chat 的 jobToken 重换 —— 两条链路互不相干，chat 不该被拖下水。
     return remaining > 5 * 60_000
   }
 
@@ -581,8 +624,23 @@ export class QoderUpstreamClient {
   /**
    * 用 PAT（`pt-...` 或任意凭证）或 refresh token（`drt-...`）交换 jobToken。
    * 设备指纹以凭证为种子派生（无 uid 可用前），保证稳定。
+   *
+   * 同一凭据的并发交换合流（问题 05）：冷启动时 `fetchUsage` / `fetchCampaigns`
+   * 同时进来，若各自换一次 jobToken，不仅多打上游，还会各自触发一次 sash 交换、
+   * 并在 holders 里互相覆盖。这里按凭据共享同一个 in-flight promise；完成（无论
+   * 成败）立即清掉，下次失效仍能重新交换。
    */
   async exchangeJobToken(credential: string): Promise<QoderJobToken> {
+    const inFlight = this.exchangesInFlight.get(credential)
+    if (inFlight !== undefined) return inFlight
+    const pending = this.exchangeJobTokenOnce(credential).finally(() => {
+      if (this.exchangesInFlight.get(credential) === pending) this.exchangesInFlight.delete(credential)
+    })
+    this.exchangesInFlight.set(credential, pending)
+    return pending
+  }
+
+  private async exchangeJobTokenOnce(credential: string): Promise<QoderJobToken> {
     const fingerprint = deriveFingerprint('', credential, this.installSalt)
     const body = jobTokenBody(credential)
     const date = currentRfc1123Date()
@@ -605,8 +663,9 @@ export class QoderUpstreamClient {
     }
 
     const url = `${this.region.gateway}${this.region.jobTokenPath}`
-    const resp = await this.fetchImpl(url, { method: 'POST', headers, body })
-    const text = await resp.text()
+    const resp = await withNetworkGuard('jobToken 交换网络失败', undefined, () =>
+      this.fetchImpl(url, { method: 'POST', headers, body }))
+    const text = await withNetworkGuard('jobToken 响应读取网络失败', undefined, () => resp.text())
     if (resp.status !== 200) {
       throw new QoderUpstreamError(classifyFailure(resp.status, text), `jobToken 交换失败: HTTP ${resp.status} ${truncate(text, 200)}`, resp.status, deepestBusinessCode(text))
     }
@@ -654,22 +713,43 @@ export class QoderUpstreamClient {
    * 而整条交换失败只该让「积分读不到」，不该让 chat / 对话跟着挂 —— 那是完全
    * 不同的两条链路。
    *
+   * **并发合流**（问题 05）：同一凭据的并发刷新共享一个在途请求，结果应用到各自
+   * 的 holder；这样两个并发 sash 请求只会打一次交换端点。失败时保留 holder 上
+   * 原有的令牌与到期时刻（由 `sashBearerOf` 决定回退还是继续用未过期的旧令牌）。
+   *
    * body 键是 `personal_token`：实测 `personal_access_token`（eghrhegpe 那个 fork
    * 用的拼写）在当前上游回 **400 BadRequest**，两个区域都是。
    */
-  private async refreshSashToken(credential: string, holder: QoderSessionHolder): Promise<void> {
+  private refreshSashToken(credential: string, holder: QoderSessionHolder): Promise<void> {
+    let pending = this.sashRefreshesInFlight.get(credential)
+    if (pending === undefined) {
+      pending = this.requestSashToken(credential).finally(() => {
+        if (this.sashRefreshesInFlight.get(credential) === pending) this.sashRefreshesInFlight.delete(credential)
+      })
+      this.sashRefreshesInFlight.set(credential, pending)
+    }
+    return pending.then((grant) => {
+      if (grant === undefined) return
+      holder.sashToken = grant.token
+      holder.sashExpireAtMs = grant.expireAtMs
+    })
+  }
+
+  /** 真正打交换端点的那一层：永不抛，失败返回 undefined。 */
+  private async requestSashToken(credential: string): Promise<SashTokenGrant | undefined> {
     const url = `${this.region.openapi}${SASH_TOKEN_PATH}`
     try {
-      const resp = await this.fetchImpl(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ personal_token: credential }),
-      })
-      const text = await resp.text()
+      const resp = await withNetworkGuard('sash 令牌交换网络失败', undefined, () =>
+        this.fetchImpl(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ personal_token: credential }),
+        }))
+      const text = await withNetworkGuard('sash 令牌交换响应读取网络失败', undefined, () => resp.text())
       if (resp.status !== 200) {
         // 不打印上游响应正文：它可能回显凭据或账号标识。
         this.log(`sash 令牌交换失败（HTTP ${resp.status}），sash 面将回落到旧令牌`)
-        return
+        return undefined
       }
       const data = parseJson(text)
       // 上游在这一点上有过多种拼写（token / job_token / jobToken），全试。
@@ -681,15 +761,16 @@ export class QoderUpstreamClient {
           : typeof raw['jobToken'] === 'string' && raw['jobToken'] !== '' ? raw['jobToken'] : ''
       if (token === '') {
         this.log('sash 令牌交换响应里没有 token 字段')
-        return
+        return undefined
       }
-      holder.sashToken = token
       // expires_at 是 ISO 字符串（实测 "2026-10-13T17:36:02Z"），不是 epoch 毫秒。
       const expiry = typeof raw['expires_at'] === 'string' ? Date.parse(raw['expires_at']) : Number.NaN
-      holder.sashExpireAtMs = Number.isFinite(expiry) ? expiry : 0
-      this.log(`sash 令牌已交换（有效期至 ${holder.sashExpireAtMs > 0 ? new Date(holder.sashExpireAtMs).toISOString() : '未知'}）`)
+      const expireAtMs = Number.isFinite(expiry) ? expiry : 0
+      this.log(`sash 令牌已交换（有效期至 ${expireAtMs > 0 ? new Date(expireAtMs).toISOString() : '未知'}）`)
+      return { token, expireAtMs }
     } catch (error: unknown) {
       this.log(`sash 令牌交换异常，sash 面将回落到旧令牌: ${truncate(String((error as Error)?.message ?? error), 120)}`)
+      return undefined
     }
   }
 
@@ -699,12 +780,45 @@ export class QoderUpstreamClient {
    * 新令牌优先（国际版必需）；没有就回落到旧的 `securityOauthToken`（国内版
    * 两个面都认它，而且它是 chat 在用的那一个 —— 回落不会破坏任何东西）。
    *
+   * **过期的专用令牌不再使用**（问题 05）：`sashExpireAtMs > 0` 且已到期的
+   * 令牌会被跳过，回落到旧令牌（持有者已由 `ensureSashToken` 尝试过刷新；
+   * 刷新失败时旧令牌至少还能让国内版继续工作）。到期时刻未知（0）时按
+   * 「先用着」处理 —— 上游没给 `expires_at` 时不能替它编一个到期，401 会触发
+   * 一次按需刷新。
+   *
    * 返回 `''` 表示两族都没有：那一支必须报「读不到」，绝不能带上一个空 bearer
    * 去换一个 401 回来（那样分不清是没令牌还是令牌被拒）。
    */
-  private sashBearerOf(holder: QoderSessionHolder): string {
-    if (typeof holder.sashToken === 'string' && holder.sashToken !== '') return holder.sashToken
+  private sashBearerOf(holder: QoderSessionHolder, nowMs = Date.now()): string {
+    const token = holder.sashToken
+    if (typeof token === 'string' && token !== '' && !this.isSashTokenExpired(holder, nowMs)) return token
     return holder.jobToken.securityOauthToken
+  }
+
+  /** 专用令牌是否已实际过期（未知到期时刻不算过期）。 */
+  private isSashTokenExpired(holder: QoderSessionHolder, nowMs: number): boolean {
+    const token = holder.sashToken
+    if (typeof token !== 'string' || token === '') return true
+    const expireAtMs = holder.sashExpireAtMs ?? 0
+    return expireAtMs > 0 && expireAtMs <= nowMs
+  }
+
+  /**
+   * 专用令牌是否需要（重新）交换：缺失、或已到期、或临期（剩余不足 5 分钟）。
+   * 到期时刻未知（0）且令牌非空时返回 false —— 先按现有令牌请求，401 再刷新。
+   */
+  private sashTokenNeedsRefresh(holder: QoderSessionHolder, nowMs: number): boolean {
+    const token = holder.sashToken
+    if (typeof token !== 'string' || token === '') return true
+    const expireAtMs = holder.sashExpireAtMs ?? 0
+    if (expireAtMs <= 0) return false
+    return expireAtMs - nowMs <= SASH_TOKEN_SKEW_MS
+  }
+
+  /** 在 sash 请求前独立检查专用令牌；失败不抛，由 `sashBearerOf` 决定回退。 */
+  private async ensureSashToken(credential: string, holder: QoderSessionHolder): Promise<void> {
+    if (!this.sashTokenNeedsRefresh(holder, Date.now())) return
+    await this.refreshSashToken(credential, holder)
   }
 
   /**
@@ -867,14 +981,15 @@ export class QoderUpstreamClient {
       'x-model-source': 'system',
     }
 
-    const resp = await this.fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: encoded,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    })
+    const resp = await withNetworkGuard('聊天请求网络失败', options.signal, () =>
+      this.fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: encoded,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      }))
     if (resp.status !== 200) {
-      const errText = await resp.text()
+      const errText = await withNetworkGuard('聊天错误响应读取网络失败', options.signal, () => resp.text())
       // 用 classifyFailure 而不是 classifyHttpStatus：chat 面的「当日用量用尽」
       // 就是从这里进来的（实测 HTTP 403 + body `{"code":"110",…}`），只看状态会
       // 把它判成凭据被拒，进而把好的账号永久踢出池。
@@ -904,6 +1019,28 @@ export class QoderUpstreamClient {
     const reader = resp.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
+    let sawMeaningfulOutput = false
+    /**
+     * 首个有效输出到达**之前**收到的帧（角色帧 / usage 统计帧）。
+     *
+     * 不能立刻交给调用方：shim 在 `onDelta` 里写 SSE 头，一旦只收到角色帧就
+     * 提交 200，后面的空流 / 业务错误就只能进流、没法再换号了（问题 02 的
+     * 「优先保留首字节前重试」）。先攒着，首个有效输出到达时按原顺序补发；
+     * 若整条流都没有有效输出，这些帧随异常一起丢弃。
+     */
+    const pending: QoderChatDelta[] = []
+    const emit = (delta: QoderChatDelta): void => {
+      if (!sawMeaningfulOutput) {
+        if (!hasMeaningfulOutput(delta)) {
+          pending.push(delta)
+          return
+        }
+        sawMeaningfulOutput = true
+        for (const buffered of pending) options.onDelta(buffered)
+        pending.length = 0
+      }
+      options.onDelta(delta)
+    }
     try {
       for (;;) {
         const { done, value } = await reader.read()
@@ -917,11 +1054,27 @@ export class QoderUpstreamClient {
           const payload = trimmed.slice('data:'.length).trim()
           if (payload === '[DONE]') continue
           const delta = parseStreamDelta(payload)
-          if (delta !== undefined) options.onDelta(delta)
+          if (delta !== undefined) emit(delta)
         }
       }
+    } catch (error) {
+      // 连接在流中途重置（`reader.read()` 拒绝）也要是 QoderUpstreamError：
+      // 在首字节前它还能让 shim 换号；已写出内容后 shim 据 `wroteAny` 把它
+      // 留在流内（不重放）。解析错误与 onDelta 回调的编程错误会原样穿透
+      // `networkFailureOf`，不被误包装。
+      throw networkFailureOf(error, '聊天响应读取网络失败', options.signal)
     } finally {
       reader.releaseLock()
+    }
+    if (!sawMeaningfulOutput) {
+      // 空流 / 仅角色 / 仅统计 / 仅结束帧：按上游故障抛出而不是正常返回。
+      // `transient` 在 shim 的 `isFailoverEligible` 里，可换号；探针据此记
+      // `unavailable`，不再把空响应记成成功。
+      throw new QoderUpstreamError(
+        'transient',
+        '上游 HTTP 200 流结束但没有有效输出（content / reasoning_content / tool_calls 均为空）',
+        502,
+      )
     }
   }
 
@@ -946,7 +1099,7 @@ export class QoderUpstreamClient {
     const url = `${this.region.openapi}/sash/api/v2/me/usage`
     try {
       const holder = await this.ensureSession(credential)
-      const data = await this.jobTokenGet(holder, url, signal)
+      const data = await this.jobTokenGet(credential, holder, url, signal)
       return parseUsage(data)
     } catch (error) {
       // 凭据被上游拒（401/403，实测 Qoder 回 `TOKEN_EXPIRE / token is not
@@ -977,34 +1130,39 @@ export class QoderUpstreamClient {
    * 但**设备风控三件套属于 sash 面**，按 `requiresDeviceRisk` 附加 —— 见下。
    */
   private async jobTokenGet(
+    credential: string,
     holder: QoderSessionHolder,
     url: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    // sash 面用**专用那族**令牌（国际版必需，见 QoderSessionHolder.sashToken）。
-    const oauthToken = this.sashBearerOf(holder)
-    if (oauthToken === '') {
-      throw new QoderUpstreamError('auth', '两次令牌交换都没有拿到可用令牌，无法查询用量', 401)
-    }
     // 设备风控头按区域附加：`requiresDeviceRisk` 的语义是「该区域的 sash 请求
     // 都要带这三件套」，用量查询同属 sash 面，**不能只给签到带**。此前这里只发
     // accept + authorization，国际版的积分查询因此少了 machine 三件套。
-    const resp = await this.fetchImpl(url, {
-      headers: {
-        accept: 'application/json',
-        authorization: `Bearer ${oauthToken}`,
-        ...(await this.deviceRiskHeaders()),
+    const result = await this.sendSashRequest(
+      credential,
+      holder,
+      url,
+      async (authorization) => ({
+        headers: {
+          accept: 'application/json',
+          authorization,
+          ...(await this.deviceRiskHeaders()),
+        },
+        ...(signal === undefined ? {} : { signal }),
+      }),
+      signal,
+      {
+        retryUnauthorized: true,
+        missingTokenMessage: '两次令牌交换都没有拿到可用令牌，无法查询用量',
       },
-      ...(signal === undefined ? {} : { signal }),
-    })
-    const text = await resp.text()
-    if (resp.status !== 200) {
-      throw new QoderUpstreamError(classifyFailure(resp.status, text), `请求失败: HTTP ${resp.status} ${truncate(text, 200)}`, resp.status, deepestBusinessCode(text))
+    )
+    if (result.status !== 200) {
+      throw new QoderUpstreamError(classifyFailure(result.status, result.text), `请求失败: HTTP ${result.status} ${truncate(result.text, 200)}`, result.status, deepestBusinessCode(result.text))
     }
     try {
-      return JSON.parse(text) as Record<string, unknown>
+      return JSON.parse(result.text) as Record<string, unknown>
     } catch {
-      throw new QoderUpstreamError('unknown', `响应不是 JSON: ${truncate(text, 200)}`, resp.status)
+      throw new QoderUpstreamError('unknown', `响应不是 JSON: ${truncate(result.text, 200)}`, result.status)
     }
   }
 
@@ -1042,7 +1200,7 @@ export class QoderUpstreamClient {
   async fetchCampaignFeed(credential: string, signal?: AbortSignal): Promise<QoderCampaignFeed> {
     const holder = await this.ensureSession(credential)
     const url = `${this.region.openapi}${this.region.campaignsPath}${CAMPAIGNS_QUERY}`
-    const data = await this.sashRequest('GET', holder, url, undefined, signal)
+    const data = await this.sashRequest('GET', credential, holder, url, undefined, signal)
     const rows = Array.isArray(data.campaigns)
       ? data.campaigns
       : Array.isArray((data.data as Record<string, unknown> | undefined)?.campaigns)
@@ -1087,7 +1245,7 @@ export class QoderUpstreamClient {
     const holder = await this.ensureSession(credential)
     const url = `${this.region.openapi}${this.region.campaignsPath}/${encodeURIComponent(claimable.campaignId)}/claim`
     try {
-      const data = await this.sashRequest('POST', holder, url, {}, signal)
+      const data = await this.sashRequest('POST', credential, holder, url, {}, signal)
       // 上游用 `status` 回报领取结果；`CLAIMED` 才算成功。
       if (String(data.status ?? '') === 'CLAIMED') {
         return {
@@ -1125,39 +1283,84 @@ export class QoderUpstreamClient {
    */
   private async sashRequest(
     method: 'GET' | 'POST',
+    credential: string,
     holder: QoderSessionHolder,
     url: string,
     body: unknown,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    // 同上：签到也是 sash 面。
-    const oauthToken = this.sashBearerOf(holder)
-    if (oauthToken === '') {
-      throw new QoderUpstreamError('auth', '两次令牌交换都没有拿到可用令牌，无法访问签到接口', 401)
-    }
-    const resp = await this.fetchImpl(url, {
-      method,
-      headers: {
-        authorization: `Bearer ${oauthToken}`,
-        'cosy-clienttype': SASH_CLIENT_TYPE,
-        accept: 'application/json',
-        'accept-language': 'zh-CN',
-        'user-agent': SASH_USER_AGENT,
-        ...(await this.deviceRiskHeaders()),
-        ...(method === 'POST' ? { 'content-type': 'application/json', origin: this.region.openapi } : {}),
+    const result = await this.sendSashRequest(
+      credential,
+      holder,
+      url,
+      async (authorization) => ({
+        method,
+        headers: {
+          authorization,
+          'cosy-clienttype': SASH_CLIENT_TYPE,
+          accept: 'application/json',
+          'accept-language': 'zh-CN',
+          'user-agent': SASH_USER_AGENT,
+          ...(await this.deviceRiskHeaders()),
+          ...(method === 'POST' ? { 'content-type': 'application/json', origin: this.region.openapi } : {}),
+        },
+        ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+        ...(signal === undefined ? {} : { signal }),
+      }),
+      signal,
+      {
+        // 只有 GET（用量 / 活动列表）可安全重放；签到 POST 的结果可能已经生效，
+        // 401 时只刷新令牌，绝不重发 POST（问题 05）。
+        retryUnauthorized: method === 'GET',
+        missingTokenMessage: '两次令牌交换都没有拿到可用令牌，无法访问签到接口',
       },
-      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-      ...(signal === undefined ? {} : { signal }),
-    })
-    const text = await resp.text()
-    if (resp.status !== 200 && resp.status !== 201) {
-      throw new QoderUpstreamError(classifyFailure(resp.status, text), `请求失败: HTTP ${resp.status} ${truncate(text, 200)}`, resp.status, deepestBusinessCode(text))
+    )
+    if (result.status !== 200 && result.status !== 201) {
+      throw new QoderUpstreamError(classifyFailure(result.status, result.text), `请求失败: HTTP ${result.status} ${truncate(result.text, 200)}`, result.status, deepestBusinessCode(result.text))
     }
     try {
-      return JSON.parse(text) as Record<string, unknown>
+      return JSON.parse(result.text) as Record<string, unknown>
     } catch {
-      throw new QoderUpstreamError('unknown', `响应不是 JSON: ${truncate(text, 200)}`, resp.status)
+      throw new QoderUpstreamError('unknown', `响应不是 JSON: ${truncate(result.text, 200)}`, result.status)
     }
+  }
+
+  /**
+   * `sash` 请求的统一发送层（问题 05）：独立检查 / 刷新专用令牌；401 时刷新；
+   * 只有 `retryUnauthorized`（GET 读接口）才在拿到**新令牌**后重放一次。
+   *
+   * 签到 POST 不在 401 后重放：上游可能已经处理了领取，重放有重复副作用风险。
+   * 仍然刷新一次把新令牌留给下一次调用，错误按原响应照常抛出。
+   */
+  private async sendSashRequest(
+    credential: string,
+    holder: QoderSessionHolder,
+    url: string,
+    buildInit: (authorization: string) => Promise<RequestInit> | RequestInit,
+    signal: AbortSignal | undefined,
+    options: { retryUnauthorized: boolean; missingTokenMessage: string },
+  ): Promise<{ status: number; text: string }> {
+    await this.ensureSashToken(credential, holder)
+    let token = this.sashBearerOf(holder)
+    if (token === '') {
+      throw new QoderUpstreamError('auth', options.missingTokenMessage, 401)
+    }
+    const send = async (): Promise<{ status: number; text: string }> => {
+      const init = await buildInit(`Bearer ${token}`)
+      const resp = await withNetworkGuard('sash 请求网络失败', signal, () => this.fetchImpl(url, init))
+      const text = await withNetworkGuard('sash 响应读取网络失败', signal, () => resp.text())
+      return { status: resp.status, text }
+    }
+    let result = await send()
+    if (result.status === 401) {
+      const previousToken = token
+      await this.refreshSashToken(credential, holder)
+      token = this.sashBearerOf(holder)
+      if (options.retryUnauthorized && token !== '' && token !== previousToken) {
+        result = await send()
+      }
+    }
+    return result
   }
 
   /**
@@ -1236,11 +1439,12 @@ export class QoderUpstreamClient {
       'cosy-machineid': holder.session.machineId,
       'cosy-machinetoken': holder.session.machineToken,
     }
-    const resp = await this.fetchImpl(url, {
-      headers,
-      ...(signal === undefined ? {} : { signal }),
-    })
-    const text = await resp.text()
+    const resp = await withNetworkGuard('请求网络失败', signal, () =>
+      this.fetchImpl(url, {
+        headers,
+        ...(signal === undefined ? {} : { signal }),
+      }))
+    const text = await withNetworkGuard('响应读取网络失败', signal, () => resp.text())
     if (resp.status !== 200) {
       throw new QoderUpstreamError(classifyFailure(resp.status, text), `请求失败: HTTP ${resp.status} ${truncate(text, 200)}`, resp.status, deepestBusinessCode(text))
     }
@@ -2002,6 +2206,86 @@ function parseJson(text: string): unknown {
     return JSON.parse(text) as unknown
   } catch {
     return undefined
+  }
+}
+
+/**
+ * 传输层错误的窄判据（问题 03）。
+ *
+ * 原生 `fetch` 在网络失败时抛 `TypeError: fetch failed`（真正原因在 `cause`
+ * 里，如 `ECONNRESET`）；读响应体时可能抛 `TypeError: terminated`，读流时
+ * 可能直接是带 `ECONNRESET` / `UND_ERR_SOCKET` 的系统错误。它们此前原样穿透
+ * 到 shim，被当成「非上游错误」回 500：不能换号、不调 `onServingFailure`。
+ *
+ * **只认传输特征，不把编程错误都吞掉**：没有这些特征（或没有传输 cause）的
+ * `TypeError`（如 `Cannot read properties of undefined`）照旧原样抛出；已分类
+ * 的 `QoderUpstreamError`、`AbortError` 主动取消同样原样抛出。
+ */
+const NETWORK_ERROR_CODE_PATTERN = /^(?:ECONN[A-Z]+|EAI_[A-Z_]+|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|EPIPE|ETIMEDOUT|ERR_SOCKET_CLOSED|ERR_STREAM_PREMATURE_CLOSE|UND_ERR_[A-Z_]+)$/u
+const NETWORK_ERROR_MESSAGE_PATTERN = /\b(?:fetch failed|terminated|socket hang up|ECONN[A-Z]+|other side closed|premature close|connection (?:reset|closed|lost|refused)|network error|UND_ERR_[A-Z_]+)\b/iu
+
+function isAbortFailure(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const record = error as { name?: unknown; code?: unknown }
+  return record.name === 'AbortError' || record.code === 'ABORT_ERR'
+}
+
+function isTransportFailure(error: unknown, depth = 0): boolean {
+  if (error === null || typeof error !== 'object' || depth > 4) return false
+  const record = error as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown; errors?: unknown }
+  const code = typeof record.code === 'string' ? record.code : ''
+  const message = typeof record.message === 'string' ? record.message : ''
+  if (code !== '' && NETWORK_ERROR_CODE_PATTERN.test(code)) return true
+  if (message !== '' && NETWORK_ERROR_MESSAGE_PATTERN.test(message)) return true
+  if (record.name === 'NetworkError') return true
+  if (record.cause !== undefined && isTransportFailure(record.cause, depth + 1)) return true
+  if (Array.isArray(record.errors) && record.errors.some(item => isTransportFailure(item, depth + 1))) return true
+  return false
+}
+
+/** 把传输错误及其 cause 链压成一条可读、脱敏后的诊断文案（保留 code）。 */
+function describeTransportFailure(error: unknown): string {
+  const parts: string[] = []
+  const seen = new Set<unknown>()
+  let current: unknown = error
+  for (let depth = 0; depth < 4 && current !== null && typeof current === 'object' && !seen.has(current); depth += 1) {
+    seen.add(current)
+    const record = current as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown }
+    const name = typeof record.name === 'string' ? record.name : ''
+    const message = typeof record.message === 'string' ? record.message : ''
+    const code = typeof record.code === 'string' ? record.code : ''
+    const piece = [name, message, code === '' ? '' : `(${code})`].filter(part => part !== '').join(' ')
+    if (piece !== '') parts.push(piece)
+    current = record.cause
+  }
+  const text = parts.length > 0 ? parts.join(' <- ') : String(error)
+  return truncate(text, 240)
+}
+
+/**
+ * 把一次网络边界异常映射成 `QoderUpstreamError('network')`；不该映射的原样返回。
+ *
+ * `signal?.aborted` 必须最先看：主动取消时 fetch / reader 可能抛 `AbortError`，
+ * 也可能抛传输形状的 TypeError，两种都保持原样——调用方据 `signal.aborted`
+ * 判断「这是客户端断开，不是账号的错」。
+ */
+function networkFailureOf(error: unknown, context: string, signal?: AbortSignal): unknown {
+  if (isQoderUpstreamError(error)) return error
+  if (signal?.aborted === true || isAbortFailure(error)) return error
+  if (!isTransportFailure(error)) return error
+  return new QoderUpstreamError('network', `${context}: ${describeTransportFailure(error)}`, 0)
+}
+
+/** 包住 fetch / 读 body 的窄边界：只转换传输层异常。 */
+async function withNetworkGuard<T>(
+  context: string,
+  signal: AbortSignal | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run()
+  } catch (error) {
+    throw networkFailureOf(error, context, signal)
   }
 }
 

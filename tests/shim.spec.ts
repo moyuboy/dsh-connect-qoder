@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { classifyPiAiError, hostRendersOwnCopy, verifyFixtureAgainstInstalledHost } from './host-piai.ts'
 import { createQoderShim, hostFailureMessage, hostFailureMessageOf, hostMessageText, retryAfterNote, type QoderShim, type QoderShimOptions, type QoderServingAccount } from '../src/shim.ts'
 import { failoverNoticeText } from '../src/failover-notice.ts'
-import { QoderUpstreamError, classifyFailure, type QoderUpstreamClient, type UpstreamErrorKind } from '../src/upstream.ts'
+import { QoderUpstreamClient, QoderUpstreamError, classifyFailure, type UpstreamErrorKind } from '../src/upstream.ts'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
@@ -1298,5 +1298,305 @@ describe('onConversationRequest usage reporting', () => {
     expect(bad.status).toBe(429)
     await bad.text()
     expect(reports.length).toBe(1)
+  })
+})
+
+describe('有效输出契约（问题 02）：空流 / 仅角色帧 / 仅统计帧不算成功', () => {
+  function deltaOf(overrides: Partial<Delta>): Delta {
+    return {
+      role: '',
+      content: '',
+      reasoningContent: '',
+      toolCalls: undefined,
+      inputTokens: 0,
+      outputTokens: 0,
+      ...overrides,
+    }
+  }
+
+  function scriptedUpstream(
+    script: (credential: string, options: { onDelta: (delta: Delta) => void }) => void | Promise<void>,
+    calls: string[] = [],
+  ): QoderUpstreamClient {
+    return {
+      chatStream: async (credential: string, _modelKey: string, _messages: unknown[], options: { onDelta: (delta: Delta) => void }) => {
+        calls.push(credential)
+        await script(credential, options)
+      },
+    } as unknown as QoderUpstreamClient
+  }
+
+  it('空流：回非 200 JSON，不补成功结束帧、不上报用量', async () => {
+    const reports: Array<Record<string, unknown>> = []
+    const failures: Array<[string, UpstreamErrorKind]> = []
+    const shim = await startShim({
+      upstream: scriptedUpstream(() => {}),
+      onServingFailure: (id, kind) => { failures.push([id, kind]) },
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(502)
+    expect(resp.headers.get('content-type')).toContain('application/json')
+    const data = (await resp.json()) as { error: { code: string, message: string } }
+    expect(data.error.code).toBe('upstream_error')
+    expect(data.error.message).toContain('transient')
+    expect(reports).toEqual([])
+    expect(failures).toEqual([['default', 'transient']])
+  })
+
+  it('仅角色帧 + 仅统计帧：同样回非 200 JSON、不上报用量', async () => {
+    const reports: Array<Record<string, unknown>> = []
+    const shim = await startShim({
+      upstream: scriptedUpstream((_credential, options) => {
+        options.onDelta(deltaOf({ role: 'assistant' }))
+        options.onDelta(deltaOf({ inputTokens: 12, outputTokens: 0 }))
+      }),
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(502)
+    expect(resp.headers.get('content-type')).toContain('application/json')
+    expect(reports).toEqual([])
+  })
+
+  it('换号：空流不占用首字节，后继账号正常交付且只上报一次成功用量', async () => {
+    const accountA: QoderServingAccount = { accountId: 'acc-a', accountName: 'A', pat: 'pt-a' }
+    const accountB: QoderServingAccount = { accountId: 'acc-b', accountName: 'B', pat: 'pt-b' }
+    const calls: string[] = []
+    const reports: Array<Record<string, unknown>> = []
+    const failures: Array<[string, UpstreamErrorKind]> = []
+    const shim = await startShim({
+      upstream: scriptedUpstream((credential, options) => {
+        if (credential === 'pt-a') {
+          options.onDelta(deltaOf({ role: 'assistant' }))
+          options.onDelta(deltaOf({ inputTokens: 12, outputTokens: 0 }))
+          return
+        }
+        options.onDelta(delta('来自 B 的回答'))
+      }, calls),
+      resolveServing: async () => accountA,
+      failoverAccount: async tried => (tried.includes('acc-b') ? undefined : accountB),
+      onServingFailure: (id, kind) => { failures.push([id, kind]) },
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    const text = await resp.text()
+    expect(text).toContain('来自 B 的回答')
+    expect(text).toContain('"finish_reason":"stop"')
+    expect(calls).toEqual(['pt-a', 'pt-b'])
+    expect(failures).toEqual([['acc-a', 'transient']])
+    expect(reports).toHaveLength(1)
+    expect(reports[0]).toMatchObject({ accountId: 'acc-b' })
+  })
+
+  it('仅推理 / 仅工具调用仍是有效输出，不能误杀', async () => {
+    const reasoningShim = await startShim({
+      upstream: scriptedUpstream((_credential, options) => {
+        options.onDelta(deltaOf({ role: 'assistant', reasoningContent: '思考过程' }))
+      }),
+    })
+    const reasoningResp = await chat(reasoningShim, {})
+    expect(reasoningResp.status).toBe(200)
+    const reasoningText = await reasoningResp.text()
+    expect(reasoningText).toContain('思考过程')
+    const reasoningChunks = parseSse(reasoningText) as Array<{ choices?: Array<{ finish_reason?: string | null }> }>
+    expect(reasoningChunks.at(-1)?.choices?.[0]?.finish_reason).toBe('stop')
+
+    const toolCalls = [{ id: 'call-1', type: 'function', function: { name: 'f', arguments: '{}' } }]
+    const toolShim = await startShim({
+      upstream: scriptedUpstream((_credential, options) => {
+        options.onDelta(deltaOf({ role: 'assistant', toolCalls }))
+      }),
+    })
+    const toolResp = await chat(toolShim, {})
+    expect(toolResp.status).toBe(200)
+    const toolText = await toolResp.text()
+    expect(toolText).toContain('call-1')
+    const toolChunks = parseSse(toolText) as Array<{ choices?: Array<{ finish_reason?: string | null }> }>
+    expect(toolChunks.at(-1)?.choices?.[0]?.finish_reason).toBe('tool_calls')
+  })
+
+  it('角色帧先到、内容帧后到：内容到达后按序转发', async () => {
+    const shim = await startShim({
+      upstream: scriptedUpstream((_credential, options) => {
+        options.onDelta(deltaOf({ role: 'assistant' }))
+        options.onDelta(deltaOf({ content: 'hi' }))
+      }),
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    const chunks = parseSse(await resp.text()) as Array<{
+      choices?: Array<{ delta?: Record<string, unknown>, finish_reason?: string | null }>
+    }>
+    expect(chunks[0]?.choices?.[0]?.delta?.role).toBe('assistant')
+    expect(chunks[1]?.choices?.[0]?.delta?.content).toBe('hi')
+    expect(chunks.at(-1)?.choices?.[0]?.finish_reason).toBe('stop')
+  })
+})
+
+describe('网络故障边界（问题 03）：原生 fetch 失败可换号、可记失败、写出后不重放', () => {
+  const accountA: QoderServingAccount = { accountId: 'acc-a', accountName: 'A', pat: 'pt-a' }
+  const accountB: QoderServingAccount = { accountId: 'acc-b', accountName: 'B', pat: 'pt-b' }
+
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status, headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  function sseResponse(text: string): Response {
+    const frame = `data: ${JSON.stringify({
+      headers: {},
+      body: JSON.stringify({ choices: [{ delta: { role: 'assistant', content: text } }] }),
+      statusCodeValue: 200,
+    })}\n\n`
+    return new Response(frame, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+
+  function exchanges(url: string): Response | undefined {
+    if (url.includes('/api/v1/jobToken/exchange')) {
+      return jsonResponse({
+        token: 'jt-SASH',
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+      })
+    }
+    if (url.includes('/algo/api/v3/user/jobToken')) {
+      return jsonResponse({
+        id: 'u1', name: 'n', expireTime: Date.now() + 86_400_000,
+        securityOauthToken: 'jt-CHAT', refreshToken: 'r', userType: 'personal_standard',
+      })
+    }
+    return undefined
+  }
+
+  it('真实上游：首个账号令牌交换遇到 fetch TypeError 时换号并记 network 失败', async () => {
+    let jobTokenCalls = 0
+    let chatCalls = 0
+    const failures: Array<[string, UpstreamErrorKind]> = []
+    const reports: Array<Record<string, unknown>> = []
+    const fetchImpl = (async (url: string | URL) => {
+      const u = String(url)
+      if (u.includes('/api/v1/jobToken/exchange')) {
+        return jsonResponse({
+          token: 'jt-SASH',
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        })
+      }
+      if (u.includes('/algo/api/v3/user/jobToken')) {
+        jobTokenCalls += 1
+        if (jobTokenCalls === 1) {
+          throw new TypeError('fetch failed', {
+            cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+          })
+        }
+        return jsonResponse({
+          id: 'u1', name: 'n', expireTime: Date.now() + 86_400_000,
+          securityOauthToken: 'jt-CHAT', refreshToken: 'r', userType: 'personal_standard',
+        })
+      }
+      if (u.includes('/agent_chat_generation')) {
+        chatCalls += 1
+        return sseResponse('来自 B 的回答')
+      }
+      return jsonResponse({})
+    }) as unknown as typeof fetch
+    const shim = await startShim({
+      upstream: new QoderUpstreamClient('cn', { fetch: fetchImpl }),
+      resolveServing: async () => accountA,
+      failoverAccount: async tried => (tried.includes('acc-b') ? undefined : accountB),
+      onServingFailure: (id, kind) => { failures.push([id, kind]) },
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    const text = await resp.text()
+    expect(text).toContain('来自 B 的回答')
+    expect(jobTokenCalls).toBe(2)
+    expect(chatCalls).toBe(1)
+    expect(failures).toEqual([['acc-a', 'network']])
+    expect(reports).toHaveLength(1)
+    expect(reports[0]).toMatchObject({ accountId: 'acc-b' })
+  })
+
+  it('真实上游：全部账号网络不可用时有限尝试后回 502 JSON，不无限重试', async () => {
+    let jobTokenCalls = 0
+    const failures: Array<[string, UpstreamErrorKind]> = []
+    const fetchImpl = (async (url: string | URL) => {
+      const u = String(url)
+      if (u.includes('jobToken')) {
+        jobTokenCalls += 1
+        throw new TypeError('fetch failed')
+      }
+      return sseResponse('不应该到这里')
+    }) as unknown as typeof fetch
+    const shim = await startShim({
+      upstream: new QoderUpstreamClient('cn', { fetch: fetchImpl }),
+      resolveServing: async () => accountA,
+      failoverAccount: async tried => (tried.length === 1 ? accountB : undefined),
+      onServingFailure: (id, kind) => { failures.push([id, kind]) },
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(502)
+    expect(resp.headers.get('content-type')).toContain('application/json')
+    const data = (await resp.json()) as { error: { code: string, message: string } }
+    expect(data.error.code).toBe('connection_error')
+    expect(data.error.message).toContain('network')
+    expect(jobTokenCalls).toBe(2)
+    expect(failures).toEqual([['acc-a', 'network'], ['acc-b', 'network']])
+  })
+
+  it('真实上游：写出内容后连接重置留在流内，不换号不重放', async () => {
+    let chatCalls = 0
+    let failoverCalls = 0
+    const reports: Array<Record<string, unknown>> = []
+    const encoder = new TextEncoder()
+    const fetchImpl = (async (url: string | URL) => {
+      const u = String(url)
+      const exchange = exchanges(u)
+      if (exchange !== undefined) return exchange
+      if (u.includes('/agent_chat_generation')) {
+        chatCalls += 1
+        let sent = false
+        const body = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sent) {
+              sent = true
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+                headers: {},
+                body: JSON.stringify({ choices: [{ delta: { role: 'assistant', content: '部分回答' } }] }),
+                statusCodeValue: 200,
+              })}\n\n`))
+              return
+            }
+            controller.error(new TypeError('terminated', {
+              cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+            }))
+          },
+        })
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }
+      return jsonResponse({})
+    }) as unknown as typeof fetch
+    const shim = await startShim({
+      upstream: new QoderUpstreamClient('cn', { fetch: fetchImpl }),
+      resolveServing: async () => accountA,
+      failoverAccount: async () => {
+        failoverCalls += 1
+        return accountB
+      },
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const resp = await chat(shim, {})
+    expect(resp.status).toBe(200)
+    const chunks = parseSse(await resp.text()) as Array<{
+      error?: { code?: string }
+      choices?: Array<{ delta?: Record<string, unknown> }>
+    }>
+    expect(JSON.stringify(chunks)).toContain('部分回答')
+    expect(chunks.find(chunk => chunk.error !== undefined)?.error?.code).toBe('connection_error')
+    expect(chatCalls).toBe(1)
+    expect(failoverCalls).toBe(0)
+    expect(reports).toEqual([])
   })
 })

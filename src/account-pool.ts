@@ -26,7 +26,7 @@
 
 import type { QoderWebPoolExclusion } from './status-paths.ts'
 import type { QoderWebProbeOutcome } from './status-paths.ts'
-import type { QoderPromotion } from './promo.ts'
+import { trustedPriceFactorOf, type QoderPromotion } from './promo.ts'
 
 /**
  * Which of the pool's writers produced a measurement.
@@ -566,22 +566,23 @@ export function poolModelOf(model: {
   key: string
   displayName: string
   isFree?: boolean | undefined
-  priceFactor?: number | undefined
+  priceFactor?: number | null | undefined
   contextWindow: number
   promotion?: QoderPromotion | undefined
 }): QoderPoolModel {
+  // 免费语义唯一地来自 isFree（-> 0）或可信的显式 0；未知（null/缺失/非法）
+  // 不写字段，绝不默认成 1，也不会被 pickFreeModel 误当作免费。
+  const priceFactor = model.isFree === true ? 0 : trustedPriceFactorOf(model.priceFactor)
   return {
     id: model.key,
     name: model.displayName,
-    // 「免费即 0」是 resolveTargetModel 的契约；付费模型透传**基准**倍率，让选项
-    // 标签能定价（`名字 (x0.79)`）；`priceFactor` 缺席时不写字段 —— 缺席**不是**
-    // 免费，这是「绝不悄悄花用户积分」那条规矩的投影层半边。
+    // 「免费即 0」是 resolveTargetModel 的契约；付费模型透传**基准**倍率（保留
+    // 原始精度，不做展示舍入），让选项标签能定价（`名字 (x0.79)`）；未知/非法
+    // 时不写字段 —— 缺席**不是**免费，这是「绝不悄悄花用户积分」的投影层半边。
     // issue #41：活动折扣价只放在旁边的 `promotion` 里给 UI 现算，绝不折叠进
     // `creditMultiplier`——那样一个「基准收费、活动期免费」的模型会被当成免费
     // 反复探测，静默烧掉真实积分。
-    ...model.isFree === true
-      ? { creditMultiplier: 0 }
-      : model.priceFactor === undefined ? {} : { creditMultiplier: model.priceFactor },
+    ...priceFactor === null ? {} : { creditMultiplier: priceFactor },
     contextWindow: model.contextWindow,
     ...model.promotion === undefined ? {} : { promotion: model.promotion },
   }

@@ -41,7 +41,7 @@ import type { AddressInfo } from 'node:net'
 import { timingSafeEqual } from 'node:crypto'
 import { randomBytes } from 'node:crypto'
 import type { QoderUpstreamClient, QoderChatDelta, QoderQueueState, UpstreamErrorKind } from './upstream.ts'
-import { QoderUpstreamError, isQoderUpstreamError, upstreamUnavailableOf } from './upstream.ts'
+import { QoderUpstreamError, hasMeaningfulOutput, isQoderUpstreamError, upstreamUnavailableOf } from './upstream.ts'
 import type { QoderModelInfo } from './catalog.ts'
 import { shouldAnnounceFailover } from './failover-notice.ts'
 
@@ -719,6 +719,15 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
        * 报过就记下来（含 0），不再被后面的帧覆盖成别的数。
        */
       let cachedTokens: number | undefined
+      /**
+       * 首个有效输出到达前的帧（角色 / usage 统计，问题 02）。
+       *
+       * 与上游 `chatStream` 同一条取舍：只收到角色帧时若立刻 `writeHead(200)`
+       * 提交响应，随后上游空流 / 错误就只能进流，既不能换号、也会被包装成
+       * 一次成功回答。攒到首个有效输出再写头并按序补发；整条流都没有有效
+       * 输出则连同这些帧一起按上游故障处理（`wroteAny` 仍为 false，可换号）。
+       */
+      const pendingDeltas: QoderChatDelta[] = []
       try {
         await upstream.chatStream(serving.pat, key, messages, {
           ...(tools === undefined ? {} : { tools }),
@@ -729,6 +738,10 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
           signal: controller.signal,
           onDelta: (delta) => {
             if (!wroteAny) {
+              if (!hasMeaningfulOutput(delta)) {
+                pendingDeltas.push(delta)
+                return
+              }
               res.writeHead(200, {
                 'Content-Type': 'text/event-stream',
                 'Cache-Control': 'no-cache',
@@ -751,19 +764,25 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
               notice = undefined
               wroteAny = true
               wroteBytes = true
+              for (const buffered of pendingDeltas) writeForwardedDelta(buffered)
+              pendingDeltas.length = 0
             }
-            if (delta.inputTokens > 0) inputTokens = delta.inputTokens
-            if (delta.outputTokens > 0) outputTokens = delta.outputTokens
-            // `!== undefined`（而不是 `> 0`）：上游报「0 个命中」是有效答案，
-            // 而「这一帧没报」才是 undefined。两者在宿主那里含义不同。
-            if (delta.cachedTokens !== undefined) cachedTokens = delta.cachedTokens
-            if (delta.toolCalls !== undefined) hasToolCalls = true
-            writeDeltaChunk(res, requestId, created, model, delta)
+            writeForwardedDelta(delta)
           },
         })
         // chatStream 正常结束：统计块 + [DONE]。finish_reason 依据是否出现过
         // tool_call；有 token 统计时附带 usage。
         if (res.destroyed) return
+        if (!wroteAny) {
+          // 上游返回了（或 stub 模拟了）一条没有任何有效输出的流：不能补
+          // `finish_reason: 'stop'`、不能上报成功用量。按上游故障抛出，走下面
+          // 的失败分支（首字节未写，仍可换号）。
+          throw new QoderUpstreamError(
+            'transient',
+            '上游流结束但没有有效输出（content / reasoning_content / tool_calls 均为空）',
+            502,
+          )
+        }
         const done = makeChunk(requestId, created, model)
         done.choices[0]!.finish_reason = hasToolCalls ? 'tool_calls' : 'stop'
         if (inputTokens > 0 || outputTokens > 0) {
@@ -938,6 +957,22 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
         }
         // 非上游错误（组装问题等）：交外层统一 500。
         throw error
+      }
+
+      /**
+       * 转发一条已到达有效输出阶段的增量，并累计用量 / tool_call 标记。
+       *
+       * 从 `onDelta` 里抽出来，是为了让缓冲的角色 / 统计帧与当前帧走同一条
+       * 记账与写出路径（否则补发的 token 统计不会进最终 usage）。
+       */
+      function writeForwardedDelta(delta: QoderChatDelta): void {
+        if (delta.inputTokens > 0) inputTokens = delta.inputTokens
+        if (delta.outputTokens > 0) outputTokens = delta.outputTokens
+        // `!== undefined`（而不是 `> 0`）：上游报「0 个命中」是有效答案，
+        // 而「这一帧没报」才是 undefined。两者在宿主那里含义不同。
+        if (delta.cachedTokens !== undefined) cachedTokens = delta.cachedTokens
+        if (delta.toolCalls !== undefined) hasToolCalls = true
+        writeDeltaChunk(res, requestId, created, model, delta)
       }
     }
   }

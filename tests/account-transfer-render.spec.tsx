@@ -48,6 +48,35 @@ async function openExport(el: HTMLElement): Promise<HTMLElement> {
   return dialog!
 }
 
+function deferred<T>(): { promise: Promise<T>, resolve: (value: T | PromiseLike<T>) => void } {
+  let resolve!: (value: T | PromiseLike<T>) => void
+  const promise = new Promise<T>((res) => { resolve = res })
+  return { promise, resolve }
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+  })
+}
+
+async function openImport(el: HTMLElement): Promise<HTMLElement> {
+  const button = Array.from(el.querySelectorAll<HTMLButtonElement>('.dsm-qoder-bar-actions button'))[1]
+  expect(button).toBeDefined()
+  await act(async () => { button!.click() })
+  const dialog = el.querySelector<HTMLElement>('.dsm-qoder-transfer-dialog')
+  expect(dialog).not.toBeNull()
+  return dialog!
+}
+
+async function chooseFile(input: HTMLInputElement, file: unknown): Promise<void> {
+  Object.defineProperty(input, 'files', {
+    configurable: true,
+    value: [file],
+  })
+  await act(async () => { input.dispatchEvent(new Event('change', { bubbles: true })) })
+}
+
 beforeEach(() => {
   fetchMock.mockReset()
   downloadClick.mockReset()
@@ -253,5 +282,270 @@ describe('AccountTransfer 导入与跨区域', () => {
     } finally {
       // mounted by `mount`; afterEach unmounts
     }
+  })
+})
+
+describe('AccountTransfer 导入快照', () => {
+  it('换文件立即清空旧预览；新文件预览失败不保留旧预览/选择，确认按钮也不存在', async () => {
+    const bText = deferred<string>()
+    const previewBodies: string[] = []
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('action=preview')) {
+        const body = JSON.parse(String(init?.body)) as { text: string }
+        previewBodies.push(body.text)
+        if (body.text === 'file-a') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accounts: [
+                { index: 0, uid: 'u0', nickname: 'Alpha', email: '', hasToken: true, domain: 'qoder.com.cn' },
+                { index: 1, uid: 'u1', nickname: 'Beta', email: '', hasToken: true, domain: 'qoder.com.cn' },
+              ],
+              total: 2,
+            }),
+          } as Response
+        }
+        return { ok: false, status: 400, json: async () => ({ error: 'broken file b' }) } as Response
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const dialog = await openImport(el)
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    await chooseFile(input, { name: 'a.json', text: async () => 'file-a' })
+    await settle()
+    expect(dialog.querySelectorAll('.dsm-qoder-transfer-list input[type="checkbox"]')).toHaveLength(2)
+    expect(dialog.textContent).toContain('Alpha')
+
+    // 换到 B：B 的文本还没读完，A 的预览与选择就必须已经清空。
+    await chooseFile(input, { name: 'b.json', text: async () => bText.promise })
+    expect(dialog.querySelector('.dsm-qoder-transfer-list')).toBeNull()
+    expect(dialog.textContent).not.toContain('Alpha')
+    expect(dialog.querySelector('.dsm-qoder-transfer-dialog-actions')).toBeNull()
+
+    await act(async () => { bText.resolve('file-b') })
+    await settle()
+    expect(previewBodies).toEqual(['file-a', 'file-b'])
+    expect(dialog.textContent).toContain('row.transferError')
+    expect(dialog.textContent).toContain('broken file b')
+    expect(dialog.querySelector('.dsm-qoder-transfer-list')).toBeNull()
+    expect(dialog.textContent).not.toContain('Alpha')
+    expect(dialog.querySelector('.dsm-qoder-transfer-dialog-actions')).toBeNull()
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('action=import'))).toHaveLength(0)
+  })
+
+  it('确认只提交成功预览绑定的快照文本与索引，不再读取 fileInput', async () => {
+    const importBodies: { text: string, indexes: number[] }[] = []
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('action=preview')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accounts: [
+              { index: 2, uid: 'u2', nickname: 'Alpha', email: '', hasToken: true, domain: 'qoder.com.cn' },
+              { index: 7, uid: 'u7', nickname: 'Beta', email: '', hasToken: true, domain: 'qoder.com.cn' },
+            ],
+            total: 2,
+          }),
+        } as Response
+      }
+      if (url.includes('action=import')) {
+        importBodies.push(JSON.parse(String(init?.body)) as { text: string, indexes: number[] })
+        return { ok: true, status: 200, json: async () => ({ imported: 1, skipped: 0 }) } as Response
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const dialog = await openImport(el)
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    await chooseFile(input, { name: 'a.json', text: async () => 'file-a' })
+    await settle()
+    const boxes = Array.from(dialog.querySelectorAll<HTMLInputElement>('.dsm-qoder-transfer-list input[type="checkbox"]'))
+    expect(boxes).toHaveLength(2)
+    expect(boxes[0]!.checked).toBe(true)
+    expect(boxes[1]!.checked).toBe(true)
+    await act(async () => { boxes[1]!.click() })
+    expect(dialog.querySelector('.dsm-qoder-transfer-dialog-actions')?.textContent).toContain('count=1')
+
+    // 预览成功后输入框被换成另一个文件（不触发 change）：确认仍只能用 A 的预览快照。
+    Object.defineProperty(input, 'files', {
+      configurable: true,
+      value: [{ name: 'b.json', text: async () => 'file-b' }],
+    })
+    const confirm = dialog.querySelector<HTMLButtonElement>('.dsm-qoder-transfer-dialog-actions button:last-child')!
+    await act(async () => { confirm.click() })
+    await settle()
+    expect(importBodies).toEqual([{ text: 'file-a', indexes: [2] }])
+  })
+
+  it('旧文件的预览响应晚到时不覆盖新文件的预览与选择', async () => {
+    const aResponse = deferred<Response>()
+    const importBodies: { text: string, indexes: number[] }[] = []
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('action=preview')) {
+        const body = JSON.parse(String(init?.body)) as { text: string }
+        if (body.text === 'file-a') return aResponse.promise
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accounts: [{ index: 5, uid: 'u5', nickname: 'Bravo', email: '', hasToken: true, domain: 'qoder.com.cn' }],
+            total: 1,
+          }),
+        } as Response
+      }
+      if (url.includes('action=import')) {
+        importBodies.push(JSON.parse(String(init?.body)) as { text: string, indexes: number[] })
+        return { ok: true, status: 200, json: async () => ({ imported: 1, skipped: 0 }) } as Response
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const dialog = await openImport(el)
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    await chooseFile(input, { name: 'a.json', text: async () => 'file-a' })
+    await settle()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await chooseFile(input, { name: 'b.json', text: async () => 'file-b' })
+    await settle()
+    expect(dialog.textContent).toContain('Bravo')
+    expect(dialog.textContent).not.toContain('Alpha')
+
+    await act(async () => {
+      aResponse.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accounts: [{ index: 0, uid: 'u0', nickname: 'Alpha', email: '', hasToken: true, domain: 'qoder.com.cn' }],
+          total: 1,
+        }),
+      } as Response)
+      await aResponse.promise
+    })
+    await settle()
+    expect(dialog.textContent).toContain('Bravo')
+    expect(dialog.textContent).not.toContain('Alpha')
+    const boxes = Array.from(dialog.querySelectorAll<HTMLInputElement>('.dsm-qoder-transfer-list input[type="checkbox"]'))
+    expect(boxes).toHaveLength(1)
+    expect(boxes[0]!.checked).toBe(true)
+    const confirm = dialog.querySelector<HTMLButtonElement>('.dsm-qoder-transfer-dialog-actions button:last-child')!
+    await act(async () => { confirm.click() })
+    await settle()
+    expect(importBodies).toEqual([{ text: 'file-b', indexes: [5] }])
+  })
+
+  it('切区再切回后，上一个区域的迟到预览响应不能恢复旧快照', async () => {
+    const aResponse = deferred<Response>()
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('action=preview')) {
+        const body = JSON.parse(String(init?.body)) as { text: string }
+        if (body.text === 'file-a') return aResponse.promise
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const dialog = await openImport(el)
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    await chooseFile(input, { name: 'a.json', text: async () => 'file-a' })
+    await settle()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // 同一个组件实例切到 global 再切回 cn：仅比较 region 值会误判这条旧响应仍然有效。
+    await act(async () => {
+      root!.render(React.createElement(AccountTransfer as never, {
+        t,
+        region: 'global',
+        accounts: [{ id: 'g1', accountName: 'G1', source: 'vault' }],
+        onChanged: async () => {},
+      }))
+    })
+    await act(async () => {
+      root!.render(React.createElement(AccountTransfer as never, {
+        t,
+        region: 'cn',
+        accounts: [{ id: 'a1', accountName: 'A1', source: 'vault' }],
+        onChanged: async () => {},
+      }))
+    })
+    const reopened = await openImport(el)
+    await act(async () => {
+      aResponse.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accounts: [{ index: 0, uid: 'u0', nickname: 'Alpha', email: '', hasToken: true, domain: 'qoder.com.cn' }],
+          total: 1,
+        }),
+      } as Response)
+      await aResponse.promise
+    })
+    await settle()
+    expect(reopened.querySelector('.dsm-qoder-transfer-list')).toBeNull()
+    expect(reopened.textContent).not.toContain('Alpha')
+    expect(reopened.querySelector('.dsm-qoder-transfer-dialog-actions')).toBeNull()
+  })
+
+  it('导入进行中立即锁定并阻止重复提交', async () => {
+    const confirmText = deferred<string>()
+    const importAnswer = deferred<Response>()
+    let textCalls = 0
+    let importCalls = 0
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('action=preview')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accounts: [{ index: 0, uid: 'u0', nickname: 'Alpha', email: '', hasToken: true, domain: 'qoder.com.cn' }],
+            total: 1,
+          }),
+        } as Response
+      }
+      if (url.includes('action=import')) {
+        importCalls += 1
+        return importAnswer.promise
+      }
+      throw new Error(`unexpected ${url}`)
+    })
+    const el = await mount([{ id: 'a1', accountName: 'A1', source: 'vault' }])
+    const dialog = await openImport(el)
+    const input = dialog.querySelector<HTMLInputElement>('input[type="file"]')!
+    await chooseFile(input, {
+      name: 'a.json',
+      text: async () => {
+        textCalls += 1
+        return textCalls === 1 ? 'file-a' : confirmText.promise
+      },
+    })
+    await settle()
+    const confirm = dialog.querySelector<HTMLButtonElement>('.dsm-qoder-transfer-dialog-actions button:last-child')!
+    expect(confirm.disabled).toBe(false)
+    await act(async () => { confirm.click() })
+    // 确认提交不得在读取文件的空档里放开第二次点击。
+    expect(dialog.querySelector<HTMLButtonElement>('.dsm-qoder-transfer-dialog-actions button:last-child')!.disabled).toBe(true)
+    expect(textCalls).toBe(1)
+    await act(async () => { confirm.click() })
+    expect(importCalls).toBe(1)
+    await act(async () => {
+      confirmText.resolve('file-a')
+      await Promise.resolve()
+    })
+    await settle()
+    expect(importCalls).toBe(1)
+    await act(async () => {
+      importAnswer.resolve({ ok: true, status: 200, json: async () => ({ imported: 1, skipped: 0 }) } as Response)
+      await importAnswer.promise
+    })
+    await settle()
+    expect(importCalls).toBe(1)
+    expect(el.querySelector('.dsm-qoder-transfer-dialog')).toBeNull()
   })
 })

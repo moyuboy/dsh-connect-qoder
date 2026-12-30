@@ -96,8 +96,10 @@ export interface QoderCreditLedgerSample {
 
 const DAY_MS = 86_400_000
 const RETENTION_MS = 30 * DAY_MS
-const DEFAULT_MAX_GAP_MS = 2 * 60 * 60_000
-const EXPIRY_TOLERANCE_MS = 60_000
+/** 默认最大采样间隔：总账与对话账本共用，避免两侧对「长缺口」的阈值不同。 */
+export const DEFAULT_MAX_GAP_MS = 2 * 60 * 60_000
+/** 到期容差：相邻两次采样与到期时刻之间允许的时钟/采样偏差，两侧共用。 */
+export const EXPIRY_TOLERANCE_MS = 60_000
 const MAX_GAPS = 20
 const ERROR_KINDS: readonly QoderCreditLedgerError[] = ['timeout', 'network', 'http', 'parse', 'unknown']
 
@@ -105,6 +107,19 @@ const EMPTY_TOTALS = (): QoderCreditUsageTotals => ({ spent: 0, granted: 0, expi
 
 export function emptyCreditLedger(): QoderCreditLedger {
   return { version: 1, accounts: {}, buckets: [] }
+}
+
+/**
+ * 根级 `lastError` 是「当前是否还有账号读取失败」的区域指示，不是历史痕迹。
+ * 必须从账号级状态派生：全部恢复即消失，只要任一账号仍失败就保留。
+ */
+function deriveCreditLedgerLastError(
+  accounts: Record<string, QoderCreditLedgerAccount>,
+): QoderCreditLedgerError | undefined {
+  for (const account of Object.values(accounts)) {
+    if (account.lastError !== undefined) return account.lastError
+  }
+  return undefined
 }
 
 /**
@@ -139,6 +154,58 @@ export function localDayStartMs(atMs: number): number {
   return date.getTime()
 }
 
+/** 计算相邻两次成功读数的余额变化所需的前一次读数。 */
+export interface QoderCreditBalanceReference {
+  atMs: number
+  total: number
+  expiringSoon?: number | undefined
+  nearestExpiryMs?: number | undefined
+}
+
+/**
+ * 一次余额变化对账本的分类。`unknown` 是临期窗口内的混合减少（超过已知
+ * `expiringSoon` 的部分无法区分是到期还是消费），`gap` 是超过阈值的采样空白；
+ * 两者都不能算作消费，但也不能说「没花积分」。
+ */
+export type QoderCreditBalanceChange =
+  | { kind: 'spend'; amount: number }
+  | { kind: 'granted'; amount: number }
+  | { kind: 'expired'; amount: number }
+  | { kind: 'unknown'; amount: number }
+  | { kind: 'gap' }
+  | { kind: 'zero' }
+
+/**
+ * 唯一的余额变化分类规则：总账与对话账本都只调用这里，禁止各自再写一份
+ * 阈值或临期判断。分类刻意保守：
+ * - 间隔超过 `maxGapMs` 一律记 `gap`（即使余额上升也不计入）；
+ * - 余额上升记 `granted`，不是负消费；
+ * - 余额下降只有在「没有临期事件」时才算 `spend`；
+ * - 临期窗口内最多把 `expiringSoon` 记为 `expired`，超出部分记 `unknown`；
+ * - 完全不变记 `zero`。
+ */
+export function classifyCreditBalanceChange(
+  previous: QoderCreditBalanceReference,
+  reading: { total: number },
+  atMs: number,
+  maxGapMs: number = DEFAULT_MAX_GAP_MS,
+): QoderCreditBalanceChange {
+  if (atMs - previous.atMs > maxGapMs) return { kind: 'gap' }
+  const delta = reading.total - previous.total
+  if (delta > 0) return { kind: 'granted', amount: delta }
+  if (delta === 0) return { kind: 'zero' }
+  const amount = -delta
+  // Only classify as expiry when the previous reading already carried an expiry
+  // timestamp inside this sampling interval. Anything bigger than the reported
+  // expiring amount is mixed -> unknown, never spent.
+  const expiryInWindow = previous.nearestExpiryMs !== undefined
+    && previous.nearestExpiryMs > previous.atMs
+    && previous.nearestExpiryMs <= atMs + EXPIRY_TOLERANCE_MS
+  if (!expiryInWindow) return { kind: 'spend', amount }
+  if (amount <= (previous.expiringSoon ?? 0) + 1e-9) return { kind: 'expired', amount }
+  return { kind: 'unknown', amount }
+}
+
 /**
  * 把一次采样并入账本。纯函数：不修改输入。
  *
@@ -161,7 +228,6 @@ export function applyCreditLedgerSample(
   const gaps = [...(ledger.gaps ?? [])]
   const ids = new Set<string>([...sample.attemptedAccountIds, ...sample.readings.keys()])
   let sawSuccess = false
-  let sawFailure = false
 
   const bucketFor = (accountId: string): QoderCreditLedgerBucket => {
     let bucket = buckets.find(entry => entry.dayStartMs === dayStartMs && entry.accountId === accountId)
@@ -186,7 +252,6 @@ export function applyCreditLedgerSample(
     const prior = accounts[accountId] ?? {}
     const reading = sample.readings.get(accountId)
     if (reading === undefined) {
-      sawFailure = true
       accounts[accountId] = {
         ...prior,
         ...(atMs > (prior.lastAttemptAtMs ?? 0) ? { lastAttemptAtMs: atMs } : {}),
@@ -210,28 +275,25 @@ export function applyCreditLedgerSample(
     bucket.samples += 1
 
     if (previous !== undefined) {
-      const gapMs = atMs - previous.atMs
-      if (gapMs > maxGapMs) {
-        gaps.push({ fromMs: previous.atMs, toMs: atMs })
-      } else {
-        const delta = reading.total - previous.total
-        if (delta > 0) {
-          bucket.granted += delta
-        } else if (delta < 0) {
-          const amount = -delta
-          // Only classify as expiry when the previous reading already carried an
-          // expiry timestamp inside this sampling interval. Anything bigger than
-          // the reported expiring amount is mixed -> unknown, never spent.
-          const expiryInWindow = previous.nearestExpiryMs !== undefined
-            && previous.nearestExpiryMs > previous.atMs
-            && previous.nearestExpiryMs <= atMs + EXPIRY_TOLERANCE_MS
-          if (expiryInWindow) {
-            if (amount <= (previous.expiringSoon ?? 0) + 1e-9) bucket.expired += amount
-            else bucket.unknown += amount
-          } else {
-            bucket.spent += amount
-          }
-        }
+      const change = classifyCreditBalanceChange(previous, reading, atMs, maxGapMs)
+      switch (change.kind) {
+        case 'gap':
+          gaps.push({ fromMs: previous.atMs, toMs: atMs })
+          break
+        case 'granted':
+          bucket.granted += change.amount
+          break
+        case 'spend':
+          bucket.spent += change.amount
+          break
+        case 'expired':
+          bucket.expired += change.amount
+          break
+        case 'unknown':
+          bucket.unknown += change.amount
+          break
+        case 'zero':
+          break
       }
     }
     next.baseline = {
@@ -250,13 +312,14 @@ export function applyCreditLedgerSample(
   const lastSuccessAtMs = sawSuccess
     ? Math.max(ledger.lastSuccessAtMs ?? 0, atMs)
     : ledger.lastSuccessAtMs
+  const lastError = deriveCreditLedgerLastError(accounts)
 
   return {
     version: 1,
     ...(ledger.startedAtMs === undefined ? { startedAtMs: atMs } : { startedAtMs: ledger.startedAtMs }),
     lastAttemptAtMs: Math.max(ledger.lastAttemptAtMs ?? 0, atMs),
     ...(lastSuccessAtMs === undefined || lastSuccessAtMs === 0 ? {} : { lastSuccessAtMs }),
-    ...(sawFailure ? { lastError: 'unknown' as const } : ledger.lastError === undefined ? {} : { lastError: ledger.lastError }),
+    ...(lastError === undefined ? {} : { lastError }),
     accounts,
     buckets: keptBuckets,
     ...(keptGaps.length === 0 ? {} : { gaps: keptGaps }),
@@ -339,16 +402,14 @@ export function mergeCreditLedgers(stored: QoderCreditLedger, memory: QoderCredi
     : memory.startedAtMs === undefined ? stored.startedAtMs : Math.min(stored.startedAtMs, memory.startedAtMs)
   const lastAttemptAtMs = Math.max(stored.lastAttemptAtMs ?? 0, memory.lastAttemptAtMs ?? 0)
   const lastSuccessAtMs = Math.max(stored.lastSuccessAtMs ?? 0, memory.lastSuccessAtMs ?? 0)
-  const memoryHadAttempt = memory.lastAttemptAtMs !== undefined
+  const lastError = deriveCreditLedgerLastError(accounts)
 
   return {
     version: 1,
     ...(startedAtMs === undefined ? {} : { startedAtMs }),
     ...(lastAttemptAtMs === 0 ? {} : { lastAttemptAtMs }),
     ...(lastSuccessAtMs === 0 ? {} : { lastSuccessAtMs }),
-    ...(memoryHadAttempt
-      ? memory.lastError === undefined ? {} : { lastError: memory.lastError }
-      : stored.lastError === undefined ? {} : { lastError: stored.lastError }),
+    ...(lastError === undefined ? {} : { lastError }),
     accounts,
     buckets: [...bucketMap.values()],
     ...(gaps.length === 0 ? {} : { gaps }),
@@ -370,11 +431,11 @@ export function normalizeCreditLedger(raw: unknown): QoderCreditLedger | undefin
   const startedAtMs = raw['startedAtMs']
   const lastAttemptAtMs = raw['lastAttemptAtMs']
   const lastSuccessAtMs = raw['lastSuccessAtMs']
-  const lastError = raw['lastError']
+  const rawLastError = raw['lastError']
   if (startedAtMs !== undefined && !isPositiveNumber(startedAtMs)) return undefined
   if (lastAttemptAtMs !== undefined && !isPositiveNumber(lastAttemptAtMs)) return undefined
   if (lastSuccessAtMs !== undefined && !isPositiveNumber(lastSuccessAtMs)) return undefined
-  if (lastError !== undefined && !isErrorKind(lastError)) return undefined
+  if (rawLastError !== undefined && !isErrorKind(rawLastError)) return undefined
 
   const accounts: Record<string, QoderCreditLedgerAccount> = {}
   for (const [accountId, rawAccount] of Object.entries(raw['accounts'])) {
@@ -450,6 +511,7 @@ export function normalizeCreditLedger(raw: unknown): QoderCreditLedger | undefin
     }
   }
 
+  const lastError = deriveCreditLedgerLastError(accounts)
   return {
     version: 1,
     ...(startedAtMs === undefined ? {} : { startedAtMs }),

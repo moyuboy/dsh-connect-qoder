@@ -248,4 +248,13 @@ describe('模型行活动徽标', () => {
     expect(view.container.querySelector('.dsm-qoder-model-name-rate')).not.toBeNull()
     await view.unmount()
   })
+
+  it('未知倍率不画伪造倍率，正常模型的倍率显示不回归', async () => {
+    const unknown = await renderWith(modelOf({ creditMultiplier: null }))
+    expect(unknown.container.querySelector('.dsm-qoder-model-name-rate')).toBeNull()
+    await unknown.unmount()
+    const normal = await renderWith(modelOf({ creditMultiplier: 0.79 }))
+    expect(normal.container.querySelector('.dsm-qoder-model-name-rate')?.textContent).toBe('(0.79x)')
+    await normal.unmount()
+  })
 })

@@ -6,7 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CreditUsagePanel } from '../src/client/CreditUsage.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { localDayStartMs, type QoderCreditAlerts, type QoderCreditLedger } from '../src/credit-ledger.ts'
-import type { QoderConversationCreditDaySummary, QoderConversationCreditSummary, QoderConversationStat } from '../src/conversation-credit.ts'
+import {
+  applyConversationBalanceSample,
+  emptyConversationCreditStore,
+  recordConversationRequestEvent,
+  summarizeConversationCreditDays,
+  summarizeConversationCredits,
+  type QoderConversationCreditDaySummary,
+  type QoderConversationCreditSummary,
+  type QoderConversationStat,
+} from '../src/conversation-credit.ts'
 import type { QoderWebUsage } from '../src/status-paths.ts'
 
 const t = ((key: string, params?: Record<string, unknown>): string => {
@@ -115,6 +124,44 @@ async function render(usage: QoderWebUsage, overrides: Record<string, unknown> =
 const summaryTexts = (): string[] =>
   Array.from(container.querySelectorAll('.dsm-qoder-credit-summary > div')).map(node => node.textContent ?? '')
 
+function dayInputOf(offsetDays: number): string {
+  const date = new Date(today)
+  date.setDate(date.getDate() + offsetDays)
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${date.getFullYear()}-${month}-${day}`
+}
+
+function addTestDays(ms: number, days: number): number {
+  const date = new Date(ms)
+  date.setDate(date.getDate() + days)
+  return date.getTime()
+}
+
+function customDateInputs(): [HTMLInputElement, HTMLInputElement] {
+  const inputs = container.querySelectorAll<HTMLInputElement>('.dsm-qoder-credit-custom input[type="date"]')
+  expect(inputs).toHaveLength(2)
+  return [inputs[0]!, inputs[1]!]
+}
+
+async function clickPeriod(label: string): Promise<void> {
+  const button = Array.from(container.querySelectorAll<HTMLButtonElement>('.dsm-qoder-credit-period-btn'))
+    .find(node => node.textContent === label)
+  expect(button).toBeDefined()
+  await act(async () => { button!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+}
+
+async function setCustomRange(from: string, to: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+  for (const [index, value] of [[0, from], [1, to]] as const) {
+    const input = customDateInputs()[index]
+    await act(async () => {
+      setter?.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+}
+
 describe('CreditUsagePanel', () => {
   it('shows today’s estimated spend, per-account rows and current balance', async () => {
     await render(usageOf(ledgerWith()))
@@ -146,6 +193,61 @@ describe('CreditUsagePanel', () => {
     expect(alerts).toContain('低于阈值 200')
     expect(alerts).toContain('前到期')
     expect(alerts).toContain('40')
+  })
+
+  it('keeps removed ledger-only accounts out of the current balance and live alerts while retaining their history', async () => {
+    const ledger: QoderCreditLedger = {
+      version: 1,
+      startedAtMs: at(20),
+      lastSuccessAtMs: at(23, 11),
+      accounts: {
+        a: {
+          baseline: { atMs: at(23, 11), total: 10, expiringSoon: 0 },
+          lastAttemptAtMs: at(23, 11),
+          lastSuccessAtMs: at(23, 11),
+        },
+        removed: {
+          baseline: { atMs: at(23, 11), total: 5, expiringSoon: 3, nearestExpiryMs: at(24, 12) },
+          lastAttemptAtMs: at(23, 11),
+          lastSuccessAtMs: at(23, 11),
+        },
+      },
+      buckets: [
+        { dayStartMs: today, accountId: 'a', spent: 2, granted: 0, expired: 0, unknown: 0, samples: 1 },
+        { dayStartMs: today, accountId: 'removed', spent: 7, granted: 0, expired: 0, unknown: 0, samples: 1 },
+      ],
+    }
+    const base = usageOf(ledger, { lowBalanceThreshold: 8, expiryReminder: true })
+    const usage = {
+      ...base,
+      accounts: [{ id: 'a', accountName: '账号甲', source: 'vault', selected: true }],
+      pool: {
+        accounts: [
+          { accountId: 'a', accountName: '账号甲', current: true, member: true, credits: 10 },
+        ],
+      },
+      credits: { total: 10, packages: [] },
+    } as unknown as QoderWebUsage
+    await render(usage)
+
+    // Only the existing account counts: the removed baseline's 5 must not be added.
+    expect(summaryTexts()[0]).toContain('10')
+    expect(summaryTexts()[0]).not.toContain('15')
+    // Its low balance / expiry baseline must not fire live alerts.
+    expect(container.querySelector('.dsm-qoder-credit-alerts')).toBeNull()
+    // The removed account's history stays in the table, with no current balance.
+    const rows = Array.from(container.querySelectorAll('.dsm-qoder-credit-table tbody tr'))
+    const removedRow = rows.find(row => (row.textContent ?? '').includes('未知账号'))
+    expect(removedRow).toBeDefined()
+    const cells = Array.from(removedRow!.querySelectorAll('td')).map(cell => cell.textContent ?? '')
+    expect(cells[0]).toContain('未知账号')
+    expect(cells[1]).toBe('—')
+    expect(cells[2]).toContain('7')
+    expect(removedRow!.className).toContain('dsm-qoder-credit-row-removed')
+    // The current account's balance and history are intact.
+    const liveRow = rows.find(row => (row.textContent ?? '').includes('账号甲'))
+    expect(liveRow?.textContent).toContain('10')
+    expect(liveRow?.textContent).toContain('2')
   })
 
   it('renders an explicit empty state instead of a misleading zero and retries read-only', async () => {
@@ -182,6 +284,154 @@ describe('CreditUsagePanel', () => {
       .find(node => node.textContent === '保存预警设置')
     await act(async () => { button!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     expect(save).toHaveBeenCalledWith({ lowBalanceThreshold: 250, expiryReminder: false })
+  })
+})
+
+describe('CreditUsagePanel · 自定义日期范围', () => {
+  function usageWithConversation(ledger: QoderCreditLedger = ledgerWith(), alerts: Partial<QoderCreditAlerts> = {}): QoderWebUsage {
+    const base = usageOf(ledger, alerts)
+    if (base.status !== 'signed-in') throw new Error('expected signed-in')
+    const summary: QoderConversationCreditSummary = {
+      estimatedCredits: 12,
+      unattributedSpent: 0,
+      totalMeasuredSpent: 12,
+      conversations: 1,
+      turns: 1,
+      pendingTurns: 0,
+      unmeasuredTurns: 0,
+      inputTokens: 100,
+      outputTokens: 20,
+      rows: [{
+        sessionId: 'sess-custom-range-1234',
+        title: '自定义范围对话',
+        firstAtMs: at(23, 9),
+        lastAtMs: at(23, 9),
+        turns: 1,
+        inputTokens: 100,
+        outputTokens: 20,
+        cachedTokens: 0,
+        estimatedCredits: 12,
+        accountIds: ['a'],
+        primaryModelKey: 'qoder-model-pro',
+        turnsDetail: [],
+      }],
+    }
+    return {
+      ...base,
+      creditUsage: {
+        ...base.creditUsage!,
+        conversation: {
+          byPeriod: { today: summary, '7d': summary, '30d': summary },
+          days: [{ ...summary, dayStartMs: today }],
+        },
+      },
+    } as unknown as QoderWebUsage
+  }
+
+  it('accepts the full 30-local-day window and maps date inputs to local natural days', async () => {
+    const earliestDay = addTestDays(today, -29)
+    const ledger: QoderCreditLedger = {
+      version: 1,
+      accounts: { a: { baseline: { atMs: at(23, 11), total: 120, expiringSoon: 0 }, lastSuccessAtMs: at(23, 11) } },
+      buckets: [
+        { dayStartMs: earliestDay, accountId: 'a', spent: 42, granted: 0, expired: 0, unknown: 0, samples: 1 },
+        { dayStartMs: today, accountId: 'a', spent: 8, granted: 0, expired: 0, unknown: 0, samples: 1 },
+        { dayStartMs: addTestDays(today, -30), accountId: 'a', spent: 99, granted: 0, expired: 0, unknown: 0, samples: 1 },
+        { dayStartMs: addTestDays(today, -1), accountId: 'a', spent: 23, granted: 0, expired: 0, unknown: 0, samples: 1 },
+      ],
+    }
+    await render(usageWithConversation(ledger))
+    await clickPeriod('自定义')
+    const [fromInput, toInput] = customDateInputs()
+    expect(fromInput.min).toBe(dayInputOf(-29))
+    expect(fromInput.max).toBe(dayInputOf(0))
+    expect(toInput.min).toBe(dayInputOf(-6))
+    expect(toInput.max).toBe(dayInputOf(0))
+
+    await setCustomRange(dayInputOf(-29), dayInputOf(0))
+    expect(container.textContent).not.toContain('请选择有效的起止日期')
+    // 42 + 8 + 23（昨日）；今日之前第 30 天的 99 不在可查询窗口内。
+    expect(summaryTexts()[2]).toContain('73')
+    expect(container.querySelectorAll('.dsm-qoder-credit-table tbody tr').length).toBeGreaterThan(0)
+    expect(container.querySelector('.dsm-qoder-credit-days')).not.toBeNull()
+
+    // 页面右侧/左侧的日期字符串按本地自然日解析，而不是 UTC 零点。
+    await setCustomRange(dayInputOf(-1), dayInputOf(-1))
+    expect(container.textContent).not.toContain('请选择有效的起止日期')
+    expect(summaryTexts()[2]).toContain('23')
+
+    // 再早一天就超出 30 个本地自然日的可查询范围。
+    await setCustomRange(dayInputOf(-30), dayInputOf(0))
+    expect(container.textContent).toContain('请选择有效的起止日期')
+    expect(summaryTexts()[2]).toContain('—')
+    expect(container.querySelector('.dsm-qoder-credit-breakdown')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-table')).toBeNull()
+  })
+
+  it('hides every period-dependent section for an invalid range while keeping balance, last-good and alerts', async () => {
+    await render(usageWithConversation(ledgerWith(), { lowBalanceThreshold: 500, expiryReminder: true }))
+    await clickPeriod('自定义')
+    expect(container.querySelector('.dsm-qoder-credit-breakdown')).not.toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-table')).not.toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-days')).not.toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv-list')).not.toBeNull()
+
+    await setCustomRange('', '')
+    expect(container.textContent).toContain('请选择有效的起止日期')
+    expect(container.querySelector('.dsm-qoder-credit-breakdown')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-table')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-days')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-empty')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv-card')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv-list')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('请选择有效的起止日期')
+
+    // 非周期信息保留。
+    expect(summaryTexts()[0]).toContain('1,020')
+    expect(summaryTexts()[1]).toContain('最近成功读数')
+    expect(summaryTexts()[2]).toContain('—')
+    expect(summaryTexts()[2]).not.toContain('按余额差估算')
+    expect(summaryTexts()[2]).not.toContain('该周期无采样记录')
+    expect(container.querySelector('.dsm-qoder-credit-alerts')?.textContent).toContain('账号甲')
+  })
+
+  it('does not show the empty state for an invalid range when there is no history', async () => {
+    await render(usageWithConversation(EMPTY_LEDGER))
+    await clickPeriod('自定义')
+    await setCustomRange(dayInputOf(0), dayInputOf(-1))
+    expect(container.textContent).toContain('请选择有效的起止日期')
+    expect(container.querySelector('.dsm-qoder-credit-empty')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-table')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv-list')).toBeNull()
+    expect(summaryTexts()[2]).toContain('—')
+  })
+
+  it.each([
+    ['reversed', 'dayOffset:0', 'dayOffset:-1'],
+    ['empty start', '', 'dayOffset:0'],
+    ['empty end', 'dayOffset:-6', ''],
+    ['impossible calendar date', '2026-02-30', 'dayOffset:0'],
+    ['malformed date', '2026-13-40', 'dayOffset:0'],
+    ['before the retention window', 'dayOffset:-30', 'dayOffset:0'],
+    ['future end date', 'dayOffset:0', 'dayOffset:1'],
+    ['oversized multi-decade range', '2000-01-01', '2099-12-31'],
+  ])('rejects invalid custom range (%s) without rendering period data', async (_name, fromSpec, toSpec) => {
+    const resolve = (spec: string): string => spec.startsWith('dayOffset:') ? dayInputOf(Number(spec.slice('dayOffset:'.length))) : spec
+    await render(usageWithConversation(ledgerWith()))
+    await clickPeriod('自定义')
+    expect(container.querySelector('.dsm-qoder-credit-breakdown')).not.toBeNull()
+
+    await setCustomRange(resolve(fromSpec), resolve(toSpec))
+    expect(container.textContent).toContain('请选择有效的起止日期')
+    expect(container.querySelector('.dsm-qoder-credit-breakdown')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-table')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-days')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-empty')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv-card')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv-list')).toBeNull()
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('请选择有效的起止日期')
+    expect(summaryTexts()[2]).toContain('—')
+    expect(summaryTexts()[2]).not.toContain('按余额差估算')
   })
 })
 
@@ -390,5 +640,360 @@ describe('CreditUsagePanel · 按对话统计', () => {
     for (const key of enKeys) {
       expect(placeholders(en[key as keyof typeof en])).toEqual(placeholders(zh[key as keyof typeof zh]))
     }
+  })
+})
+
+describe('CreditUsagePanel · 周期主模型一致性', () => {
+  function makeRow(overrides: Partial<QoderConversationStat> & Pick<QoderConversationStat, 'turns' | 'estimatedCredits' | 'primaryModelKey'>): QoderConversationStat {
+    return {
+      sessionId: 'sess-period-mix',
+      firstAtMs: today,
+      lastAtMs: today,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      accountIds: ['a'],
+      turnsDetail: [],
+      ...overrides,
+    }
+  }
+
+  function summaryFromRows(rows: QoderConversationStat[]): QoderConversationCreditSummary {
+    const estimatedCredits = rows.reduce((sum, row) => sum + row.estimatedCredits, 0)
+    return {
+      estimatedCredits,
+      unattributedSpent: 0,
+      totalMeasuredSpent: estimatedCredits,
+      conversations: rows.filter(row => row.sessionId !== '__unassigned__').length,
+      turns: rows.reduce((sum, row) => sum + row.turns, 0),
+      pendingTurns: 0,
+      unmeasuredTurns: 0,
+      inputTokens: rows.reduce((sum, row) => sum + row.inputTokens, 0),
+      outputTokens: rows.reduce((sum, row) => sum + row.outputTokens, 0),
+      rows,
+    }
+  }
+
+  function usageWithConversationData(
+    byPeriod: { today: QoderConversationCreditSummary, '7d': QoderConversationCreditSummary, '30d': QoderConversationCreditSummary },
+    days: QoderConversationCreditDaySummary[],
+  ): QoderWebUsage {
+    const base = usageOf(ledgerWith())
+    if (base.status !== 'signed-in') throw new Error('expected signed-in')
+    return {
+      ...base,
+      creditUsage: { ...base.creditUsage!, conversation: { byPeriod, days } },
+    } as unknown as QoderWebUsage
+  }
+
+  function detailTurns(modelKey: string, count: number, startMs: number): QoderConversationStat['turnsDetail'] {
+    return Array.from({ length: count }, (_, index) => ({
+      key: `${modelKey}-${startMs}-${index}`,
+      atMs: startMs + index * 1000,
+      accountId: 'a',
+      modelKey,
+      inputTokens: 100,
+      outputTokens: 10,
+      cachedTokens: 0,
+      estimatedCredits: 1,
+      weight: 10,
+    }))
+  }
+
+  function convMetaText(): string {
+    return container.querySelector('.dsm-qoder-credit-conv-list .dsm-qoder-credit-conv-meta')?.textContent ?? ''
+  }
+
+  function convCardValues(): string[] {
+    return Array.from(container.querySelectorAll('.dsm-qoder-credit-conv-card b')).map(node => node.textContent ?? '')
+  }
+
+  it('uses range-wide model counts for custom dates, matching today/7d/30d presets across days', async () => {
+    const yesterday = addTestDays(today, -1)
+    const firstDayRow = makeRow({
+      firstAtMs: at(22, 9),
+      lastAtMs: at(22, 10),
+      turns: 10,
+      inputTokens: 1000,
+      outputTokens: 100,
+      estimatedCredits: 10,
+      primaryModelKey: 'qoder-model-a',
+      modelCounts: { 'qoder-model-a': 6, 'qoder-model-b': 4 },
+      turnsDetail: detailTurns('qoder-model-a', 10, at(22, 9)),
+    })
+    const secondDayRow = makeRow({
+      firstAtMs: at(23, 9),
+      lastAtMs: at(23, 10),
+      turns: 5,
+      inputTokens: 500,
+      outputTokens: 50,
+      estimatedCredits: 5,
+      primaryModelKey: 'qoder-model-b',
+      modelCounts: { 'qoder-model-b': 5 },
+      turnsDetail: detailTurns('qoder-model-b', 5, at(23, 9)),
+    })
+    const combinedRow = makeRow({
+      firstAtMs: at(22, 9),
+      lastAtMs: at(23, 10),
+      turns: 15,
+      inputTokens: 1500,
+      outputTokens: 150,
+      estimatedCredits: 15,
+      primaryModelKey: 'qoder-model-b',
+      modelCounts: { 'qoder-model-a': 6, 'qoder-model-b': 9 },
+      turnsDetail: [...firstDayRow.turnsDetail, ...secondDayRow.turnsDetail],
+    })
+    const firstDaySummary = summaryFromRows([firstDayRow])
+    const secondDaySummary = summaryFromRows([secondDayRow])
+    const weekSummary = summaryFromRows([combinedRow])
+    await render(usageWithConversationData(
+      { today: secondDaySummary, '7d': weekSummary, '30d': weekSummary },
+      [
+        { ...firstDaySummary, dayStartMs: yesterday },
+        { ...secondDaySummary, dayStartMs: today },
+      ],
+    ))
+
+    expect(convMetaText()).toContain('qoder-model-b')
+    expect(convCardValues()).toEqual(['1', '5', '5.0'])
+    await clickPeriod('近 7 天')
+    expect(convMetaText()).toContain('qoder-model-b')
+    expect(convMetaText()).not.toContain('qoder-model-a')
+    expect(convCardValues()).toEqual(['1', '15', '15.0'])
+    await clickPeriod('近 30 天')
+    expect(convMetaText()).toContain('qoder-model-b')
+    expect(convCardValues()).toEqual(['1', '15', '15.0'])
+    await clickPeriod('自定义')
+    expect(container.textContent).not.toContain('请选择有效的起止日期')
+    expect(convMetaText()).toContain('qoder-model-b')
+    expect(convMetaText()).not.toContain('qoder-model-a')
+    expect(convCardValues()).toEqual(['1', '15', '15.0'])
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('自定义周期累加完整的本地日汇总')
+  })
+
+  it('matches the host 7-day summary exactly when fed real host DTOs', async () => {
+    const previousDay = addTestDays(today, -1)
+    const openFirst = previousDay + 10 * 3_600_000
+    const closeFirst = openFirst + 20 * 60_000
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, openFirst, new Map([['a', { total: 1000 }]]))
+    let offset = 0
+    for (const [modelKey, count] of [['qoder-model-a', 6], ['qoder-model-b', 4]] as const) {
+      for (let index = 0; index < count; index++) {
+        store = recordConversationRequestEvent(store, {
+          id: `period-real-${offset++}`,
+          atMs: openFirst + 60_000 + index * 1000,
+          sessionId: 'sess-period-real',
+          accountId: 'a',
+          modelKey,
+          inputTokens: 1000,
+          outputTokens: 100,
+          priceFactor: 1,
+        })
+      }
+    }
+    store = applyConversationBalanceSample(store, closeFirst, new Map([['a', { total: 990 }]]))
+    const openSecond = today + 9 * 3_600_000
+    const closeSecond = openSecond + 20 * 60_000
+    store = applyConversationBalanceSample(store, openSecond, new Map([['a', { total: 990 }]]))
+    for (let index = 0; index < 5; index++) {
+      store = recordConversationRequestEvent(store, {
+        id: `period-real-${offset++}`,
+        atMs: openSecond + 60_000 + index * 1000,
+        sessionId: 'sess-period-real',
+        accountId: 'a',
+        modelKey: 'qoder-model-b',
+        inputTokens: 1000,
+        outputTokens: 100,
+        priceFactor: 1,
+      })
+    }
+    store = applyConversationBalanceSample(store, closeSecond, new Map([['a', { total: 985 }]]))
+
+    const rangeFrom = addTestDays(today, -6)
+    const rangeTo = addTestDays(today, 1)
+    const sevenDaySummary = summarizeConversationCredits(store, rangeFrom, rangeTo)
+    const todaySummary = summarizeConversationCredits(store, today, rangeTo)
+    const days = summarizeConversationCreditDays(store, rangeFrom, rangeTo)
+    const base = usageOf(ledgerWith())
+    if (base.status !== 'signed-in') throw new Error('expected signed-in')
+    const usage = {
+      ...base,
+      creditUsage: {
+        ...base.creditUsage!,
+        conversation: {
+          byPeriod: { today: todaySummary, '7d': sevenDaySummary, '30d': sevenDaySummary },
+          days,
+        },
+      },
+    } as unknown as QoderWebUsage
+
+    await render(usage)
+    await clickPeriod('近 7 天')
+    const presetMeta = convMetaText()
+    const presetCards = convCardValues()
+    expect(presetMeta).toContain('qoder-model-b')
+    expect(presetCards).toEqual(['1', '15', '15.0'])
+    await clickPeriod('自定义')
+    expect(convMetaText()).toBe(presetMeta)
+    expect(convCardValues()).toEqual(presetCards)
+  })
+
+  it('keeps the host first-maximum tie rule when combining equal model counts across days', async () => {
+    const yesterday = addTestDays(today, -1)
+    const firstDayRow = makeRow({
+      firstAtMs: at(22, 9),
+      lastAtMs: at(22, 10),
+      turns: 4,
+      estimatedCredits: 4,
+      primaryModelKey: 'qoder-model-a',
+      modelCounts: { 'qoder-model-b': 1, 'qoder-model-a': 3 },
+    })
+    const secondDayRow = makeRow({
+      firstAtMs: at(23, 9),
+      lastAtMs: at(23, 10),
+      turns: 4,
+      estimatedCredits: 4,
+      primaryModelKey: 'qoder-model-b',
+      modelCounts: { 'qoder-model-b': 3, 'qoder-model-a': 1 },
+    })
+    const combinedRow = makeRow({
+      firstAtMs: at(22, 9),
+      lastAtMs: at(23, 10),
+      turns: 8,
+      estimatedCredits: 8,
+      primaryModelKey: 'qoder-model-b',
+      modelCounts: { 'qoder-model-b': 4, 'qoder-model-a': 4 },
+    })
+    const firstDaySummary = summaryFromRows([firstDayRow])
+    const secondDaySummary = summaryFromRows([secondDayRow])
+    const weekSummary = summaryFromRows([combinedRow])
+    await render(usageWithConversationData(
+      { today: secondDaySummary, '7d': weekSummary, '30d': weekSummary },
+      [
+        { ...firstDaySummary, dayStartMs: yesterday },
+        { ...secondDaySummary, dayStartMs: today },
+      ],
+    ))
+    await clickPeriod('自定义')
+    expect(convMetaText()).toContain('qoder-model-b')
+    expect(convMetaText()).not.toContain('qoder-model-a')
+    expect(convCardValues()).toEqual(['1', '8', '8.0'])
+  })
+
+  it('selects the primary model from complete counts when daily detail is capped at 50', async () => {
+    const yesterday = addTestDays(today, -1)
+    const firstDayRow = makeRow({
+      firstAtMs: at(22, 8),
+      lastAtMs: at(22, 12),
+      turns: 120,
+      inputTokens: 12_000,
+      outputTokens: 1200,
+      estimatedCredits: 12,
+      primaryModelKey: 'qoder-model-a',
+      modelCounts: { 'qoder-model-a': 60, 'qoder-model-b': 60 },
+      turnsDetail: detailTurns('qoder-model-a', 50, at(22, 11)),
+    })
+    const secondDayRow = makeRow({
+      firstAtMs: at(23, 8),
+      lastAtMs: at(23, 12),
+      turns: 20,
+      inputTokens: 2000,
+      outputTokens: 200,
+      estimatedCredits: 2,
+      primaryModelKey: 'qoder-model-b',
+      modelCounts: { 'qoder-model-b': 20 },
+      turnsDetail: detailTurns('qoder-model-b', 20, at(23, 11)),
+    })
+    const combinedRow = makeRow({
+      firstAtMs: at(22, 8),
+      lastAtMs: at(23, 12),
+      turns: 140,
+      inputTokens: 14_000,
+      outputTokens: 1400,
+      estimatedCredits: 14,
+      primaryModelKey: 'qoder-model-b',
+      modelCounts: { 'qoder-model-a': 60, 'qoder-model-b': 80 },
+      turnsDetail: [...firstDayRow.turnsDetail, ...secondDayRow.turnsDetail].slice(0, 50),
+    })
+    const firstDaySummary = summaryFromRows([firstDayRow])
+    const secondDaySummary = summaryFromRows([secondDayRow])
+    const weekSummary = summaryFromRows([combinedRow])
+    await render(usageWithConversationData(
+      { today: secondDaySummary, '7d': weekSummary, '30d': weekSummary },
+      [
+        { ...firstDaySummary, dayStartMs: yesterday },
+        { ...secondDaySummary, dayStartMs: today },
+      ],
+    ))
+    await clickPeriod('自定义')
+    expect(convMetaText()).toContain('qoder-model-b')
+    expect(convMetaText()).not.toContain('qoder-model-a')
+    expect(convCardValues()).toEqual(['1', '140', '14.0'])
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('仅显示最近 50 条，共 140 次调用')
+  })
+
+  it('degrades to the old max-day fallback when an old host omits modelCounts', async () => {
+    const yesterday = addTestDays(today, -1)
+    const firstDayRow = makeRow({
+      firstAtMs: at(22, 9),
+      lastAtMs: at(22, 10),
+      turns: 10,
+      estimatedCredits: 10,
+      primaryModelKey: 'qoder-model-a',
+    })
+    const secondDayRow = makeRow({
+      firstAtMs: at(23, 9),
+      lastAtMs: at(23, 10),
+      turns: 5,
+      estimatedCredits: 5,
+      primaryModelKey: 'qoder-model-b',
+    })
+    const firstDaySummary = summaryFromRows([firstDayRow])
+    const secondDaySummary = summaryFromRows([secondDayRow])
+    await render(usageWithConversationData(
+      { today: secondDaySummary, '7d': summaryFromRows([makeRow({
+        turns: 15,
+        estimatedCredits: 15,
+        primaryModelKey: 'qoder-model-b',
+      })]), '30d': summaryFromRows([]) },
+      [
+        { ...firstDaySummary, dayStartMs: yesterday },
+        { ...secondDaySummary, dayStartMs: today },
+      ],
+    ))
+    await clickPeriod('自定义')
+    // 老宿主没有完整 modelCounts，只能沿用旧版“最大单日 turns”的降级选择。
+    expect(convMetaText()).toContain('qoder-model-a')
+    expect(convCardValues()).toEqual(['1', '15', '15.0'])
+  })
+
+  it('keeps empty day summaries and missing model data safe in custom ranges', async () => {
+    const emptySummary = summaryFromRows([])
+    const emptyModelRow = makeRow({
+      firstAtMs: at(22, 9),
+      lastAtMs: at(22, 9),
+      turns: 0,
+      estimatedCredits: 0,
+      primaryModelKey: '',
+      modelCounts: {},
+    })
+    await render(usageWithConversationData(
+      { today: emptySummary, '7d': emptySummary, '30d': emptySummary },
+      [{ ...summaryFromRows([emptyModelRow]), dayStartMs: addTestDays(today, -1) }],
+    ))
+    await clickPeriod('自定义')
+    expect(convMetaText()).not.toContain(' · ')
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).not.toContain('undefined')
+
+    await render(usageWithConversationData(
+      { today: emptySummary, '7d': emptySummary, '30d': emptySummary },
+      [
+        { ...emptySummary, dayStartMs: addTestDays(today, -1) },
+        { ...emptySummary, dayStartMs: today },
+      ],
+    ))
+    await clickPeriod('自定义')
+    expect(container.querySelector('.dsm-qoder-credit-conv')?.textContent).toContain('当前周期内暂无模型调用记录')
   })
 })

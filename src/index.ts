@@ -32,7 +32,7 @@ import { isQoderUpstreamError } from './upstream.ts'
 import type { QoderModelInfo } from './catalog.ts'
 import { QoderCatalog, fallbackModelInfo, deriveCatalog, initialEnabledKeys, parseUpstreamModel, applyContextBudgets, modelDisplayName, withoutRouters, withoutAbstractModels, withoutForeignRegionModels, mapContextTier, mapContextTiers, migrateContextBudgets } from './catalog.ts'
 import { QODER_FALLBACK_MODELS } from './catalog.ts'
-import { displayMultiplierOf, readPromotion, type QoderPromotion } from './promo.ts'
+import { trustedPriceFactorOf, conversationWeightMultiplierOf, readPromotion, type QoderPromotion } from './promo.ts'
 import { defaultOffModelIds, offCapabilityOf, withEffectiveOff } from './off-thinking.ts'
 import { imageDefaultFor } from './native-modality.ts'
 import { createQoderShim, type QoderShim, type QoderServingAccount } from './shim.ts'
@@ -42,26 +42,20 @@ import { mergePoolProbesInto, probeModel, probeUserMessage, recoveriesOf, redact
 import { creditsOf } from './credit-rules.ts'
 import {
   DEFAULT_CREDIT_ALERTS,
-  applyCreditLedgerSample,
   creditLedgerFromSnapshot,
   emptyCreditLedger,
-  mergeCreditLedgers,
   type QoderCreditAlerts,
   type QoderCreditLedger,
 } from './credit-ledger.ts'
-import { localDayStartMs } from './credit-ledger.ts'
 import {
-  applyConversationBalanceSample,
+  applyCreditStateBalanceSample,
+  createConversationCreditReportCache,
   emptyConversationCreditStore,
-  hydrateConversationCreditStore,
+  hydrateCreditState,
   recordConversationRequestEvent,
-  seedConversationCreditFromLedger,
-  summarizeConversationCreditDays,
-  summarizeConversationCredits,
-  type QoderConversationCreditDaySummary,
-  type QoderConversationCreditOperation,
-  type QoderConversationCreditSummary,
   type QoderConversationCreditStore,
+  type QoderCreditState,
+  type QoderCreditStateOperation,
 } from './conversation-credit.ts'
 import {
   registerQoderWebRoutes,
@@ -87,6 +81,7 @@ import {
   type QoderWebPoolTestRow,
   type QoderWebPoolCheckinRow,
   type QoderWebCredits,
+  type QoderWebCreditHistory,
   type QoderWebAccountCredit,
   type QoderWebDedicatedPackage,
   type QoderWebRecovery,
@@ -210,7 +205,8 @@ export function unwrapVolatile<T>(value: T): T {
 const modelConfig = z.object({
   key: z.string(),
   displayName: z.string(),
-  priceFactor: z.number(),
+  // 缺席 = 倍率未知（不是 1、也不是免费）；读取端 `modelFromStored` 会归一成 null。
+  priceFactor: z.number().required(false),
   contextWindow: z.number(),
   maxOutputTokens: z.number(),
   supportsImages: z.boolean(),
@@ -836,15 +832,18 @@ function poolPreferencesOf(config: { regions?: Record<string, unknown> | null },
 }
 
 /** 把保存的目录条目解析为模型信息（历史兼容）。 */
-function modelFromStored(raw: Record<string, unknown>): QoderModelInfo | undefined {
+export function modelFromStored(raw: Record<string, unknown>): QoderModelInfo | undefined {
   if (typeof raw.key !== 'string' || typeof raw.displayName !== 'string') return undefined
   // 活动规则：落盘形状就是解析后的 camelCase，读回只做校验。校验不过时当作
   // 「这条目录条目没有活动」——这比带着一份读不懂的规则去判定要好。
   const promotion = readPromotion(raw.promotion)
+  const isFree = raw.isFree === true
   return {
     key: raw.key,
     displayName: raw.displayName,
-    priceFactor: typeof raw.priceFactor === 'number' ? raw.priceFactor : 1,
+    // 与实时目录 / 兜底目录同一契约：明确免费固定 0；付费只接受有限非负原始值，
+    // 缺失/非法保持 null（未知），绝不默认成 1。
+    priceFactor: isFree ? 0 : trustedPriceFactorOf(raw.priceFactor),
     // 存档里的 contextWindow 是保存那一刻的生效窗口（可能正是被改写的 400K 档），
     // 读回同样过改写表，否则旧快照会在实时目录缺席时把 400K 又显示回来。
     contextWindow: typeof raw.contextWindow === 'number' ? mapContextTier(raw.contextWindow) : 200_000,
@@ -853,7 +852,7 @@ function modelFromStored(raw: Record<string, unknown>): QoderModelInfo | undefin
     supportsThinking: raw.supportsThinking === true,
     canDisableThinking: raw.canDisableThinking === true,
     isDefault: raw.isDefault === true,
-    isFree: raw.isFree === true,
+    isFree,
     isNew: raw.isNew === true,
     ...Array.isArray(raw.contextTiers) ? { contextTiers: mapContextTiers((raw.contextTiers as unknown[]).filter((v): v is number => typeof v === 'number')) } : {},
     // 思考强度档位：从保存的目录里读回来，否则重启后模型行不再显示档位选择器。
@@ -1234,37 +1233,12 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         poolCreditsSnapshotAt[region] = document.creditSnapshot.atMs
         poolCreditsRequested[region] = Object.keys(document.creditSnapshot.readings).join('\u0000')
       }
-      // Ledger history survives restarts; do not replace a ledger that a very
-      // early sample already created in this process.
-      if (document.creditLedger !== undefined) {
-        const memory = creditLedgers[region]
-        if (memory === undefined) {
-          creditLedgers[region] = document.creditLedger
-        } else {
-          const merged = mergeCreditLedgers(document.creditLedger, memory)
-          creditLedgers[region] = merged
-          const priorWrite = creditLedgerWriteChains[region] ?? Promise.resolve()
-          const write = priorWrite
-            .catch(() => {})
-            .then(() => writePoolDocument(region, { creditLedger: merged }))
-            .catch(() => {})
-          creditLedgerWriteChains[region] = write
-        }
-      } else if (creditLedgers[region] === undefined && document.creditSnapshot !== undefined) {
-        // Seeding from the pre-ledger snapshot lets the first post-upgrade sample
-        // show a delta when that snapshot is recent; older snapshots simply fall
-        // into the normal gap rule instead of producing a fabricated spend.
-        creditLedgers[region] = creditLedgerFromSnapshot(document.creditSnapshot)
-      }
-      // 恢复「按对话统计」的积分账本。读完成前到达的请求/样本排队，恢复完成
-      // 后按顺序回放；不再拿空账本的另外一半去和磁盘快照“取较大值”。
-      hydrateConversationCredit(
-        region,
-        document.conversationCredit,
-        document.creditLedger ?? (document.creditSnapshot === undefined ? undefined : creditLedgerFromSnapshot(document.creditSnapshot)),
-      )
+      // 积分总账与对话账本恢复成一个一致状态：磁盘读完成前到达的采样、请求
+      // 与失败按原始顺序排队，这里以持久化账本为基线回放。绝不再把空账本上
+      // 先采样出的内存结果和磁盘账本 merge（那会让新基线跨过第一笔余额差）。
+      hydrateCreditRegion(region, document)
     }).catch(() => {
-      hydrateConversationCredit(region, undefined, undefined)
+      hydrateCreditRegion(region, undefined)
     })
     // 换号播报去重：与 `poolRuntime` 同生命周期、每区域一份。
     const announcedFailovers = new Map<string, number>()
@@ -1521,11 +1495,19 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   // 积分消耗估算账本（仅由成功/失败的只读 usage 读数驱动）
   // -------------------------------------------------------------------------
   const creditLedgers: Partial<Record<QoderRegion, QoderCreditLedger>> = {}
-  const creditLedgerWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
   const conversationCreditStores: Partial<Record<QoderRegion, QoderConversationCreditStore>> = {}
-  const conversationCreditWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
-  const conversationCreditHydrated: Partial<Record<QoderRegion, boolean>> = {}
-  const conversationCreditQueues: Partial<Record<QoderRegion, QoderConversationCreditOperation[]>> = {}
+  /**
+   * 每次有效账本更新/恢复递增的版本号：对话历史汇总缓存的失效键之一
+   * （另一个是本日日期边界）。不能拿账本对象引用当键——相同引用不代表内容
+   * 未变，而任何有效更新都必须让下一次历史请求读到新汇总。
+   */
+  const creditRevision: Partial<Record<QoderRegion, number>> = {}
+  /** 按区域缓存「纯汇总报告」；标题与返回副本由缓存层按请求附加。 */
+  const conversationCreditReports = createConversationCreditReportCache()
+  /** 两本账共用一条 per-region 写链：同一次采样只写入一个原子文档快照。 */
+  const creditWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
+  const creditHydrated: Partial<Record<QoderRegion, boolean>> = {}
+  const creditQueues: Partial<Record<QoderRegion, QoderCreditStateOperation[]>> = {}
   const activeProbeCount: Partial<Record<QoderRegion, number>> = {}
   const lastProbeAtMs: Partial<Record<QoderRegion, number>> = {}
 
@@ -1544,11 +1526,93 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   }
 
   /**
-   * 把一次既有 usage 读数的结果并入账本，并排队写入池文档。
+   * 原子持久化两本账：每次把当前采样之后的 `creditLedger` 与
+   * `conversationCredit` 放进**同一个** `writePoolDocument` 调用，并用
+   * per-region 链串行。两次独立写之间进程退出会让磁盘只剩新总账基线 + 旧对话
+   * 待结算事件；现在同一次文件锁内读改写只会同时出现两本账的同一代快照。
+   * 只传积分两键，`probes` / `credits` / `windows` 等由 `writePoolDocument`
+   * 在文件锁内读改写保留，不扩大跨区锁。
+   */
+  function scheduleCreditWrite(region: QoderRegion, state: QoderCreditState): void {
+    const prior = creditWriteChains[region] ?? Promise.resolve()
+    const write = prior
+      .catch(() => {})
+      .then(() => writePoolDocument(region, {
+        creditLedger: state.ledger,
+        conversationCredit: state.conversation,
+      }))
+      .catch(() => {})
+    creditWriteChains[region] = write
+  }
+
+  /**
+   * 推进两本账的唯一入口。磁盘读完成前所有操作（余额采样、失败读数、请求）
+   * 按到达顺序排队；恢复后按同一顺序应用并调度一次原子写入。
+   */
+  function updateCreditState(region: QoderRegion, operation: QoderCreditStateOperation): void {
+    if (creditHydrated[region] !== true) {
+      const queue = creditQueues[region] ?? []
+      queue.push(operation)
+      creditQueues[region] = queue
+      return
+    }
+    const current: QoderCreditState = {
+      ledger: creditLedgers[region] ?? emptyCreditLedger(),
+      conversation: conversationCreditStores[region] ?? emptyConversationCreditStore(),
+    }
+    const next = operation(current)
+    if (next.ledger === current.ledger && next.conversation === current.conversation) return
+    creditLedgers[region] = next.ledger
+    conversationCreditStores[region] = next.conversation
+    creditRevision[region] = (creditRevision[region] ?? 0) + 1
+    scheduleCreditWrite(region, next)
+  }
+
+  /**
+   * 恢复总账与对话账本。`document` 来自磁盘读（undefined = 读取失败）；磁盘缺
+   * 总账但有旧版 `creditSnapshot` 时，仍按原意从快照播种总账基线。
+   */
+  function hydrateCreditRegion(
+    region: QoderRegion,
+    document: {
+      creditLedger?: QoderCreditLedger | undefined
+      creditSnapshot?: { atMs: number, readings: Record<string, QoderPoolCredits> } | undefined
+      conversationCredit?: QoderConversationCreditStore | undefined
+    } | undefined,
+  ): void {
+    if (creditHydrated[region] === true) return
+    const queued = creditQueues[region] ?? []
+    const storedLedger = document?.creditLedger
+    const storedConversation = document?.conversationCredit
+    const persistedLedger = storedLedger
+      ?? (document?.creditSnapshot === undefined ? undefined : creditLedgerFromSnapshot(document.creditSnapshot))
+    const hydrated = hydrateCreditState(persistedLedger, storedConversation, queued)
+    creditQueues[region] = []
+    creditLedgers[region] = hydrated.ledger
+    conversationCreditStores[region] = hydrated.conversation
+    creditRevision[region] = (creditRevision[region] ?? 0) + 1
+    creditHydrated[region] = true
+    const ledgerChanged = storedLedger === undefined
+      ? hydrated.ledger.startedAtMs !== undefined
+        || Object.keys(hydrated.ledger.accounts).length > 0
+        || hydrated.ledger.buckets.length > 0
+      : hydrated.ledger !== storedLedger
+    const conversationChanged = storedConversation === undefined
+      ? hydrated.conversation.startedAtMs !== undefined
+        || Object.keys(hydrated.conversation.accounts).length > 0
+        || hydrated.conversation.buckets.length > 0
+        || hydrated.conversation.aggregates.length > 0
+        || hydrated.conversation.unattributed.length > 0
+      : hydrated.conversation !== storedConversation
+    if (queued.length > 0 || ledgerChanged || conversationChanged) scheduleCreditWrite(region, hydrated)
+  }
+
+  /**
+   * 把一次既有 usage 读数的结果并入两本账，并排队写入池文档。
    *
    * 这里不发起任何上游请求，也不碰探测；`attemptedAccountIds` 与 `readings`
-   * 的区别让失败/缺失不被误当成 0。写入用 per-region 链排队，避免并发成功
-   * 读数乱序把较新的账本覆盖成旧版本。
+   * 的区别让失败/缺失不被误当成 0。两本账共用同一份 sample（含动态 `maxGapMs`），
+   * 因此分类与缺口阈值不会分叉，写入也由同一个原子快照保证一致。
    */
   function recordCreditLedgerSample(
     region: QoderRegion,
@@ -1556,75 +1620,24 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     attemptedAccountIds: readonly string[],
     readings: ReadonlyMap<string, QoderPoolCredits>,
   ): void {
-    const current = creditLedgers[region] ?? emptyCreditLedger()
-    const next = applyCreditLedgerSample(current, {
+    const sample = {
       atMs,
       attemptedAccountIds,
       readings,
       probeOverlap: probeOverlapNow(region),
       maxGapMs: Math.max(2 * poolCreditsRefreshIntervalMs(), 15 * 60_000),
-    })
-    creditLedgers[region] = next
-    const priorWrite = creditLedgerWriteChains[region] ?? Promise.resolve()
-    const write = priorWrite
-      .catch(() => {})
-      .then(() => writePoolDocument(region, { creditLedger: next }))
-      .catch(() => {})
-    creditLedgerWriteChains[region] = write
-    syncConversationBalanceSample(region, atMs, readings, attemptedAccountIds)
-  }
-
-  function scheduleConversationCreditWrite(region: QoderRegion, next: QoderConversationCreditStore): void {
-    const prior = conversationCreditWriteChains[region] ?? Promise.resolve()
-    const write = prior
-      .catch(() => {})
-      .then(() => writePoolDocument(region, { conversationCredit: next }))
-      .catch(() => {})
-    conversationCreditWriteChains[region] = write
-  }
-
-  /** 恢复完成前，所有变更排队；完成后顺序回放，防止异步读覆盖更早的请求或样本。 */
-  function hydrateConversationCredit(
-    region: QoderRegion,
-    stored: QoderConversationCreditStore | undefined,
-    persistedLedger: QoderCreditLedger | undefined,
-  ): void {
-    if (conversationCreditHydrated[region] === true) return
-    const queued = conversationCreditQueues[region] ?? []
-    const base = stored ?? emptyConversationCreditStore()
-    // 只用**磁盘上的**旧基线给迁移起步。`creditLedgers[region]` 可能已包含
-    // 启动期间刚采样到的较新余额；拿它做种子再回放更早排队的请求，会把首个
-    // 请求留在基线之前。内存样本必须按队列顺序自己推进对话基线。
-    const seeded = seedConversationCreditFromLedger(base, persistedLedger) !== base
-    const next = hydrateConversationCreditStore(stored, persistedLedger, queued)
-    conversationCreditQueues[region] = []
-    conversationCreditStores[region] = next
-    conversationCreditHydrated[region] = true
-    if (stored !== undefined || queued.length > 0 || seeded) scheduleConversationCreditWrite(region, next)
-  }
-
-  function updateConversationCredit(
-    region: QoderRegion,
-    operation: QoderConversationCreditOperation,
-  ): void {
-    if (conversationCreditHydrated[region] !== true) {
-      const queue = conversationCreditQueues[region] ?? []
-      queue.push(operation)
-      conversationCreditQueues[region] = queue
-      return
     }
-    const current = conversationCreditStores[region] ?? emptyConversationCreditStore()
-    const next = operation(current)
-    if (next === current) return
-    conversationCreditStores[region] = next
-    scheduleConversationCreditWrite(region, next)
+    updateCreditState(region, state => applyCreditStateBalanceSample(state, sample))
   }
 
-  /** 从完整目录找倍率；找不到返回 null，绝不默认成 1 倍。 */
+  /**
+   * 从完整目录找对话统计权重倍率：免费固定 0；付费用原始精度的可信基准倍率
+   * （活动折扣不舍入）；原始倍率未知或找不到模型返回 null，绝不默认成 1 倍。
+   */
   function conversationPriceFactorOf(region: QoderRegion, modelKey: string, atMs: number): number | null {
     const candidates = [...fullCatalog[region], ...cardCatalog[region], ...stacks[region].catalog.current()]
     const info = candidates.find(model => model.key === modelKey)
-    return info === undefined ? null : displayMultiplierOf(info, new Date(atMs))
+    return info === undefined ? null : conversationWeightMultiplierOf(info, new Date(atMs))
   }
 
   /** 把一次成功请求记进按对话统计；排队期间倍率已按完成时目录算好，不随恢复延迟漂移。 */
@@ -1643,18 +1656,10 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   ): void {
     const { requestId, ...usage } = event
     const priced = { ...usage, id: requestId, priceFactor: conversationPriceFactorOf(region, event.modelKey, event.atMs) }
-    updateConversationCredit(region, current => recordConversationRequestEvent(current, priced))
-  }
-
-  /** 在每次余额读数处同步驱动「按对话积分」的真实余额差配对；加载前先排队。 */
-  function syncConversationBalanceSample(
-    region: QoderRegion,
-    atMs: number,
-    readings: ReadonlyMap<string, { total: number, expiringSoon?: number | undefined, nearestExpiryMs?: number | undefined }>,
-    attemptedAccountIds: readonly string[],
-  ): void {
-    updateConversationCredit(region, current =>
-      applyConversationBalanceSample(current, atMs, readings, attemptedAccountIds))
+    updateCreditState(region, (state) => {
+      const conversation = recordConversationRequestEvent(state.conversation, priced)
+      return conversation === state.conversation ? state : { ...state, conversation }
+    })
   }
 
   /** 只读查询 DSH 会话标题（不触发模型请求、不读对话正文）。 */
@@ -1677,38 +1682,19 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     return undefined
   }
 
-  function attachTitles(summary: QoderConversationCreditSummary): QoderConversationCreditSummary {
-    return {
-      ...summary,
-      rows: summary.rows.map((row) => {
-        const title = sessionTitleOfSessionKey(row.sessionId)
-        return title === undefined ? row : { ...row, title }
-      }),
-    }
-  }
-
-  function attachTitlesToDays(days: QoderConversationCreditDaySummary[]): QoderConversationCreditDaySummary[] {
-    return days.map(day => ({ ...day, ...attachTitles(day) }))
-  }
-
-  function conversationCreditWebSummaryOf(region: QoderRegion): {
-    byPeriod: { today: QoderConversationCreditSummary, '7d': QoderConversationCreditSummary, '30d': QoderConversationCreditSummary }
-    days: QoderConversationCreditDaySummary[]
-  } {
-    const store = conversationCreditStores[region] ?? emptyConversationCreditStore()
-    const now = Date.now()
-    const todayStart = localDayStartMs(now)
-    const d = new Date(todayStart)
-    const tomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime()
-    const thirtyDayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 29).getTime()
-    return {
-      byPeriod: {
-        today: attachTitles(summarizeConversationCredits(store, todayStart, tomorrow)),
-        '7d': attachTitles(summarizeConversationCredits(store, localDayStartMs(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 6).getTime()), tomorrow)),
-        '30d': attachTitles(summarizeConversationCredits(store, thirtyDayStart, tomorrow)),
-      },
-      days: attachTitlesToDays(summarizeConversationCreditDays(store, thirtyDayStart, tomorrow)),
-    }
+  /**
+   * 设置面板按需读取的对话历史报告。纯汇总按（区域、账本版本、本地日边界）
+   * 缓存，单次账本遍历同时算出 3 个周期与 30 个日桶；每次请求只复制报告并
+   * 去重附加标题（同 sessionId 跨周期/跨日只查一次，标题不写缓存也不落盘）。
+   */
+  function conversationCreditWebSummaryOf(region: QoderRegion): QoderWebCreditHistory['conversation'] {
+    return conversationCreditReports.titledReport({
+      region,
+      revision: creditRevision[region] ?? 0,
+      nowMs: Date.now(),
+      store: conversationCreditStores[region] ?? emptyConversationCreditStore(),
+      titleOf: sessionTitleOfSessionKey,
+    })
   }
 
   /** The numeric ranking/ledger shape of one fresh usage reading. */
@@ -2049,29 +2035,103 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    * 不传，仍然走整张名单 —— 用户点「签到勾选的账号」时期望的是「全部都看一眼」，
    * 包括确认那些已经领过的（结果逐行写明「已领」）。后台则相反：它每一拍都可能
    * 重跑，把已经完成的账号再打一遍纯属浪费请求。
+   *
+   * `options` 只由后台批次传入：`signal` 透传给 `claimDailyCredits`，`allowed`
+   * 在等待前后 / 读取凭据前后 / 发请求前重新校验开关、池配置与成员资格。
+   * 手动批次不传，保持原有行为；取消不记为上游失败，已成功落定的行仍会保留。
    */
   async function runCheckinBatch(
     region: QoderRegion,
     only?: readonly { accountId: string, accountName: string }[],
+    options?: {
+      signal?: AbortSignal
+      allowed?: (accountId?: string) => boolean
+      onSettled?: (row: QoderWebPoolCheckinRow) => void
+    },
   ): Promise<QoderWebPoolCheckinRow[]> {
     const store = stacks[region].store
     const prefs = poolPreferencesOf(config, region)
     const client = stacks[region].upstream
     const rows: QoderWebPoolCheckinRow[] = []
     const batchId = beginPoolBatch(region, 'checkin')
+    // 仅后台批次带 options：手动按钮不传，行为与引入取消机制之前一致。
+    const background = options !== undefined
+    const allowed = (accountId?: string): boolean => options?.allowed?.(accountId) ?? true
+    const canceled = (accountId?: string): boolean =>
+      (background && options?.signal?.aborted === true) || !allowed(accountId)
+    let canceledDuringBatch = false
+    /**
+     * 可被 signal 打断的账号间隔。
+     *
+     * 不能用裸 `setTimeout`：取消若落在 400ms 间隔里，旧批次仍会在醒来后给下一个
+     * 账号发请求。返回 `false` 表示 signal 已中止（不是异常，调用方按取消收尾）。
+     */
+    const waitForGapOrAbort = async (ms: number, signal: AbortSignal): Promise<boolean> => {
+      if (signal.aborted) return false
+      return await new Promise<boolean>(resolve => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let settled = false
+        const onAbort = (): void => {
+          if (settled) return
+          settled = true
+          if (timer !== undefined) clearTimeout(timer)
+          resolve(false)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          signal.removeEventListener('abort', onAbort)
+          resolve(true)
+        }, ms)
+      })
+    }
     try {
       const scope: readonly { accountId: string, accountName?: string }[] = only ?? prefs.memberAccountIds.map(accountId => ({ accountId }))
       let first = true
       for (const target of scope) {
         const accountId = target.accountId
+        // 后台批次：读取凭据前先校验开关 / 成员资格 / 池配置。取消不是上游失败，
+        // 更不能拿已被移出成员或已关闭开关的旧快照继续发请求。
+        if (background && canceled(accountId)) {
+          canceledDuringBatch = true
+          break
+        }
         const credit = await store.credentialFor(accountId, sourcesOf(region))
+        // credentialFor 是异步读盘：回来后再校验一次，避免等待期间资格已经变化。
+        if (background && canceled(accountId)) {
+          canceledDuringBatch = true
+          break
+        }
         if (credit === undefined) continue
-        if (!first) await new Promise(resolve => setTimeout(resolve, POOL_BATCH_GAP_MS))
+        if (!first) {
+          let proceed = true
+          if (options?.signal === undefined) {
+            await new Promise(resolve => setTimeout(resolve, POOL_BATCH_GAP_MS))
+          } else {
+            proceed = await waitForGapOrAbort(POOL_BATCH_GAP_MS, options.signal)
+          }
+          if (!proceed) {
+            canceledDuringBatch = true
+            break
+          }
+          // 间隔里可能发生取消或配置变化：等待后、发请求前必须再校验一次。
+          if (background && canceled(accountId)) {
+            canceledDuringBatch = true
+            break
+          }
+        }
         first = false
         const base = { accountId, accountName: credit.accountName }
-        let row: QoderWebPoolCheckinRow
+        let row: QoderWebPoolCheckinRow | undefined
         try {
-          const outcome = await client.claimDailyCredits(credit.pat)
+          const outcome = options?.signal === undefined
+            ? await client.claimDailyCredits(credit.pat)
+            : await client.claimDailyCredits(credit.pat, options.signal)
           // 「下一窗何时刷新」**两种成功都要带**（claimed 与 already）。上游的
           // `endAt` 就是这个数，不带它 UI 只能说「已领取」，用户会以为要等到明天
           // 零点 —— 而官网页面上写着次日 10:00（用户实拍）。
@@ -2087,12 +2147,26 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
           } else if (outcome.status === 'already-claimed') {
             row = { ...base, status: 'already', ...refresh }
           } else {
+            // 取消恰好落在上游返回 unavailable 的竞态里：这是取消，不是上游失败。
+            if (background && canceled(accountId)) {
+              canceledDuringBatch = true
+              break
+            }
             row = { ...base, status: 'failed', message: outcome.message }
           }
         } catch (error: unknown) {
+          if (background && (canceled(accountId)
+            || (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError'))) {
+            canceledDuringBatch = true
+            break
+          }
           row = { ...base, status: 'failed', message: error instanceof Error ? error.message : String(error) }
         }
+        if (row === undefined) continue
         rows.push(row)
+        // 已落定的结果（尤其 claimed / already）立刻交给调用方记住：即使取消
+        // 恰好发生在响应返回之后，这一笔真实领取也不能因为控制流退出而丢掉。
+        options?.onSettled?.(row)
         // 每签完一个就写进快照：成员表的「已签到 / 还有多久刷新」逐个落位。签到
         // 不再抬遮罩（用户要求），界面靠这次即时写入加卡片在飞期间的轮询看到进度；
         // 等整批结束才写，那几秒里表是不动的。
@@ -2100,9 +2174,18 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
         // 同时交给进度槽位：卡片的活动日志据此**逐条**落行（用户实拍：六条日志
         // 全压在同一秒，因为原先等整批响应回来才一次性写）。
         recordPoolBatchRow(region, batchId, row)
+        if (background && canceled()) {
+          canceledDuringBatch = true
+          break
+        }
       }
     } finally {
       endPoolBatch(region, batchId)
+    }
+    if (canceledDuringBatch) {
+      // 取消后不再补读 usage：那一发同样是一次后台上游请求。已经成功落定的
+      // 账号由调用方保留，取消的账号不产生任何结果行。
+      return rows
     }
     // 签到会改变积分余额：必须**重新拉一次**，否则这个区域的积分会一直停在签到
     // 前的数字，直到某个**与签到无关**的动作（改配置 / 点「从 Qoder 刷新」）
@@ -2495,13 +2578,49 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   const autoCheckinTimers: Partial<Record<QoderRegion, ReturnType<typeof setTimeout>>> = {}
   /** 落盘状态的内存镜像，免去每拍都读文件。 */
   const autoCheckinState: Partial<Record<QoderRegion, AutoCheckinState>> = {}
-  /** 防重入：上一拍还没跑完时，下一拍直接返回。 */
-  const autoCheckinRunning: Partial<Record<QoderRegion, boolean>> = {}
+  /** 在途的后台批次；取消时连同槽位一起摘掉，避免旧请求阻挡重新启用。 */
+  interface AutoCheckinRun {
+    controller: AbortController
+    /** 开拍时的池配置 / 成员签名；配置一变这份目标快照就过期。 */
+    signature: string
+  }
+  const autoCheckinRuns: Partial<Record<QoderRegion, AutoCheckinRun>> = {}
+  /** 上一次同步时的池配置签名，用来发现成员/池偏好变化。 */
+  const autoCheckinSignatures: Partial<Record<QoderRegion, string>> = {}
 
   /** 用户是否要求这个区域自己签到。 */
   function autoCheckinEnabled(region: QoderRegion): boolean {
     if (!autoCheckinRegions().includes(region)) return false
     return poolPreferencesOf(config, region).autoCheckin === true
+  }
+
+  /** 池偏好 + 成员名单的同步签名（配置对象是活的，直接读取）。 */
+  function autoCheckinSignature(region: QoderRegion): string {
+    return JSON.stringify(poolPreferencesOf(config, region))
+  }
+
+  function clearAutoCheckinTimer(region: QoderRegion): void {
+    const timer = autoCheckinTimers[region]
+    if (timer !== undefined) clearTimeout(timer)
+    delete autoCheckinTimers[region]
+  }
+
+  /**
+   * 取消在途后台批次。
+   *
+   * 先把槽位摘掉再 abort：旧批次即使尚未醒来/收尾，也不再占用 running 槽位，
+   * 重新启用（或成员变化）后的新批次可以立刻开跑；旧批次随后看到自己不是当前
+   * run，只会保留已成功结果，不会写失败、不会重挂定时。
+   */
+  function cancelAutoCheckinRun(region: QoderRegion): void {
+    const run = autoCheckinRuns[region]
+    if (run === undefined) return
+    delete autoCheckinRuns[region]
+    run.controller.abort()
+  }
+
+  function autoCheckinRunCurrent(region: QoderRegion, run: AutoCheckinRun): boolean {
+    return !stopped && autoCheckinRuns[region] === run && !run.controller.signal.aborted
   }
 
   /**
@@ -2525,49 +2644,100 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
    * 带走，比没有这个功能更糟。
    */
   async function autoCheckinTick(region: QoderRegion): Promise<void> {
-    if (stopped || autoCheckinRunning[region] === true) return
-    autoCheckinRunning[region] = true
+    if (stopped || autoCheckinRuns[region] !== undefined) return
+    if (!autoCheckinEnabled(region)) return
+    const run: AutoCheckinRun = {
+      controller: new AbortController(),
+      signature: autoCheckinSignature(region),
+    }
+    autoCheckinRuns[region] = run
     try {
-      // 每一拍都重读开关，而不是在 `apply` 时读一次：关掉必须在下一拍就停，
-      // 而配置对象是活的。
-      if (!autoCheckinEnabled(region)) return
       const nowMs = Date.now()
       const window = checkinWindowNow(region, nowMs)
       const stored = autoCheckinState[region] ?? await readAutoCheckinState(region)
-      if (stopped) return
+      if (!autoCheckinRunCurrent(region, run)) return
+      if (!autoCheckinEnabled(region) || autoCheckinSignature(region) !== run.signature) return
       // 换窗即整份重置 —— 这是「翻页了，重新看一眼」的唯一入口。
       const state = stateForWindow(stored, window)
       autoCheckinState[region] = state
       const targets = pendingTargets(await checkinTargetsOf(region), state)
-      if (stopped) return
+      if (!autoCheckinRunCurrent(region, run)) return
+      if (!autoCheckinEnabled(region) || autoCheckinSignature(region) !== run.signature) return
       if (!isDue(state, targets.length, nowMs)) {
         // 此刻不欠任何事。重新挂上，**不发**任何请求 —— 就是这一支让空闲的一天
         // 零成本。
         scheduleAutoCheckin(region, targets.length === 0 ? idleDelayMs(window, nowMs) : AUTO_CHECKIN_IDLE_MS)
         return
       }
-      const rows = await runCheckinBatch(region, targets)
-      if (stopped) return
+      const rows = await runCheckinBatch(region, targets, {
+        signal: run.controller.signal,
+        // 每个 await 之后、每次真正发请求之前都重新核对：开关、池配置签名、
+        // 运行身份，以及该账号此刻是否仍是池成员。
+        allowed: accountId => autoCheckinRunCurrent(region, run)
+          && autoCheckinEnabled(region)
+          && autoCheckinSignature(region) === run.signature
+          && (accountId === undefined || poolPreferencesOf(config, region).memberAccountIds.includes(accountId)),
+        onSettled: row => {
+          if (row.status !== 'claimed' && row.status !== 'already') return
+          const current = autoCheckinState[region]
+          if (current === undefined || current.doneAccountIds.includes(row.accountId)) return
+          autoCheckinState[region] = { ...current, doneAccountIds: [...current.doneAccountIds, row.accountId] }
+        },
+      })
+      const stillValid = autoCheckinRunCurrent(region, run)
+        && autoCheckinEnabled(region)
+        && autoCheckinSignature(region) === run.signature
+      if (!stillValid) {
+        // 被取消 / 被新配置取代：不把取消或旧配置下的失败写进结果，也不重挂本拍；
+        // 但本拍已经成功领取的账号必须留在这窗的 done 里并落盘，否则重新启用时
+        // 会把已领账号再打一遍。只折算成功行，取消的账号不产生失败记录。
+        const successes = rows.filter(row => row.status === 'claimed' || row.status === 'already')
+        if (successes.length > 0) {
+          const latestWindow = checkinWindowNow(region, Date.now())
+          const prior = stateForWindow(autoCheckinState[region], latestWindow)
+          const successIds = new Set(successes.map(row => row.accountId))
+          // onSettled 已先行记下成功 id；先剔除再折算，让 foldAttempt 仍能把它
+          // 认成「有进展」（重置连续失败计数）。
+          const base = {
+            ...prior,
+            doneAccountIds: prior.doneAccountIds.filter(id => !successIds.has(id)),
+          }
+          const folded = foldAttempt(
+            base,
+            successes,
+            Date.now(),
+            Math.max(prior.scopeSize, targets.length + state.doneAccountIds.length),
+          )
+          autoCheckinState[region] = folded
+          await writeAutoCheckinState(region, folded)
+        }
+        return
+      }
       // 分母 = 这一拍的面 + 这一窗已经落定的那些：即使中途改过成员资格，这才是
       // 「N / M」诚实的那个 M。
       const folded = foldAttempt(state, rows, nowMs, targets.length + state.doneAccountIds.length)
       autoCheckinState[region] = folded
       await writeAutoCheckinState(region, folded)
-      if (stopped) return
+      if (!autoCheckinRunCurrent(region, run)) return
+      if (!autoCheckinEnabled(region)) return
       // 折完之后重新算一遍窗口：这一拍很可能刚刚拿到上游的 `endAt`，而那个时刻
       // 比开拍前按边界算出来的准得多 —— 用它决定下一次醒来是什么时候。
       const after = checkinWindowNow(region, Date.now())
       const pending = pendingTargets(await checkinTargetsOf(region), folded).length
-      if (stopped) return
+      if (!autoCheckinRunCurrent(region, run)) return
+      if (!autoCheckinEnabled(region)) return
       const delay = nextDelayMs(folded, pending) ?? idleDelayMs(after, Date.now())
       scheduleAutoCheckin(region, delay)
     } catch (error: unknown) {
+      // 取消导致的 AbortError 不是故障：不记日志，也不挂重试。
+      if (!autoCheckinRunCurrent(region, run)
+        || (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError')) return
       // 这里抛出来的是**我们自己的**问题（读文件、枚举池子），不是上游的。记一笔，
       // 然后按慢时钟重新挂上，别让一拍坏掉就把这个功能停到明天。
       log(`auto check-in tick failed (${region}): ${String((error as Error)?.message ?? error)}`)
-      scheduleAutoCheckin(region, AUTO_CHECKIN_IDLE_MS)
+      if (autoCheckinEnabled(region)) scheduleAutoCheckin(region, AUTO_CHECKIN_IDLE_MS)
     } finally {
-      autoCheckinRunning[region] = false
+      if (autoCheckinRuns[region] === run) delete autoCheckinRuns[region]
     }
   }
 
@@ -2576,7 +2746,10 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     if (stopped) return
     const existing = autoCheckinTimers[region]
     if (existing !== undefined) clearTimeout(existing)
-    const timer = setTimeout(() => { void autoCheckinTick(region) }, delayMs)
+    const timer = setTimeout(() => {
+      if (autoCheckinTimers[region] === timer) delete autoCheckinTimers[region]
+      void autoCheckinTick(region)
+    }, delayMs)
     // 一个待跑的签到不该把宿主进程留住：这是便利功能，正在退出的宿主没理由为它
     // 等 30 分钟。（测试的假定时器没有 `unref`。）
     timer.unref?.()
@@ -2592,25 +2765,36 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   function syncAutoCheckin(): void {
     if (stopped) return
     for (const region of autoCheckinRegions()) {
-      if (autoCheckinEnabled(region)) {
-        if (autoCheckinTimers[region] === undefined) scheduleAutoCheckin(region, 0)
+      const signature = autoCheckinSignature(region)
+      const changed = autoCheckinSignatures[region] !== signature
+      autoCheckinSignatures[region] = signature
+      if (!autoCheckinEnabled(region)) {
+        // 关掉开关不只是撤定时器：在途批次也必须立刻中止。
+        cancelAutoCheckinRun(region)
+        clearAutoCheckinTimer(region)
         continue
       }
-      const timer = autoCheckinTimers[region]
-      if (timer !== undefined) {
-        clearTimeout(timer)
-        delete autoCheckinTimers[region]
+      if (changed) {
+        // 开关打开或成员/池配置变化：旧目标快照已经过期，取消在途批次、撤掉
+        // 旧定时器，按新配置立刻开一拍（不等旧批次收尾）。
+        cancelAutoCheckinRun(region)
+        clearAutoCheckinTimer(region)
+        scheduleAutoCheckin(region, 0)
+        continue
+      }
+      // 没变化：保留在途批次与已挂的下一拍；都空时才补一拍（apply 首调）。
+      if (autoCheckinRuns[region] === undefined && autoCheckinTimers[region] === undefined) {
+        scheduleAutoCheckin(region, 0)
       }
     }
   }
 
-  /** 撤掉所有定时器；卸载时调用。 */
+  /** 撤掉所有定时器并中止在途批次；卸载时调用。 */
   function stopAutoCheckin(): void {
     stopped = true
     for (const region of autoCheckinRegions()) {
-      const timer = autoCheckinTimers[region]
-      if (timer !== undefined) clearTimeout(timer)
-      delete autoCheckinTimers[region]
+      clearAutoCheckinTimer(region)
+      cancelAutoCheckinRun(region)
     }
   }
 
@@ -3042,18 +3226,37 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   }
 
   /**
+   * 每区域共用一个只读可用性探测实例。
+   *
+   * `createAccountUsabilityProbe` 的判定缓存在闭包里：此前每次
+   * `credentialRecoveryOf` 都新建一个，等于没有缓存——卡片轮询 `/usage` 时
+   * 每个备用账号都会被重新打一遍上游。缓存键仍是「区域 + PAT 派生账号 id」，
+   * PAT 换掉 id 就变，无需显式失效。
+   */
+  const usabilityProbes: Partial<Record<QoderRegion, ReturnType<typeof createAccountUsabilityProbe>>> = {}
+  /** 按区域取账号与凭据，供探针与恢复建议共用；绝不改动选择。 */
+  const probeStoreOf = (region: QoderRegion): QoderProbeStore => ({
+    accounts: () => stacks[region].store.accounts(sourcesOf(region)).then(list => list.map(a => ({ id: a.id, accountName: a.accountName }))),
+    credentialFor: (accountId: string) => stacks[region].store.credentialFor(accountId, sourcesOf(region)),
+  })
+  const usabilityProbeOf = (region: QoderRegion): ReturnType<typeof createAccountUsabilityProbe> =>
+    (usabilityProbes[region] ??= createAccountUsabilityProbe({
+      store: probeStoreOf,
+      client: stacks[region].upstream,
+    }))
+
+  /**
    * 凭据被拒后的恢复建议：逐个探测本区域其余账号，只把**真正答过话**的那个
-   * 承诺给用户（`credential-recovery.ts` 的实现早就写好了，此前从未接线——
-   * 卡片一直用「账号数 ≤ 1」猜，于是对着一条同样过期的记录说「可以切换试试」）。
+   * 承诺给用户。此前只建好了实现，路由依赖里却漏传了 `credentialRecovery`——
+   * 正式 `/usage` 一直走「账号数 ≤ 1」的保守猜测，永远不会实测备用账号。
    */
   async function credentialRecoveryOf(region: QoderRegion, rejectedAccountId: string): Promise<QoderWebRecovery> {
-    // 两个组件都要「按区域取到账号与凭据」，共用一份适配器。
-    const probeStore = (reg: QoderRegion): QoderProbeStore => ({
-      accounts: () => stacks[reg].store.accounts(sourcesOf(reg)).then(list => list.map(a => ({ id: a.id, accountName: a.accountName }))),
-      credentialFor: (accountId: string) => stacks[reg].store.credentialFor(accountId, sourcesOf(reg)),
+    return resolveCredentialRecovery({
+      region,
+      store: probeStoreOf(region),
+      rejectedAccountId,
+      probe: usabilityProbeOf(region),
     })
-    const probe = createAccountUsabilityProbe({ store: probeStore, client: stacks[region].upstream })
-    return resolveCredentialRecovery({ region, store: probeStore(region), rejectedAccountId, probe })
   }
 
   /** The serving credential for a probe route (region's selection). */
@@ -3083,6 +3286,9 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       creditUsage: region => ({
         ledger: creditLedgers[region] ?? emptyCreditLedger(),
         alerts: creditAlertsOf(config, region),
+      }),
+      // 按对话统计的历史由设置面板按需读取；/usage（含 fast）只带轻量余额/总账。
+      creditHistory: region => ({
         conversation: conversationCreditWebSummaryOf(region),
       }),
       regionUsable: (region, usable) => {
@@ -3114,6 +3320,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       // 账号现场读）会变 —— 同一个账号两个数（用户实拍 800 vs 738）。
       // 走合流版：卡片/composer/面板会几乎同时打到同一区域。
       refreshUsage: refreshUsageCoalesced,
+      credentialRecovery: credentialRecoveryOf,
       probeModel: probeModelOf,
       accountCredits: accountCreditsOf,
       campaigns: campaignsOf,
@@ -3139,7 +3346,9 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   ctx.effect(() => () => {
     if (disposed) return
     disposed = true
-    stopped = true
+    // 卸载时直接停掉自动签到：另一个 effect 的清理顺序由宿主决定，不能只置
+    // `stopped` 而把已经开跑的后台批次放到自然结束。
+    stopAutoCheckin()
     for (const region of QODER_REGIONS) {
       const timer = poolCreditsRefreshTimers[region]
       if (timer !== undefined) clearTimeout(timer)

@@ -32,7 +32,9 @@
  * 折扣数字（`discount_factor` / `before_promotion_price_factor`）现在**保留**：
  * 它不是用来反推文案的（文案仍原样取上游），而是给 {@link displayMultiplierOf}
  * 在渲染时刻算「活动实际倍率」——issue #41 里 Qoder 官方显示 `x0.00` 而插件只
- * 显示基准价 `0.1x` 的那处不一致。计算只在 UI 层用，计费与落盘仍走基准价。
+ * 显示基准价 `0.1x` 的那处不一致；以及给 {@link conversationWeightMultiplierOf}
+ * 算本地对话统计权重（保留未舍入的原始精度）。计算只在 UI 展示与本地统计权重
+ * 层用，上游真实计费与落盘基准价仍走 `priceFactor` 的基准值。
  *
  * @module dsh-connect-qoder/promo
  */
@@ -94,8 +96,10 @@ export interface QoderPromotion {
   /**
    * 上游的折扣系数（`discount_factor`，形如 `0.4` = 基准价打四折、`0` = 免费）。
    *
-   * 只给 {@link displayMultiplierOf} 算 UI 展示用倍率，绝不参与计费/落盘。
-   * 缺席（上游没给或不是有限数）≠ 0：前者是「不知道有没有折扣」，回退基准价。
+   * 只给 {@link displayMultiplierOf} 算 UI 展示用倍率（两位小数舍入），以及给
+   * {@link conversationWeightMultiplierOf} 算本地对话统计权重（保留未舍入值）；
+   * 绝不参与上游真实计费/落盘。缺席（上游没给或不是有限数）≠ 0：前者是
+   * 「不知道有没有折扣」，回退基准价。
    */
   discountFactor?: number
   /**
@@ -368,17 +372,43 @@ export function promoLiveAt(promo: QoderPromotion | undefined, now: Date): promo
 }
 
 // ---------------------------------------------------------------------------
-// 活动期显示倍率（issue #41）
+// 可信基准倍率、展示倍率与对话统计权重倍率
 // ---------------------------------------------------------------------------
 
 /**
+ * 读取可信的原始基准倍率：只有有限非负数算已知；缺失、非数、NaN、Infinity、
+ * 负数一律返回 `null`（未知），绝不默认成 1。
+ */
+export function trustedPriceFactorOf(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+/**
  * 「显示倍率」计算的最小入参。结构性类型，避免让纯判定函数依赖 `QoderModelInfo`
- * 或卡片投影类型（Host 与卡片两端都要用它，见下方注释）。
+ * 或卡片投影类型（Host 与卡片两端都要用它，见下方注释）；客户端既有调用点传的
+ * 是已知数字，因此这里保持 `number`。
  */
 export interface MultiplierSource {
   /** 基准价（`price_factor` / `creditMultiplier`），永远不动。 */
   priceFactor: number
   promotion?: QoderPromotion | undefined
+}
+
+/**
+ * 目录投影后的展示入参：基准倍率可能未知（`null`）或尚未投影（`undefined`）。
+ * 未知只在展示层回退 `x1.00`，既不表示模型真的按 1 倍计费，也不能用于分摊。
+ */
+export interface DisplayMultiplierSource {
+  priceFactor: number | null | undefined
+  promotion?: QoderPromotion | undefined
+}
+
+/** 此刻生效且数值可信（有限，0 ≤ x ≤ 1）的活动折扣系数；否则 undefined。 */
+function liveDiscountFactorOf(promo: QoderPromotion | undefined, now: Date): number | undefined {
+  if (promo === undefined || promoDisplayAt(promo, now) !== 'live') return undefined
+  const factor = promo.discountFactor
+  if (factor === undefined || !Number.isFinite(factor) || factor < 0 || factor > 1) return undefined
+  return factor
 }
 
 /**
@@ -404,12 +434,46 @@ export interface MultiplierSource {
  * @param source - 基准价与该模型的活动规则（缺席即无活动）。
  * @param now - 判定用的时刻（渲染时刻现给的 `new Date()`）。
  */
-export function displayMultiplierOf(source: MultiplierSource, now: Date): number {
-  const base = source.priceFactor
-  const promo = source.promotion
-  if (promo === undefined || promoDisplayAt(promo, now) !== 'live') return base
-  const factor = promo.discountFactor
-  if (factor === undefined || !Number.isFinite(factor) || factor < 0 || factor > 1) return base
+export function displayMultiplierOf(source: MultiplierSource | DisplayMultiplierSource, now: Date): number {
+  // 未知只在这里回退 x1.00（显示设计），统计权重与免费判据绝不采用这个回退值。
+  const base = trustedPriceFactorOf(source.priceFactor) ?? 1
+  const factor = liveDiscountFactorOf(source.promotion, now)
+  if (factor === undefined) return base
   const result = Math.round(base * factor * 100) / 100
+  return Number.isFinite(result) && result >= 0 ? result : base
+}
+
+/**
+ * 对话统计权重倍率的最小入参。
+ *
+ * 与展示入参分开：目录里的 `priceFactor` 已归一化（明确免费→0、付费原始可信值、
+ * 未知→null），这里再显式读取 `isFree`，避免任何调用点把「免费」或「未知」
+ * 混进数值倍率里。
+ */
+export interface ConversationMultiplierSource {
+  /** 明确免费（上游 `is_free`）：统计权重固定 0。 */
+  isFree?: boolean | undefined
+  /** 可信基准倍率（目录归一化后的 `priceFactor`）；null/非法为未知。 */
+  priceFactor: number | null | undefined
+  promotion?: QoderPromotion | undefined
+}
+
+/**
+ * 本地对话统计权重倍率（只用于按对话分摊真实余额差，不是上游真实扣费）。
+ *
+ * 口径固定为：
+ * - 明确免费（`isFree === true`）→ 固定 `0`，不参与分摊；
+ * - 付费且基准倍率可信（有限非负）→ 用**原始精度**（不采用展示的两位小数舍入）；
+ *   此刻活动生效且 `discountFactor` 可信（`0 ≤ x ≤ 1`）时，乘**未舍入**的折扣系数；
+ * - 付费但原始倍率缺失/非法 → `null`（未知），对应扣费窗口记未计量/未归属，
+ *   绝不默认成 1 倍。
+ */
+export function conversationWeightMultiplierOf(source: ConversationMultiplierSource, now: Date): number | null {
+  if (source.isFree === true) return 0
+  const base = trustedPriceFactorOf(source.priceFactor)
+  if (base === null) return null
+  const factor = liveDiscountFactorOf(source.promotion, now)
+  if (factor === undefined) return base
+  const result = base * factor
   return Number.isFinite(result) && result >= 0 ? result : base
 }

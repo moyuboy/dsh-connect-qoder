@@ -20,9 +20,19 @@ import {
   QoderUpstreamError,
   QoderUpstreamClient,
   QODER_REGIONS,
+  type QoderChatDelta,
 } from '../src/upstream.ts'
 import { cosyDecode } from '../src/cosy.ts'
 import { QODER_CONSOLE_DOMAIN, QODER_UPSTREAM_DOMAIN } from '../src/status-paths.ts'
+
+/** 构造一条 Qoder SSE 帧（信封 + 内层 JSON 字符串）。 */
+function sseFrame(inner: unknown, statusCodeValue = 200): string {
+  return `data: ${JSON.stringify({
+    headers: {},
+    body: typeof inner === 'string' ? inner : JSON.stringify(inner),
+    statusCodeValue,
+  })}\n\n`
+}
 
 describe('region endpoints', () => {
   it('CN chat / models / jobToken share the gateway host', () => {
@@ -1435,8 +1445,11 @@ describe('cosy 面协议版本（issue #21）', () => {
           status: 200, headers: { 'content-type': 'application/json' },
         })
       }
-      // chat：一个空 SSE 帧就够——这条用例只关心请求头。
-      return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      // chat：一个带真实内容的 SSE 帧——这条用例只关心请求头；空流现在按上游故障处理。
+      return new Response(
+        sseFrame({ choices: [{ delta: { role: 'assistant', content: 'ok' } }] }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
     }) as unknown as typeof fetch
     return { calls, client: new QoderUpstreamClient('cn', { fetch: fetchImpl }) }
   }
@@ -1790,7 +1803,10 @@ describe('chatStream 的 session_id 稳定性（issue #42）', () => {
       const encoded = typeof init?.body === 'string' ? init.body : ''
       const decoded = Buffer.from(cosyDecode(encoded)).toString('utf8')
       bodies.push(JSON.parse(decoded) as Record<string, unknown>)
-      return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      return new Response(
+        sseFrame({ choices: [{ delta: { role: 'assistant', content: 'ok' } }] }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
     }) as unknown as typeof fetch
     return { bodies, client: new QoderUpstreamClient('cn', { fetch: fetchImpl }) }
   }
@@ -1921,5 +1937,659 @@ describe('privacy: upstream logs and error messages redact account data', () => 
     expect(message).toContain('HTTP 400')
     expect(message).toContain('110')
     expect(message).not.toMatch(/pt-example-secret|drt-example-secret|account-a@example\.com|uid-example|eyJhbGciOiJIUzI1NiJ9/)
+  })
+})
+
+describe('有效输出契约（问题 02）：空流 / 仅角色 / 仅统计 / 仅结束帧不算成功', () => {
+  function scriptedChat(frames: string[]): QoderUpstreamClient {
+    const fetchImpl = (async (url: string | URL) => {
+      const u = String(url)
+      if (u.includes('/api/v1/jobToken/exchange')) {
+        return new Response(JSON.stringify({
+          token: 'jt-SASH',
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (u.includes('jobToken')) {
+        return new Response(JSON.stringify({
+          id: 'u1', name: 'n', expireTime: Date.now() + 1_000_000,
+          securityOauthToken: 'jt-CHAT', refreshToken: 'r', userType: 'personal_standard',
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(frames.join(''), {
+        status: 200, headers: { 'content-type': 'text/event-stream' },
+      })
+    }) as unknown as typeof fetch
+    return new QoderUpstreamClient('cn', { fetch: fetchImpl })
+  }
+
+  async function runChat(frames: string[]): Promise<{ error?: unknown, deltas: QoderChatDelta[] }> {
+    const client = scriptedChat(frames)
+    const deltas: QoderChatDelta[] = []
+    try {
+      await client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+        onDelta: (delta) => { deltas.push(delta) },
+      })
+      return { deltas }
+    } catch (error) {
+      return { error, deltas }
+    }
+  }
+
+  it('HTTP 200 空流按上游故障抛出（可故障转移），不当作正常返回', async () => {
+    const { error, deltas } = await runChat([])
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('transient')
+    expect(deltas).toEqual([])
+  })
+
+  it('只有 [DONE] 的 200 流同样按上游故障抛出', async () => {
+    const { error, deltas } = await runChat(['data: [DONE]\n\n'])
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('transient')
+    expect(deltas).toEqual([])
+  })
+
+  it('仅角色帧 + 仅统计帧 + 结束帧：没有有效输出，按上游故障抛出', async () => {
+    const { error, deltas } = await runChat([
+      sseFrame({ choices: [{ delta: { role: 'assistant' } }] }),
+      sseFrame({ usage: { prompt_tokens: 12, completion_tokens: 0 }, choices: [] }),
+      sseFrame({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ])
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('transient')
+    // 失败前不把角色 / 统计帧交给调用方，避免 shim 提前提交首字节而失去换号机会。
+    expect(deltas).toEqual([])
+  })
+
+  it('只有 usage 统计（即使有 token 数）也不算有效输出', async () => {
+    const { error, deltas } = await runChat([
+      sseFrame({ usage: { prompt_tokens: 12, completion_tokens: 7 }, choices: [] }),
+      'data: [DONE]\n\n',
+    ])
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('transient')
+    expect(deltas).toEqual([])
+  })
+
+  it('空的 tool_calls 数组不算有效输出', async () => {
+    const { error } = await runChat([
+      sseFrame({ choices: [{ delta: { tool_calls: [] } }] }),
+      'data: [DONE]\n\n',
+    ])
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('transient')
+  })
+
+  it('角色帧之后紧跟业务错误：保留原有配额分类，不被空流错误覆盖', async () => {
+    const { error, deltas } = await runChat([
+      sseFrame({ choices: [{ delta: { role: 'assistant' } }] }),
+      sseFrame('{"code":"110","message":"Billing daily count exceeded"}', 403),
+    ])
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('quota-exhausted')
+    expect((error as QoderUpstreamError).code).toBe('110')
+    expect(deltas).toEqual([])
+  })
+
+  it('正常文本：角色帧在首个有效内容到达时按序补发', async () => {
+    const { error, deltas } = await runChat([
+      sseFrame({ choices: [{ delta: { role: 'assistant' } }] }),
+      sseFrame({ choices: [{ delta: { content: '你好' } }] }),
+      'data: [DONE]\n\n',
+    ])
+    expect(error).toBeUndefined()
+    expect(deltas.map(d => [d.role, d.content])).toEqual([['assistant', ''], ['', '你好']])
+  })
+
+  it('正常推理：仅有 reasoning_content 就算有效输出', async () => {
+    const { error, deltas } = await runChat([
+      sseFrame({ choices: [{ delta: { reasoning_content: '先想一下' } }] }),
+      'data: [DONE]\n\n',
+    ])
+    expect(error).toBeUndefined()
+    expect(deltas.map(d => d.reasoningContent)).toEqual(['先想一下'])
+  })
+
+  it('正常工具调用：仅有非空 tool_calls 就算有效输出', async () => {
+    const { error, deltas } = await runChat([
+      sseFrame({ choices: [{ delta: { tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'f', arguments: '{}' } }] } }] }),
+      'data: [DONE]\n\n',
+    ])
+    expect(error).toBeUndefined()
+    expect(deltas).toHaveLength(1)
+    expect(deltas[0]!.toolCalls).toEqual([{ id: 'call-1', type: 'function', function: { name: 'f', arguments: '{}' } }])
+  })
+})
+
+describe('网络故障边界（问题 03）：原生 fetch TypeError / 连接重置转成 QoderUpstreamError', () => {
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status, headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  function healthyExchanges(url: string): Response | undefined {
+    if (url.includes('/api/v1/jobToken/exchange')) {
+      return jsonResponse({
+        token: 'jt-SASH',
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+      })
+    }
+    if (url.includes('jobToken')) {
+      return jsonResponse({
+        id: 'u1', name: 'n', expireTime: Date.now() + 86_400_000,
+        securityOauthToken: 'jt-CHAT', refreshToken: 'r', userType: 'personal_standard',
+      })
+    }
+    return undefined
+  }
+
+  function fetchFailed(message = 'fetch failed', code = 'ECONNRESET'): TypeError {
+    return new TypeError(message, {
+      cause: Object.assign(new Error(`read ${code}`), { code }),
+    })
+  }
+
+  async function caughtOf(run: () => Promise<unknown>): Promise<unknown> {
+    try {
+      await run()
+    } catch (error) {
+      return error
+    }
+    return expect.unreachable('应该抛出') as never
+  }
+
+  it('exchangeJobToken：原生 fetch TypeError(fetch failed, cause ECONNRESET) 转成 network', async () => {
+    const client = new QoderUpstreamClient('cn', {
+      fetch: (async () => { throw fetchFailed() }) as unknown as typeof fetch,
+    })
+    const error = await caughtOf(() => client.exchangeJobToken('pt-x'))
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('network')
+    expect((error as QoderUpstreamError).status).toBe(0)
+    expect((error as QoderUpstreamError).message).toContain('fetch failed')
+    expect((error as QoderUpstreamError).message).toContain('ECONNRESET')
+  })
+
+  it('系统错误（code ECONNRESET、没有 fetch failed 文案）同样转成 network', async () => {
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+    const client = new QoderUpstreamClient('cn', {
+      fetch: (async () => { throw reset }) as unknown as typeof fetch,
+    })
+    const error = await caughtOf(() => client.exchangeJobToken('pt-x'))
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('network')
+    expect((error as QoderUpstreamError).message).toContain('ECONNRESET')
+  })
+
+  it('chatStream：聊天请求的 fetch TypeError 转成 network（可进故障转移）', async () => {
+    const client = new QoderUpstreamClient('cn', {
+      fetch: (async (url: string | URL) => {
+        const u = String(url)
+        const exchange = healthyExchanges(u)
+        if (exchange !== undefined) return exchange
+        throw new TypeError('fetch failed')
+      }) as unknown as typeof fetch,
+    })
+    const error = await caughtOf(() => client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+      onDelta: () => {},
+    }))
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('network')
+    expect((error as QoderUpstreamError).message).toContain('fetch failed')
+  })
+
+  it('chatStream：读取 SSE body 时连接重置（reader.read() 拒绝）转成 network，且保留已交付的增量', async () => {
+    const encoder = new TextEncoder()
+    const frame = sseFrame({ choices: [{ delta: { role: 'assistant', content: '前半段' } }] })
+    let sent = false
+    const chatBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true
+          controller.enqueue(encoder.encode(frame))
+          return
+        }
+        controller.error(new TypeError('terminated', {
+          cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+        }))
+      },
+    })
+    const client = new QoderUpstreamClient('cn', {
+      fetch: (async (url: string | URL) => {
+        const u = String(url)
+        const exchange = healthyExchanges(u)
+        if (exchange !== undefined) return exchange
+        return new Response(chatBody, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }) as unknown as typeof fetch,
+    })
+    const deltas: QoderChatDelta[] = []
+    let caught: unknown
+    try {
+      await client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+        onDelta: (delta) => { deltas.push(delta) },
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(QoderUpstreamError)
+    expect((caught as QoderUpstreamError).kind).toBe('network')
+    // 已经写出的半截内容不能因为后面的连接重置被回滚/丢弃。
+    expect(deltas.map(d => d.content)).toEqual(['前半段'])
+  })
+
+  it('chatStream：非 200 响应读取 body 时连接重置也转成 network', async () => {
+    const brokenBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new TypeError('terminated'))
+      },
+    })
+    const client = new QoderUpstreamClient('cn', {
+      fetch: (async (url: string | URL) => {
+        const u = String(url)
+        const exchange = healthyExchanges(u)
+        if (exchange !== undefined) return exchange
+        return new Response(brokenBody, { status: 502 })
+      }) as unknown as typeof fetch,
+    })
+    const error = await caughtOf(() => client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+      onDelta: () => {},
+    }))
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).kind).toBe('network')
+  })
+
+  it('AbortError 主动取消保持原样：不包装成 QoderUpstreamError', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const aborted = new DOMException('This operation was aborted', 'AbortError')
+    const client = new QoderUpstreamClient('cn', {
+      fetch: (async (url: string | URL) => {
+        const u = String(url)
+        const exchange = healthyExchanges(u)
+        if (exchange !== undefined) return exchange
+        throw aborted
+      }) as unknown as typeof fetch,
+    })
+    let caught: unknown
+    try {
+      await client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+        signal: controller.signal,
+        onDelta: () => {},
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(aborted)
+    expect(caught).not.toBeInstanceOf(QoderUpstreamError)
+    expect((caught as Error).name).toBe('AbortError')
+  })
+
+  it('编程错误不被吞：普通 TypeError / 回调抛错原样传播', async () => {
+    const bug = new TypeError('Cannot read properties of undefined (reading foo)')
+    const bugClient = new QoderUpstreamClient('cn', {
+      fetch: (async () => { throw bug }) as unknown as typeof fetch,
+    })
+    expect(await caughtOf(() => bugClient.exchangeJobToken('pt-x'))).toBe(bug)
+
+    const callbackBug = new RangeError('consumer callback bug')
+    const callbackClient = new QoderUpstreamClient('cn', {
+      fetch: (async (url: string | URL) => {
+        const u = String(url)
+        const exchange = healthyExchanges(u)
+        if (exchange !== undefined) return exchange
+        return new Response(sseFrame({ choices: [{ delta: { content: 'hi' } }] }), {
+          status: 200, headers: { 'content-type': 'text/event-stream' },
+        })
+      }) as unknown as typeof fetch,
+    })
+    expect(await caughtOf(() => callbackClient.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+      onDelta: () => { throw callbackBug },
+    }))).toBe(callbackBug)
+  })
+
+  it('fetchModels / fetchCampaigns 的网络故障同样转成 network', async () => {
+    const modelsClient = new QoderUpstreamClient('cn', {
+      fetch: (async () => { throw new TypeError('fetch failed') }) as unknown as typeof fetch,
+    })
+    const modelsError = await caughtOf(() => modelsClient.fetchModels('pt-x'))
+    expect(modelsError).toBeInstanceOf(QoderUpstreamError)
+    expect((modelsError as QoderUpstreamError).kind).toBe('network')
+
+    const campaignsClient = new QoderUpstreamClient('cn', {
+      fetch: (async (url: string | URL) => {
+        const u = String(url)
+        const exchange = healthyExchanges(u)
+        if (exchange !== undefined) return exchange
+        throw new TypeError('fetch failed')
+      }) as unknown as typeof fetch,
+    })
+    const campaignsError = await caughtOf(() => campaignsClient.fetchCampaigns('pt-x'))
+    expect(campaignsError).toBeInstanceOf(QoderUpstreamError)
+    expect((campaignsError as QoderUpstreamError).kind).toBe('network')
+  })
+})
+
+describe('sash 专用令牌的独立到期与刷新（问题 05）', () => {
+  interface Call {
+    url: string
+    method: string
+    auth: string
+    body: string
+  }
+
+  interface StubOptions {
+    sash?: Array<() => Response | Promise<Response>>
+    usage?: (auth: string) => Response | Promise<Response>
+    campaigns?: (auth: string) => Response | Promise<Response>
+    claim?: (auth: string) => Response | Promise<Response>
+    chat?: (auth: string) => Response | Promise<Response>
+    chatExpireAtMs?: number
+  }
+
+  function jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status, headers: { 'content-type': 'application/json' },
+    })
+  }
+
+  function sashTokenResponse(token: string, expiresAtMs: number | undefined): Response {
+    return jsonResponse({
+      token,
+      ...(expiresAtMs === undefined ? {} : { expires_at: new Date(expiresAtMs).toISOString() }),
+    })
+  }
+
+  function sseOk(text: string): Response {
+    const frame = `data: ${JSON.stringify({
+      headers: {},
+      body: JSON.stringify({ choices: [{ delta: { role: 'assistant', content: text } }] }),
+      statusCodeValue: 200,
+    })}\n\n`
+    return new Response(frame, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+
+  function makeClient(options: StubOptions): {
+    client: QoderUpstreamClient
+    calls: Call[]
+    counts: {
+      sashExchanges: () => number
+      chatExchanges: () => number
+      usage: () => Call[]
+      campaigns: () => Call[]
+      claims: () => Call[]
+      chatRequests: () => Call[]
+    }
+  } {
+    const calls: Call[] = []
+    let sashIndex = 0
+    const fetchImpl = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url)
+      const h = new Headers(init?.headers ?? {})
+      calls.push({
+        url: u,
+        method: init?.method ?? 'GET',
+        auth: h.get('authorization') ?? '',
+        body: typeof init?.body === 'string' ? init.body : '',
+      })
+      if (u.includes('/api/v1/jobToken/exchange')) {
+        const responders = options.sash
+        const responder = responders === undefined || responders.length === 0
+          ? undefined
+          : responders[Math.min(sashIndex, responders.length - 1)]
+        sashIndex += 1
+        return responder === undefined ? sashTokenResponse('jt-SASH-DEFAULT', Date.now() + 86_400_000) : responder()
+      }
+      if (u.includes('/algo/api/v3/user/jobToken')) {
+        return jsonResponse({
+          id: 'u1', name: 'n',
+          expireTime: options.chatExpireAtMs ?? Date.now() + 86_400_000,
+          securityOauthToken: 'jt-CHAT', refreshToken: 'r', userType: 'personal_standard',
+        })
+      }
+      if (u.includes('/sash/api/v2/me/usage')) {
+        const auth = h.get('authorization') ?? ''
+        return options.usage !== undefined
+          ? options.usage(auth)
+          : jsonResponse({ qoderUsage: { userQuota: { total: 10 } } })
+      }
+      if (u.includes('/sash/api/v1/me/campaigns') && !u.endsWith('/claim')) {
+        const auth = h.get('authorization') ?? ''
+        return options.campaigns !== undefined ? options.campaigns(auth) : jsonResponse({ campaigns: [] })
+      }
+      if (u.endsWith('/claim')) {
+        const auth = h.get('authorization') ?? ''
+        return options.claim !== undefined ? options.claim(auth) : jsonResponse({ status: 'CLAIMED' })
+      }
+      if (u.includes('/agent_chat_generation')) {
+        const auth = h.get('authorization') ?? ''
+        return options.chat !== undefined ? options.chat(auth) : sseOk('ok')
+      }
+      return jsonResponse({})
+    }) as unknown as typeof fetch
+    const matching = (match: (url: string) => boolean): Call[] => calls.filter(call => match(call.url))
+    return {
+      client: new QoderUpstreamClient('cn', { fetch: fetchImpl }),
+      calls,
+      counts: {
+        sashExchanges: () => matching(url => url.includes('/api/v1/jobToken/exchange')).length,
+        chatExchanges: () => matching(url => url.includes('/algo/api/v3/user/jobToken')).length,
+        usage: () => matching(url => url.includes('/sash/api/v2/me/usage')),
+        campaigns: () => matching(url => url.includes('/sash/api/v1/me/campaigns') && !url.endsWith('/claim')),
+        claims: () => matching(url => url.endsWith('/claim')),
+        chatRequests: () => matching(url => url.includes('/agent_chat_generation')),
+      },
+    }
+  }
+
+  async function caughtOf(run: () => Promise<unknown>): Promise<unknown> {
+    try {
+      await run()
+    } catch (error) {
+      return error
+    }
+    return expect.unreachable('应该抛出') as never
+  }
+
+  it('专用令牌已过期：sash 面先独立刷新再请求，不重换 chat 令牌', async () => {
+    const now = Date.now()
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', now - 60_000),
+        () => sashTokenResponse('jt-SASH-NEW', now + 86_400_000),
+      ],
+    })
+    const holder = await client.ensureSession('pt-x')
+    expect(holder.sashToken).toBe('jt-SASH-OLD')
+    const usage = await client.fetchUsage('pt-x')
+    expect(usage?.userQuota?.total).toBe(10)
+    expect(counts.usage()).toHaveLength(1)
+    expect(counts.usage()[0]!.auth).toBe('Bearer jt-SASH-NEW')
+    expect(counts.sashExchanges()).toBe(2)
+    // 独立检查：chat 会话仍按自己的到期判定有效，不为 sash 过期重换。
+    expect(counts.chatExchanges()).toBe(1)
+    expect(client.isSessionValid('pt-x', now + 60_000)).toBe(true)
+  })
+
+  it('专用令牌临期（不足 5 分钟）就刷新，不等它真的过期', async () => {
+    const now = Date.now()
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', now + 60_000),
+        () => sashTokenResponse('jt-SASH-NEW', now + 86_400_000),
+      ],
+    })
+    await client.ensureSession('pt-x')
+    await client.fetchUsage('pt-x')
+    expect(counts.usage()[0]!.auth).toBe('Bearer jt-SASH-NEW')
+    expect(counts.sashExchanges()).toBe(2)
+  })
+
+  it('到期时间未知：先用现有令牌，401 后刷新并只重放一次 GET', async () => {
+    const now = Date.now()
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', undefined),
+        () => sashTokenResponse('jt-SASH-NEW', now + 86_400_000),
+      ],
+      usage: (auth) => {
+        if (auth === 'Bearer jt-SASH-OLD') {
+          return jsonResponse({ code: 'TOKEN_EXPIRE', message: 'token is not active' }, 401)
+        }
+        if (auth === 'Bearer jt-SASH-NEW') {
+          return jsonResponse({ qoderUsage: { userQuota: { total: 20 } } })
+        }
+        return jsonResponse({ code: 'TOKEN_EXPIRE', message: 'unexpected auth' }, 401)
+      },
+    })
+    await client.ensureSession('pt-x')
+    const usage = await client.fetchUsage('pt-x')
+    expect(usage?.userQuota?.total).toBe(20)
+    expect(counts.usage().map(call => call.auth)).toEqual(['Bearer jt-SASH-OLD', 'Bearer jt-SASH-NEW'])
+    expect(counts.sashExchanges()).toBe(2)
+    expect(counts.chatExchanges()).toBe(1)
+  })
+
+  it('同一凭据并发刷新合流：两个 sash 请求只触发一次刷新交换', async () => {
+    const now = Date.now()
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve })
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', now - 60_000),
+        async () => {
+          await gate
+          return sashTokenResponse('jt-SASH-NEW', now + 86_400_000)
+        },
+      ],
+    })
+    await client.ensureSession('pt-x')
+    const usagePromise = client.fetchUsage('pt-x')
+    const campaignsPromise = client.fetchCampaigns('pt-x')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    releaseGate?.()
+    const [usage, campaigns] = await Promise.all([usagePromise, campaignsPromise])
+    expect(usage?.userQuota?.total).toBe(10)
+    expect(campaigns).toEqual([])
+    expect(counts.sashExchanges()).toBe(2)
+    expect(counts.usage()).toHaveLength(1)
+    expect(counts.usage()[0]!.auth).toBe('Bearer jt-SASH-NEW')
+    expect(counts.campaigns()).toHaveLength(1)
+    expect(counts.campaigns()[0]!.auth).toBe('Bearer jt-SASH-NEW')
+  })
+
+  it('冷启动并发：chat 交换与 sash 刷新也按凭据合流，过期后只刷新一次', async () => {
+    const now = Date.now()
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', now - 60_000),
+        () => sashTokenResponse('jt-SASH-NEW', now + 86_400_000),
+      ],
+    })
+    const [usage, campaigns] = await Promise.all([
+      client.fetchUsage('pt-x'),
+      client.fetchCampaigns('pt-x'),
+    ])
+    expect(usage?.userQuota?.total).toBe(10)
+    expect(campaigns).toEqual([])
+    expect(counts.chatExchanges()).toBe(1)
+    expect(counts.sashExchanges()).toBe(2)
+    expect(counts.usage()[0]!.auth).toBe('Bearer jt-SASH-NEW')
+    expect(counts.campaigns()[0]!.auth).toBe('Bearer jt-SASH-NEW')
+  })
+
+  it('刷新失败时过期专用令牌回退旧令牌，并且不影响 chat', async () => {
+    const now = Date.now()
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', now - 60_000),
+        () => new Response('sash exchange down', { status: 500 }),
+      ],
+      usage: (auth) => (auth === 'Bearer jt-CHAT'
+        ? jsonResponse({ qoderUsage: { userQuota: { total: 30 } } })
+        : jsonResponse({ code: 'TOKEN_EXPIRE', message: 'token is not active' }, 401)),
+    })
+    const holder = await client.ensureSession('pt-x')
+    expect(holder.sashToken).toBe('jt-SASH-OLD')
+    const usage = await client.fetchUsage('pt-x')
+    expect(usage?.userQuota?.total).toBe(30)
+    expect(counts.usage()).toHaveLength(1)
+    expect(counts.usage()[0]!.auth).toBe('Bearer jt-CHAT')
+    expect(counts.sashExchanges()).toBe(2)
+
+    const deltas: string[] = []
+    await client.chatStream('pt-x', 'qfmodel', [{ role: 'user', content: 'hi' }], {
+      onDelta: (delta) => { deltas.push(delta.content) },
+    })
+    expect(deltas).toEqual(['ok'])
+    expect(counts.chatExchanges()).toBe(1)
+    expect(counts.chatRequests()).toHaveLength(1)
+  })
+
+  it('刷新失败但旧令牌尚未到期：继续用旧令牌，不无谓降级', async () => {
+    const now = Date.now()
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', now + 60_000),
+        () => new Response('sash exchange down', { status: 500 }),
+      ],
+    })
+    await client.ensureSession('pt-x')
+    const usage = await client.fetchUsage('pt-x')
+    expect(usage?.userQuota?.total).toBe(10)
+    expect(counts.usage()).toHaveLength(1)
+    expect(counts.usage()[0]!.auth).toBe('Bearer jt-SASH-OLD')
+    // 尝试过刷新（临期刷新），失败后没有抛错也没有影响 chat。
+    expect(counts.sashExchanges()).toBe(2)
+  })
+
+  it('专用令牌过期时签到先用新令牌，POST 只发一次', async () => {
+    const now = Date.now()
+    const claimable = {
+      campaignId: 'c1', actionType: 'CLAIM_BENEFIT', claimStatus: 'CLAIMABLE',
+      benefit: { amount: 100, validity: { mode: 'RELATIVE_DAYS', days: 30 } },
+    }
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', now - 60_000),
+        () => sashTokenResponse('jt-SASH-NEW', now + 86_400_000),
+      ],
+      campaigns: () => jsonResponse({ campaigns: [claimable] }),
+      claim: auth => (auth === 'Bearer jt-SASH-NEW'
+        ? jsonResponse({ status: 'CLAIMED' })
+        : jsonResponse({ code: 'TOKEN_EXPIRE', message: 'token is not active' }, 401)),
+    })
+    const out = await client.claimDailyCredits('pt-x')
+    expect(out).toMatchObject({ status: 'claimed', amount: 100, validityDays: 30 })
+    expect(counts.claims()).toHaveLength(1)
+    expect(counts.claims()[0]!.auth).toBe('Bearer jt-SASH-NEW')
+    expect(counts.sashExchanges()).toBe(2)
+  })
+
+  it('签到 POST 遇到 401 不盲目重放：只刷新令牌供下次使用', async () => {
+    const now = Date.now()
+    const claimable = { campaignId: 'c1', actionType: 'CLAIM_BENEFIT', claimStatus: 'CLAIMABLE', benefit: { amount: 100 } }
+    const { client, counts } = makeClient({
+      sash: [
+        () => sashTokenResponse('jt-SASH-OLD', undefined),
+        () => sashTokenResponse('jt-SASH-NEW', now + 86_400_000),
+      ],
+      campaigns: () => jsonResponse({ campaigns: [claimable] }),
+      claim: auth => (auth === 'Bearer jt-SASH-NEW'
+        ? jsonResponse({ status: 'CLAIMED' })
+        : jsonResponse({ code: 'TOKEN_EXPIRE', message: 'token is not active' }, 401)),
+    })
+    const error = await caughtOf(() => client.claimDailyCredits('pt-x'))
+    expect(error).toBeInstanceOf(QoderUpstreamError)
+    expect((error as QoderUpstreamError).status).toBe(401)
+    // 不确定领取是否已生效：POST 只发一次，不能用新令牌重放。
+    expect(counts.claims()).toHaveLength(1)
+    expect(counts.claims()[0]!.auth).toBe('Bearer jt-SASH-OLD')
+    expect(counts.sashExchanges()).toBe(2)
+    // 但刷新结果已落地：下一次 sash 调用用新令牌。
+    await client.fetchCampaigns('pt-x')
+    expect(counts.campaigns().at(-1)?.auth).toBe('Bearer jt-SASH-NEW')
   })
 })

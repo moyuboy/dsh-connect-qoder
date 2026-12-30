@@ -133,6 +133,22 @@ afterEach(() => {
 })
 
 describe('胶囊数字跟着计费号走', () => {
+  it('只轮询轻量 usage 文档，不请求按需对话历史', async () => {
+    const urls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: RequestInfo | URL) => {
+      urls.push(String(url))
+      if (String(url).includes('/account-credits')) {
+        return { ok: true, status: 200, json: async () => [] } as Response
+      }
+      return { ok: true, status: 200, json: async () => takenOverDoc(undefined) } as Response
+    }))
+    const mounted = await mountTrigger()
+    expect(urls.length).toBeGreaterThan(0)
+    expect(urls.some(url => url.includes('/plugins/dsh-connect-qoder/usage'))).toBe(true)
+    expect(urls.every(url => !url.includes('credit-history'))).toBe(true)
+    await mounted.unmount()
+  })
+
   it('表格给了 current 行：读那一行的余额，不读文档总额（截图现场）', async () => {
     stubFetch({
       table: [

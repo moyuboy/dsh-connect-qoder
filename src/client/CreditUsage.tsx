@@ -5,7 +5,7 @@
  * 按钮与卡片顶部的只读余额刷新走同一条 `/usage` 路径，不消耗积分。
  */
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import {
   creditLedgerTotalsInRange,
@@ -15,12 +15,15 @@ import {
   type QoderCreditUsageTotals,
 } from '../credit-ledger.ts'
 import {
+  MAX_TURNS_DETAIL,
   UNASSIGNED_SESSION_KEY,
+  primaryModelKeyOf,
   type QoderConversationCreditDaySummary,
   type QoderConversationCreditSummary,
   type QoderConversationStat,
   type QoderConversationTurnStat,
 } from '../conversation-credit.ts'
+import { QODER_CREDIT_USAGE_PATH, withQoderRegion } from '../status-paths.ts'
 import type { QoderWebCreditUsage, QoderWebRegion, QoderWebUsage } from '../status-paths.ts'
 import type { Translate } from './locales.ts'
 
@@ -51,6 +54,24 @@ function readConversationLike(credit: QoderWebCreditUsage | undefined): Conversa
   return conversation
 }
 
+/**
+ * Parse the on-demand history answer: new contract `{ conversation }`, with a
+ * tolerant fallback for `{ creditUsage: { conversation } }`. Anything else is
+ * ignored (the section falls back to its empty state) rather than rendered
+ * half-parsed. No sensitive fields are read beyond the shared conversation DTO.
+ */
+function readHistoryConversation(raw: unknown): ConversationData | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  const creditUsage = record['creditUsage']
+  const conversation = 'conversation' in record
+    ? record['conversation']
+    : creditUsage !== null && typeof creditUsage === 'object' && !Array.isArray(creditUsage)
+      ? (creditUsage as Record<string, unknown>)['conversation']
+      : undefined
+  return readConversationLike({ conversation } as QoderWebCreditUsage)
+}
+
 interface ConversationView {
   summary: QoderConversationCreditSummary
   isCustomFiltered: boolean
@@ -71,9 +92,30 @@ function emptyConversationSummary(): QoderConversationCreditSummary {
   }
 }
 
+/**
+ * 读取宿主 DTO 的完整模型计数：旧宿主没有该字段（或值不合法）时返回
+ * undefined，让自定义周期整体降级；只接收非空模型键与有限非负计数，不把任意
+ * 未知字段带入组合结果。
+ */
+function readModelCounts(raw: unknown): Record<string, number> | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const counts: Record<string, number> = {}
+  for (const [modelKey, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (modelKey === '' || typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined
+    counts[modelKey] = value
+  }
+  return counts
+}
+
 /** 只相加宿主返回的完整自然日汇总；展示明细最多 50 条，不参与任何合计。 */
 function combineDaySummaries(days: readonly QoderConversationCreditDaySummary[]): QoderConversationCreditSummary {
-  const bySession = new Map<string, { row: QoderConversationStat; primaryWeight: number }>()
+  interface CombinedRow {
+    row: QoderConversationStat
+    primaryWeight: number
+    modelCounts: Record<string, number>
+    hasCompleteModelCounts: boolean
+  }
+  const bySession = new Map<string, CombinedRow>()
   let estimatedCredits = 0
   let unattributedSpent = 0
   let turns = 0
@@ -90,11 +132,27 @@ function combineDaySummaries(days: readonly QoderConversationCreditDaySummary[])
     inputTokens += day.inputTokens
     outputTokens += day.outputTokens
     for (const row of day.rows) {
+      const rowModelCounts = readModelCounts(row.modelCounts)
       const prior = bySession.get(row.sessionId)
       if (prior === undefined) {
         bySession.set(row.sessionId, {
-          row: { ...row, accountIds: [...row.accountIds], turnsDetail: [...row.turnsDetail] },
+          row: {
+            sessionId: row.sessionId,
+            ...(row.title === undefined ? {} : { title: row.title }),
+            firstAtMs: row.firstAtMs,
+            lastAtMs: row.lastAtMs,
+            turns: row.turns,
+            inputTokens: row.inputTokens,
+            outputTokens: row.outputTokens,
+            cachedTokens: row.cachedTokens,
+            estimatedCredits: row.estimatedCredits,
+            accountIds: [...row.accountIds],
+            primaryModelKey: row.primaryModelKey,
+            turnsDetail: row.turnsDetail.map(turn => ({ ...turn })),
+          },
           primaryWeight: row.turns,
+          modelCounts: rowModelCounts === undefined ? {} : { ...rowModelCounts },
+          hasCompleteModelCounts: rowModelCounts !== undefined,
         })
         continue
       }
@@ -106,20 +164,45 @@ function combineDaySummaries(days: readonly QoderConversationCreditDaySummary[])
       merged.estimatedCredits += row.estimatedCredits
       merged.firstAtMs = Math.min(merged.firstAtMs, row.firstAtMs)
       merged.lastAtMs = Math.max(merged.lastAtMs, row.lastAtMs)
-      merged.turnsDetail.push(...row.turnsDetail)
+      merged.turnsDetail.push(...row.turnsDetail.map(turn => ({ ...turn })))
       for (const accountId of row.accountIds) if (!merged.accountIds.includes(accountId)) merged.accountIds.push(accountId)
+      if (rowModelCounts === undefined) {
+        prior.hasCompleteModelCounts = false
+      } else if (prior.hasCompleteModelCounts) {
+        for (const [modelKey, count] of Object.entries(rowModelCounts)) {
+          prior.modelCounts[modelKey] = (prior.modelCounts[modelKey] ?? 0) + count
+        }
+      }
+      // 旧宿主降级路径：任一自然日缺少完整 modelCounts 时，仍按旧版“最大单日
+      // turns 的 primaryModelKey”选主模型，绝不拿部分计数或截断明细拼答案。
       if (row.turns > prior.primaryWeight) {
         prior.primaryWeight = row.turns
         merged.primaryModelKey = row.primaryModelKey
       }
     }
   }
-  const rows = [...bySession.values()].map(({ row }) => ({
-    ...row,
-    turnsDetail: row.turnsDetail
-      .sort((a, b) => b.atMs - a.atMs || a.key.localeCompare(b.key))
-      .slice(0, 50),
-  })).sort((a, b) => b.estimatedCredits - a.estimatedCredits || b.lastAtMs - a.lastAtMs)
+  const rows: QoderConversationStat[] = [...bySession.values()].map(({ row, modelCounts, hasCompleteModelCounts }) => {
+    return {
+      sessionId: row.sessionId,
+      ...(row.title === undefined ? {} : { title: row.title }),
+      firstAtMs: row.firstAtMs,
+      lastAtMs: row.lastAtMs,
+      turns: row.turns,
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      cachedTokens: row.cachedTokens,
+      estimatedCredits: row.estimatedCredits,
+      accountIds: [...row.accountIds],
+      // 新宿主：用合并后的完整计数重算主模型，与宿主预汇总共用 primaryModelKeyOf
+      // 的“最大计数、同票取遍历顺序首个”规则。
+      primaryModelKey: hasCompleteModelCounts ? primaryModelKeyOf(modelCounts) : row.primaryModelKey,
+      turnsDetail: row.turnsDetail
+        .sort((a, b) => b.atMs - a.atMs || a.key.localeCompare(b.key))
+        .slice(0, MAX_TURNS_DETAIL),
+      ...(hasCompleteModelCounts ? { modelCounts: { ...modelCounts } } : {}),
+    }
+  }).sort((a, b) => b.estimatedCredits - a.estimatedCredits || b.lastAtMs - a.lastAtMs
+    || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0))
   return {
     estimatedCredits,
     unattributedSpent,
@@ -150,9 +233,12 @@ function conversationViewForPeriod(
   if (conv === undefined) return undefined
   if (period === 'custom') {
     if (!Array.isArray(conv.days)) return { isCustomFiltered: true, summary: emptyConversationSummary() }
+    const days = conv.days
+      .filter(day => day.dayStartMs >= fromMs && day.dayStartMs < toMs)
+      .sort((a, b) => a.dayStartMs - b.dayStartMs)
     return {
       isCustomFiltered: true,
-      summary: combineDaySummaries(conv.days.filter(day => day.dayStartMs >= fromMs && day.dayStartMs < toMs)),
+      summary: combineDaySummaries(days),
     }
   }
   const selected = period === 'today' ? conv.byPeriod.today : period === '7d' ? conv.byPeriod['7d'] : conv.byPeriod['30d']
@@ -248,7 +334,7 @@ export function CreditUsagePanel({
   const credit = usage !== undefined && usage.status !== 'error' ? usage.creditUsage : undefined
   const ledger: QoderCreditLedger | undefined = credit?.ledger
   const alertConfig: QoderCreditAlerts | undefined = credit?.alerts
-  const convCredit: QoderWebCreditUsage | undefined = credit
+  const inlineConversation = readConversationLike(credit)
 
   const todayStart = localDayStartMs(now)
   const [period, setPeriod] = useState<Period>('today')
@@ -259,6 +345,14 @@ export function CreditUsagePanel({
   const [savingAlerts, setSavingAlerts] = useState(false)
   const [alertSaveError, setAlertSaveError] = useState<string | undefined>(undefined)
   const [alertSaved, setAlertSaved] = useState(false)
+  /** On-demand history fetched from the Host; tagged with the region it belongs to. */
+  const [history, setHistory] = useState<{ region: QoderWebRegion, conversation: ConversationData } | undefined>(undefined)
+  const [historyReloadTick, setHistoryReloadTick] = useState(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   // Only reset the form when the persisted values in this region change; a
   // parent refresh that returns the same config must not wipe an in-progress edit.
@@ -268,6 +362,46 @@ export function CreditUsagePanel({
     setAlertSaveError(undefined)
     setAlertSaved(false)
   }, [region, alertConfig?.lowBalanceThreshold, alertConfig?.expiryReminder])
+
+  // Hooks above this line must stay unconditional: loading history is an extra
+  // request the panel makes after mount, never a reason to skip hook slots.
+  useEffect(() => {
+    if (inlineConversation !== undefined) return undefined
+    if (usage === undefined || usage.status === 'error' || credit === undefined) return undefined
+    const targetRegion = region
+    const controller = new AbortController()
+    let active = true
+    void (async () => {
+      try {
+        const response = await fetch(withQoderRegion(QODER_CREDIT_USAGE_PATH, targetRegion), {
+          headers: { accept: 'application/json' },
+          credentials: 'same-origin',
+          signal: controller.signal,
+        })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const value = await response.json() as unknown
+        if (!active || controller.signal.aborted) return
+        const conversation = readHistoryConversation(value)
+        if (conversation === undefined) throw new Error('unexpected credit history payload')
+        setHistory({ region: targetRegion, conversation })
+      } catch {
+        // Never disturb the lightweight balance/ledger view: on failure keep
+        // the previous history only if it belongs to this same region.
+        if (!active || controller.signal.aborted) return
+        setHistory(previous => previous?.region === targetRegion ? previous : undefined)
+      }
+    })()
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [region, usage, credit, inlineConversation, historyReloadTick])
+
+  const fetchedConversation = history !== undefined && history.region === region ? history.conversation : undefined
+  const resolvedConversation = inlineConversation ?? fetchedConversation
+  const convCredit: QoderWebCreditUsage | undefined = credit === undefined || resolvedConversation === undefined
+    ? undefined
+    : { ...credit, conversation: resolvedConversation }
 
   if (usage === undefined || usage.status === 'error' || credit === undefined || ledger === undefined || alertConfig === undefined) {
     return <span />
@@ -282,46 +416,56 @@ export function CreditUsagePanel({
     return pool?.accountName !== undefined && pool.accountName !== '' ? pool.accountName : t('creditUsage.unknownAccount')
   }
   const ledgerAccountIds = Object.keys(ledger.accounts)
-  const accountIds = [...new Set([
+  // 当前仍存在的账号只认宿主这次列出的 live/pool 账号。账本里的账号 id 会
+  // 在删号后永久保留（历史消费不能抹），所以它只能进入下方历史统计表，
+  // 绝不能参与当前余额合计、低余额/临期提醒或“当前余额”列。
+  const currentAccountIds = [...new Set([
     ...liveAccounts.map(account => account.id),
     ...poolAccounts.map(account => account.accountId),
-    ...ledgerAccountIds,
   ])]
+  const currentAccountIdSet = new Set(currentAccountIds)
+  const historicalAccountIds = [...new Set([...currentAccountIds, ...ledgerAccountIds])]
   const baselineOf = (accountId: string) => ledger.accounts[accountId]?.baseline
   const poolOf = (accountId: string) => poolAccounts.find(account => account.accountId === accountId)
   const currentOf = (accountId: string): number | undefined =>
-    baselineOf(accountId)?.total ?? poolOf(accountId)?.credits
+    currentAccountIdSet.has(accountId) ? baselineOf(accountId)?.total ?? poolOf(accountId)?.credits : undefined
   const lastSuccessOf = (accountId: string): number | undefined =>
     ledger.accounts[accountId]?.lastSuccessAtMs ?? baselineOf(accountId)?.atMs
 
+  // 账本与对话统计都只保留最近 30 个本地自然日。自定义日期必须落在这个
+  // 可查询窗口内：更早的日期不能被当作“合法但无数据”的周期，同时逐日
+  // 明细的循环上界也因此锁在 30 天，避免超大范围在渲染时逐日空转。
+  const earliestQueryableDay = addLocalDays(todayStart, -29)
+  const earliestInput = formatDayInput(earliestQueryableDay)
+  const latestInput = formatDayInput(todayStart)
+  const fromMaxInput = toDate !== '' && toDate >= earliestInput && toDate <= latestInput ? toDate : latestInput
+  const toMinInput = fromDate !== '' && fromDate >= earliestInput && fromDate <= latestInput ? fromDate : earliestInput
   const customFrom = parseDayInput(fromDate)
   const customTo = parseDayInput(toDate)
   const customEnd = customTo === undefined ? undefined : addLocalDays(customTo, 1)
-  let fromMs: number
-  let toMs: number
-  let customInvalid = false
+  let periodRange: { fromMs: number, toMs: number } | undefined
   if (period === 'today') {
-    fromMs = todayStart
-    toMs = addLocalDays(todayStart, 1)
+    periodRange = { fromMs: todayStart, toMs: addLocalDays(todayStart, 1) }
   } else if (period === '7d') {
-    fromMs = addLocalDays(todayStart, -6)
-    toMs = addLocalDays(todayStart, 1)
+    periodRange = { fromMs: addLocalDays(todayStart, -6), toMs: addLocalDays(todayStart, 1) }
   } else if (period === '30d') {
-    fromMs = addLocalDays(todayStart, -29)
-    toMs = addLocalDays(todayStart, 1)
-  } else if (customFrom === undefined || customEnd === undefined || customEnd <= customFrom) {
-    customInvalid = true
-    fromMs = todayStart
-    toMs = addLocalDays(todayStart, 1)
-  } else {
-    fromMs = customFrom
-    toMs = customEnd
+    periodRange = { fromMs: earliestQueryableDay, toMs: addLocalDays(todayStart, 1) }
+  } else if (customFrom !== undefined && customTo !== undefined && customEnd !== undefined
+    && customEnd > customFrom && customFrom >= earliestQueryableDay && customTo <= todayStart) {
+    periodRange = { fromMs: customFrom, toMs: customEnd }
   }
 
-  const summary = creditLedgerTotalsInRange(ledger, fromMs, toMs)
-  const totals = summary.total
-  const filteredBuckets = ledger.buckets.filter(bucket => bucket.dayStartMs >= fromMs && bucket.dayStartMs < toMs)
-  const currentValues = accountIds.map(currentOf).filter((value): value is number => value !== undefined)
+  // 无效范围不能回退成 today：否则当天数据会被当成这个无效范围的结果。
+  // 周期相关的合计、消费分解、账号表格、每日明细、空状态与对话统计一律
+  // 不计算/不渲染，只保留当前余额、最近成功读数与预警等非周期信息。
+  const customInvalid = period === 'custom' && periodRange === undefined
+  const range = periodRange
+  const summary = range === undefined ? undefined : creditLedgerTotalsInRange(ledger, range.fromMs, range.toMs)
+  const totals = summary?.total ?? zeroTotals()
+  const filteredBuckets = range === undefined
+    ? []
+    : ledger.buckets.filter(bucket => bucket.dayStartMs >= range.fromMs && bucket.dayStartMs < range.toMs)
+  const currentValues = currentAccountIds.map(currentOf).filter((value): value is number => value !== undefined)
   const currentTotal = currentValues.length > 0
     ? currentValues.reduce((sum, value) => sum + value, 0)
     : usage.status === 'signed-in' ? usage.credits?.total : undefined
@@ -333,7 +477,7 @@ export function CreditUsagePanel({
   const expiryLimitMs = now + 3 * 86_400_000
   const alerts: Array<{ key: string, text: string }> = []
   if (alertConfig.expiryReminder) {
-    for (const accountId of accountIds) {
+    for (const accountId of currentAccountIds) {
       const expiringSoon = baselineOf(accountId)?.expiringSoon ?? poolOf(accountId)?.expiringSoon
       const nearestExpiryMs = baselineOf(accountId)?.nearestExpiryMs ?? poolOf(accountId)?.nearestExpiryMs
       if (expiringSoon !== undefined && expiringSoon > 0
@@ -350,7 +494,7 @@ export function CreditUsagePanel({
     }
   }
   if (alertConfig.lowBalanceThreshold > 0) {
-    for (const accountId of accountIds) {
+    for (const accountId of currentAccountIds) {
       const current = currentOf(accountId)
       if (current === undefined || current >= alertConfig.lowBalanceThreshold) continue
       alerts.push({
@@ -365,7 +509,9 @@ export function CreditUsagePanel({
   }
 
   const dayStarts: number[] = []
-  for (let day = fromMs; day < toMs; day = addLocalDays(day, 1)) dayStarts.push(day)
+  if (range !== undefined) {
+    for (let day = range.fromMs; day < range.toMs; day = addLocalDays(day, 1)) dayStarts.push(day)
+  }
   const dayRows = dayStarts
     .map(dayStartMs => {
       const row = filteredBuckets
@@ -403,9 +549,9 @@ export function CreditUsagePanel({
     }
   }
 
-  const convView = convCredit === undefined || customInvalid
+  const convView = convCredit === undefined || range === undefined
     ? undefined
-    : conversationViewForPeriod(convCredit, period, fromMs, toMs)
+    : conversationViewForPeriod(convCredit, period, range.fromMs, range.toMs)
 
   return (
     <section className="dsm-qoder-credit-usage" aria-label={t('creditUsage.title')}>
@@ -418,7 +564,18 @@ export function CreditUsagePanel({
           type="button"
           className="dsm-btn dsm-btn-outline dsm-qoder-credit-usage-reload"
           disabled={refreshing}
-          onClick={() => { void onRefresh() }}
+          onClick={() => {
+            void (async () => {
+              try {
+                await onRefresh()
+              } catch {
+                // The parent owns refresh-error display; history retry still runs
+                // below so a failed refresh does not freeze an old conversation report.
+              } finally {
+                if (mountedRef.current) setHistoryReloadTick(tick => tick + 1)
+              }
+            })()
+          }}
         >
           {refreshing ? t('creditUsage.reading') : t('creditUsage.readOnlyReload')}
         </button>
@@ -448,9 +605,11 @@ export function CreditUsagePanel({
         <div>
           <span>{t('creditUsage.periodSpent')}</span>
           <b>{customInvalid || !hasPeriodSamples ? '—' : formatCredits(totals.spent)}</b>
-          {hasPeriodSamples
-            ? <small>{t('creditUsage.estimateNote')}</small>
-            : <small>{t('creditUsage.noSamplesInRange')}</small>}
+          {customInvalid
+            ? null
+            : hasPeriodSamples
+              ? <small>{t('creditUsage.estimateNote')}</small>
+              : <small>{t('creditUsage.noSamplesInRange')}</small>}
         </div>
       </div>
 
@@ -472,18 +631,18 @@ export function CreditUsagePanel({
             <div className="dsm-qoder-credit-custom">
               <label>
                 <span>{t('creditUsage.fromDate')}</span>
-                <input type="date" value={fromDate} max={toDate} onChange={event => setFromDate(event.target.value)} />
+                <input type="date" value={fromDate} min={earliestInput} max={fromMaxInput} onChange={event => setFromDate(event.target.value)} />
               </label>
               <label>
                 <span>{t('creditUsage.toDate')}</span>
-                <input type="date" value={toDate} min={fromDate} onChange={event => setToDate(event.target.value)} />
+                <input type="date" value={toDate} min={toMinInput} max={latestInput} onChange={event => setToDate(event.target.value)} />
               </label>
             </div>
           )
         : null}
       {customInvalid ? <p className="dsm-qoder-credit-usage-error" role="alert">{t('creditUsage.invalidRange')}</p> : null}
 
-      {totals.spent > 0 || totals.granted > 0 || totals.expired > 0 || totals.unknown > 0
+      {!customInvalid && (totals.spent > 0 || totals.granted > 0 || totals.expired > 0 || totals.unknown > 0)
         ? (
             <p className="dsm-qoder-credit-breakdown">
               {t('creditUsage.breakdown', {
@@ -503,77 +662,80 @@ export function CreditUsagePanel({
         ? <p className="dsm-qoder-credit-probe-note">{t('creditUsage.probeOverlap')}</p>
         : null}
 
-      {!hasPeriodSamples
-        ? (
-            <p className="dsm-qoder-credit-empty" role="status">
-              {ledger.startedAtMs === undefined
-                ? t('creditUsage.emptyFirst')
-                : t('creditUsage.emptyPeriod')}
-            </p>
-          )
-        : (
-            <>
-              <table className="dsm-qoder-credit-table">
-                <thead>
-                  <tr>
-                    <th>{t('creditUsage.colAccount')}</th>
-                    <th>{t('creditUsage.colCurrent')}</th>
-                    <th>{t('creditUsage.colSpent')}</th>
-                    <th>{t('creditUsage.colLastRead')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {accountIds.map(accountId => {
-                    const row = summary.accounts[accountId] ?? zeroTotals()
-                    const current = currentOf(accountId)
-                    return (
-                      <tr key={accountId}>
-                        <td>{accountNameOf(accountId)}</td>
-                        <td>{current === undefined ? '—' : formatCredits(current)}</td>
-                        <td>
-                          {row.samples === 0 ? '—' : row.spent === 0 ? '0' : formatCredits(row.spent)}
-                          {row.unknown > 0
-                            ? <span className="dsm-qoder-credit-row-unknown"> {t('creditUsage.rowUnknown', { amount: formatCredits(row.unknown) })}</span>
-                            : null}
-                        </td>
-                        <td>
-                          {formatMoment(lastSuccessOf(accountId), '—')}
-                          {ledger.accounts[accountId]?.lastError !== undefined
-                            ? <span className="dsm-qoder-credit-row-unknown"> · {t('creditUsage.rowReadFailed')}</span>
-                            : null}
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-              {dayRows.length > 0
-                ? (
-                    <details className="dsm-qoder-credit-days">
-                      <summary>{t('creditUsage.dailyDetails')}</summary>
-                      <table className="dsm-qoder-credit-table">
-                        <thead>
-                          <tr>
-                            <th>{t('creditUsage.colDay')}</th>
-                            <th>{t('creditUsage.colSpent')}</th>
-                            <th>{t('creditUsage.colSamples')}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {dayRows.map(row => (
-                            <tr key={row.dayStartMs}>
-                              <td>{formatDayInput(row.dayStartMs)}</td>
-                              <td>{formatCredits(row.spent)}</td>
-                              <td>{row.samples}</td>
+      {customInvalid
+        ? null
+        : !hasPeriodSamples
+          ? (
+              <p className="dsm-qoder-credit-empty" role="status">
+                {ledger.startedAtMs === undefined
+                  ? t('creditUsage.emptyFirst')
+                  : t('creditUsage.emptyPeriod')}
+              </p>
+            )
+          : (
+              <>
+                <table className="dsm-qoder-credit-table">
+                  <thead>
+                    <tr>
+                      <th>{t('creditUsage.colAccount')}</th>
+                      <th>{t('creditUsage.colCurrent')}</th>
+                      <th>{t('creditUsage.colSpent')}</th>
+                      <th>{t('creditUsage.colLastRead')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {historicalAccountIds.map(accountId => {
+                      const row = summary?.accounts[accountId] ?? zeroTotals()
+                      const current = currentOf(accountId)
+                      const removed = !currentAccountIdSet.has(accountId)
+                      return (
+                        <tr key={accountId} className={removed ? 'dsm-qoder-credit-row-removed' : undefined}>
+                          <td>{accountNameOf(accountId)}</td>
+                          <td>{current === undefined ? '—' : formatCredits(current)}</td>
+                          <td>
+                            {row.samples === 0 ? '—' : row.spent === 0 ? '0' : formatCredits(row.spent)}
+                            {row.unknown > 0
+                              ? <span className="dsm-qoder-credit-row-unknown"> {t('creditUsage.rowUnknown', { amount: formatCredits(row.unknown) })}</span>
+                              : null}
+                          </td>
+                          <td>
+                            {formatMoment(lastSuccessOf(accountId), '—')}
+                            {ledger.accounts[accountId]?.lastError !== undefined
+                              ? <span className="dsm-qoder-credit-row-unknown"> · {t('creditUsage.rowReadFailed')}</span>
+                              : null}
+                          </td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+                {dayRows.length > 0
+                  ? (
+                      <details className="dsm-qoder-credit-days">
+                        <summary>{t('creditUsage.dailyDetails')}</summary>
+                        <table className="dsm-qoder-credit-table">
+                          <thead>
+                            <tr>
+                              <th>{t('creditUsage.colDay')}</th>
+                              <th>{t('creditUsage.colSpent')}</th>
+                              <th>{t('creditUsage.colSamples')}</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </details>
-                  )
-                : null}
-            </>
-          )}
+                          </thead>
+                          <tbody>
+                            {dayRows.map(row => (
+                              <tr key={row.dayStartMs}>
+                                <td>{formatDayInput(row.dayStartMs)}</td>
+                                <td>{formatCredits(row.spent)}</td>
+                                <td>{row.samples}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </details>
+                    )
+                  : null}
+              </>
+            )}
 
       <div className="dsm-qoder-credit-conv" aria-label={t('creditUsage.convTitle')}>
         <h4 className="dsm-qoder-credit-conv-title">{t('creditUsage.convTitle')}</h4>

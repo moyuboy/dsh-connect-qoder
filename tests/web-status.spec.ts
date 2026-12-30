@@ -13,7 +13,7 @@
  * signed-in/signed-out + selectionLost。
  */
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { registerQoderWebRoutes, buildWebUsage, QoderNoCredentialError } from '../src/web-status.ts'
 import type { QoderWebRouteDeps, QoderAccountDeps, QoderPoolDeps, QoderTransferDeps, QoderAccountValidationDeps, QoderSettingsDeps } from '../src/web-status.ts'
@@ -22,6 +22,7 @@ import {
   QODER_ACCOUNTS_PATH,
   QODER_ACCOUNTS_REFRESH_PATH,
   QODER_CAMPAIGNS_PATH,
+  QODER_CREDIT_USAGE_PATH,
   QODER_MODELS_REFRESH_PATH,
   QODER_POOL_PATH,
   QODER_PROBE_PATH,
@@ -245,6 +246,7 @@ describe('registerQoderWebRoutes registration', () => {
     const captured = await mountRoutes()
     expect(captured.map(entry => entry.path)).toEqual([
       QODER_USAGE_PATH,
+      QODER_CREDIT_USAGE_PATH,
       QODER_ACCOUNT_CREDITS_PATH,
       QODER_CAMPAIGNS_PATH,
       QODER_MODELS_REFRESH_PATH,
@@ -476,6 +478,103 @@ describe('usage route', () => {  it('answers 200 with a signed-in document for t
     const { res, body } = response()
     await usage(request('GET', undefined, `${QODER_USAGE_PATH}?region=cn`), res)
     expect((body() as { offModelKeys: string[] }).offModelKeys).toEqual(['dfmodel'])
+  })
+})
+
+describe('credit usage lightweight document and on-demand history route', () => {
+  const EMPTY_SUMMARY = {
+    estimatedCredits: 0,
+    unattributedSpent: 0,
+    totalMeasuredSpent: 0,
+    conversations: 0,
+    turns: 0,
+    pendingTurns: 0,
+    unmeasuredTurns: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    rows: [],
+  }
+  const HISTORY = {
+    conversation: {
+      byPeriod: { today: EMPTY_SUMMARY, '7d': EMPTY_SUMMARY, '30d': EMPTY_SUMMARY },
+      days: [],
+    },
+  }
+  const LEDGER = { version: 1 as const, accounts: {}, buckets: [] }
+  const ALERTS = { lowBalanceThreshold: 0, expiryReminder: true }
+
+  it('never carries conversation history on /usage, in full or fast detail', async () => {
+    const captured = await mountRoutes(deps({
+      creditUsage: () => ({
+        ledger: LEDGER,
+        alerts: ALERTS,
+        conversation: HISTORY.conversation,
+      }),
+    }))
+    const usage = findHandler(captured, QODER_USAGE_PATH)
+    for (const url of [
+      `${QODER_USAGE_PATH}?region=cn`,
+      `${QODER_USAGE_PATH}?region=cn&detail=fast`,
+      `${QODER_USAGE_PATH}?region=global`,
+    ]) {
+      const { res, status, body } = response()
+      await usage(request('GET', undefined, url), res)
+      expect(status()).toBe(200)
+      const doc = body() as { creditUsage?: Record<string, unknown> }
+      expect(doc.creditUsage).toBeDefined()
+      expect(doc.creditUsage).not.toHaveProperty('conversation')
+      expect(doc.creditUsage).toMatchObject({ ledger: LEDGER, alerts: ALERTS })
+      expect(JSON.stringify(doc.creditUsage)).not.toContain('byPeriod')
+    }
+  })
+
+  it('serves history on demand at the dedicated route with the existing guards', async () => {
+    const creditUsage = vi.fn(() => ({ ledger: LEDGER, alerts: ALERTS }))
+    const captured = await mountRoutes(deps({
+      creditUsage,
+      creditHistory: (region) => region === 'global' ? HISTORY : undefined,
+    }))
+    const handler = findHandler(captured, QODER_CREDIT_USAGE_PATH)
+    const ok = response()
+    await handler(request('GET', undefined, `${QODER_CREDIT_USAGE_PATH}?region=global`), ok.res)
+    expect(ok.status()).toBe(200)
+    expect(ok.body()).toEqual(HISTORY)
+    expect(creditUsage).not.toHaveBeenCalled()
+
+    const badMethod = response()
+    await handler(request('POST', undefined, `${QODER_CREDIT_USAGE_PATH}?region=global`), badMethod.res)
+    expect(badMethod.status()).toBe(405)
+
+    const badRegion = response()
+    await handler(request('GET', undefined, `${QODER_CREDIT_USAGE_PATH}?region=xx`), badRegion.res)
+    expect(badRegion.status()).toBe(400)
+
+    const crossOrigin = response()
+    await handler(request('GET', 'https://evil.example', `${QODER_CREDIT_USAGE_PATH}?region=global`), crossOrigin.res)
+    expect(crossOrigin.status()).toBe(403)
+    expect(crossOrigin.body()).toEqual({ error: 'forbidden' })
+
+    const unavailable = response()
+    await handler(request('GET', undefined, `${QODER_CREDIT_USAGE_PATH}?region=cn`), unavailable.res)
+    expect(unavailable.status()).toBe(503)
+    expect(unavailable.body()).toMatchObject({ reason: 'credit-history-unavailable' })
+  })
+
+  it('answers 503 without a history dep and 502 when the history read throws', async () => {
+    const absent = await mountRoutes(deps())
+    const missing = findHandler(absent, QODER_CREDIT_USAGE_PATH)
+    const first = response()
+    await missing(request('GET', undefined, `${QODER_CREDIT_USAGE_PATH}?region=cn`), first.res)
+    expect(first.status()).toBe(503)
+
+    const failing = await mountRoutes(deps({
+      creditHistory: () => { throw new Error('history unavailable') },
+    }))
+    const handler = findHandler(failing, QODER_CREDIT_USAGE_PATH)
+    const second = response()
+    await handler(request('GET', undefined, `${QODER_CREDIT_USAGE_PATH}?region=cn`), second.res)
+    expect(second.status()).toBe(502)
+    expect(second.body()).toMatchObject({ error: 'history unavailable' })
   })
 })
 

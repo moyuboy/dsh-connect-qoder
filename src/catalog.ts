@@ -8,7 +8,7 @@
  */
 
 import type { QoderUpstreamModel } from './upstream.ts'
-import { parseQoderPromotion, displayMultiplierOf, type QoderPromotion } from './promo.ts'
+import { parseQoderPromotion, displayMultiplierOf, trustedPriceFactorOf, type QoderPromotion } from './promo.ts'
 import { isRouterModelId } from './native-modality.ts'
 
 // ---------------------------------------------------------------------------
@@ -20,7 +20,10 @@ export interface QoderFallbackModel {
   displayName: string
   isVl: boolean
   isReasoning: boolean
-  priceFactor?: number
+  /** 原始基准倍率；缺失/非法按未知（null）处理，不默认成 1。 */
+  priceFactor?: number | null
+  /** 明确免费（上游 `is_free`）；为 true 时基准倍率归一化为 0。 */
+  isFree?: boolean
   maxInputTokens?: number
   maxOutputTokens?: number
   /** 上游声明的思考强度档位（`thinking_config.enabled.efforts` 的键，已按强度升序）。 */
@@ -227,8 +230,16 @@ export const QODER_FALLBACK_MODELS: QoderFallbackModel[] = [
 export interface QoderModelInfo {
   key: string
   displayName: string
-  /** 积分倍率（模型名内嵌 `· xN.NN`）。 */
-  priceFactor: number
+  /**
+   * 可信基准积分倍率（归一化后的原始基准价；不是展示倍率，也不是统计权重倍率）。
+   * - 明确免费（`isFree`）固定为 0；
+   * - 付费且原始值有限非负时保留原始精度（如 0.004）；
+   * - 原始值缺失或非法（负数 / NaN / Infinity）时为 `null`（未知），绝不默认成 1。
+   *
+   * 展示由 `displayMultiplierOf` 处理（未知回退 x1.00、活动期两位小数显示）；
+   * 本地对话统计权重由 `conversationWeightMultiplierOf` 计算（不采用展示舍入）。
+   */
+  priceFactor: number | null
   /** 原生输入窗口（由 context_config 首档或 max_input_tokens 决定）。 */
   contextWindow: number
   maxOutputTokens: number
@@ -430,10 +441,13 @@ export function parseUpstreamModel(raw: QoderUpstreamModel): QoderModelInfo {
   const reasoning = thinkingOf(raw.thinking_config)
   const supportsThinking = supportsThinkingOf(raw)
   const promotion = parseQoderPromotion(raw.raw['promotion'])
+  const isFree = raw.is_free === true
   return {
     key: raw.key,
     displayName: raw.display_name,
-    priceFactor: raw.price_factor ?? 1,
+    // 明确免费固定在 0（不管原始价缺失还是正数）；付费未知/非法保持 null，
+    // 不能用 `?? 1` 把缺失伪装成已知的 1 倍。
+    priceFactor: isFree ? 0 : trustedPriceFactorOf(raw.price_factor),
     contextWindow,
     maxOutputTokens: raw.max_output_tokens ?? 32_768,
     supportsImages: raw.is_vl,
@@ -444,7 +458,7 @@ export function parseUpstreamModel(raw: QoderUpstreamModel): QoderModelInfo {
     canDisableThinking: canDisableThinkingOf(raw, supportsThinking),
     ...reasoning,
     isDefault: raw.is_default,
-    isFree: raw.is_free === true,
+    isFree,
     isNew: false,
     ...tiersField(tiers === undefined ? undefined : mapContextTiers(tiers)),
     ...promotion === undefined ? {} : { promotion },
@@ -484,10 +498,12 @@ function tiersField(tiers: number[] | undefined): { contextTiers?: number[] } {
  *   才给」）在兜底路径上同样成立。
  */
 export function fallbackModelInfo(m: QoderFallbackModel): QoderModelInfo {
+  const isFree = m.isFree === true
   return {
     key: m.key,
     displayName: m.displayName,
-    priceFactor: m.priceFactor ?? 1,
+    // 与实时目录 / 持久化目录同一契约：免费→0，无效/缺失付费→null。
+    priceFactor: isFree ? 0 : trustedPriceFactorOf(m.priceFactor),
     contextWindow: m.maxInputTokens ?? QODER_DEFAULT_CONTEXT,
     maxOutputTokens: m.maxOutputTokens ?? 32_768,
     supportsImages: m.isVl,
@@ -496,7 +512,7 @@ export function fallbackModelInfo(m: QoderFallbackModel): QoderModelInfo {
     ...m.thinkingEfforts === undefined ? {} : { thinkingEfforts: m.thinkingEfforts },
     ...m.defaultThinkingEffort === undefined ? {} : { defaultThinkingEffort: m.defaultThinkingEffort },
     isDefault: false,
-    isFree: false,
+    isFree,
     isNew: false,
   }
 }
@@ -531,6 +547,7 @@ export function applyContextBudgets(
  * 变成活动实际价（如基准 `0.1` + 限时免费 → `x0.00`），与 Qoder 官方菜单一致。
  * 它只是显示——DSH 侧所有关联都按模型 id 做，改名不影响选择器当前项、会话事件、
  * 请求线上的 `model`。计费与落盘的 `priceFactor` 一个字符不动。
+ * 未知基准倍率（`priceFactor === null`）在展示层回退 x1.00，不改变免费/统计语义。
  *
  * @param now - 判定活动此刻是否生效的时刻；缺席用当前时刻（生产调用点不改）。
  */

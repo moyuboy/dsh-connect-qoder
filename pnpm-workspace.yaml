@@ -1,12 +1,12 @@
 packages:
   - '.'
 
-# 与桌面端捆绑内核同一条依赖线：0.4.0-rc.1（2026-12-27 适配，锁文件只验证 rc.1）。锁死版本避免
+# 与桌面端捆绑内核同一条依赖线：0.4.1-alpha.1（2026-12-30 适配，锁文件只验证该版本）。锁死版本避免
 # 供应龄策略干扰（--frozen-lockfile 兜底）。
 #
 # 0.4.0 线的 dsh-* 包彼此以精确版本声明 peer，因此只需钉住直接依赖与
-# 三个共享依赖（cordis / schemastery / pi-ai），避免多副本。宿主 0.4.0-rc.1
-# 实际捆绑 cordis 4.3.0、schemastery 3.21.0、pi-ai 1.11.0；
+# 三个共享依赖（cordis / schemastery / pi-ai），避免多副本。宿主 0.4.1-alpha.1
+# 实际捆绑 cordis 4.3.1-alpha.1、schemastery 3.21.1-alpha.1、pi-ai 1.12.0；
 # 这里与宿主逐项对齐，避免开发/测试栈落后于真实运行版本。
 minimumReleaseAge: 0
 
@@ -15,18 +15,18 @@ allowBuilds:
   protobufjs: false
 
 overrides:
-  '@deepseek-ai/cordis': 4.3.0
-  '@deepseek-ai/dsh-atomic-write': 0.4.0-rc.1
-  '@deepseek-ai/dsh-attachment': 0.4.0-rc.1
-  '@deepseek-ai/dsh-client-locale': 0.4.0-rc.1
-  '@deepseek-ai/dsh-client-ui-primitives': 0.4.0-rc.1
-  '@deepseek-ai/dsh-client-ui-renderer': 0.4.0-rc.1
-  '@deepseek-ai/dsh-client-ui-settings': 0.4.0-rc.1
-  '@deepseek-ai/dsh-client-ui-slots': 0.4.0-rc.1
-  '@deepseek-ai/dsh-home-paths': 0.4.0-rc.1
-  '@deepseek-ai/dsh-host-webserver': 0.4.0-rc.1
-  '@deepseek-ai/dsh-llm': 0.4.0-rc.1
-  '@deepseek-ai/dsh-llm-pi-ai': 0.4.0-rc.1
-  '@deepseek-ai/dsh-settings': 0.4.0-rc.1
-  '@deepseek-ai/schemastery': 3.21.0
-  '@earendil-works/pi-ai': 1.11.0
+  '@deepseek-ai/cordis': 4.3.1-alpha.1
+  '@deepseek-ai/dsh-atomic-write': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-attachment': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-client-locale': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-client-ui-primitives': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-client-ui-renderer': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-client-ui-settings': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-client-ui-slots': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-home-paths': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-host-webserver': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-llm': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-llm-pi-ai': 0.4.1-alpha.1
+  '@deepseek-ai/dsh-settings': 0.4.1-alpha.1
+  '@deepseek-ai/schemastery': 3.21.1-alpha.1
+  '@earendil-works/pi-ai': 1.12.0

@@ -18,9 +18,10 @@
  * @module dsh-connect-qoder/status-paths
  */
 
-// 纯类型导入（构建时擦除）：本模块是 node-free 桥梁，不能把 Host 侧的实现模块
-// 拖进来——但 `promo.ts` 本身就无依赖，只借它的形状，不借它的代码。
-import type { QoderPromotion } from './promo.ts'
+// 本模块是 node-free 桥梁，不能把 Host 侧的实现模块拖进来——但 `promo.ts` 本身
+// 无任何依赖，客户端也已在用；这里只从它借纯函数/形状（trustedPriceFactorOf 与
+// QoderPromotion），不引入任何 Node 侧实现。
+import { trustedPriceFactorOf, type QoderPromotion } from './promo.ts'
 import type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
 import type { QoderConversationCreditDaySummary, QoderConversationCreditSummary } from './conversation-credit.ts'
 
@@ -32,6 +33,19 @@ export type { QoderCreditAlerts, QoderCreditLedger } from './credit-ledger.ts'
 
 /** Plugin-owned usage endpoint consumed by its browser half. */
 export const QODER_USAGE_PATH = '/plugins/dsh-connect-qoder/usage'
+
+/**
+ * Plugin-owned, read-only conversation-credit history endpoint for one region.
+ *
+ * `/usage` answers with the lightweight ledger + alert config only; the heavy
+ * per-conversation/30-day report is fetched here on demand by the settings
+ * panel. Same origin/region/auth guards as the other read-only routes.
+ *
+ * The path deliberately avoids the substring `/usage`: existing browser-side
+ * test doubles key on `url.includes('/usage')` and must keep treating only the
+ * balance document as the usage read.
+ */
+export const QODER_CREDIT_USAGE_PATH = '/plugins/dsh-connect-qoder/credit-history'
 
 /**
  * Plugin-owned campaign feed endpoint for one region.
@@ -606,8 +620,11 @@ export interface QoderWebModel {
    */
   nativeContextWindow: number
   maxTokens: number
-  /** Credit multiplier (`price_factor`); absent means the gateway said none. */
-  creditMultiplier?: number
+  /**
+   * Credit multiplier (`price_factor`); absent or `null` means the gateway gave
+   * no trustworthy value — NOT 1 and NOT free.
+   */
+  creditMultiplier?: number | null
   /** Upstream's image-input declaration (`is_vl`). */
   supportsImages?: boolean
   /** Upstream's reasoning declaration (`is_reasoning`). */
@@ -662,7 +679,11 @@ export interface QoderWebModel {
 export interface QoderPersistedModel {
   key: string
   displayName: string
-  priceFactor: number
+  /**
+   * 可信基准倍率；缺席 = 未知（不默认成 1，也不是免费）。免费条目落盘为 0。
+   * 旧版本把未知写成过 1，那种旧存档无法与真实 1 倍区分。
+   */
+  priceFactor?: number
   contextWindow: number
   maxOutputTokens: number
   supportsImages?: boolean
@@ -726,11 +747,14 @@ export function toPersistedCatalogEntry(
     supportsImages,
     ...rest
   } = model
+  // 与读取端 `modelFromStored` 同契约：明确免费固定 0；付费只写有限非负原始值；
+  // 未知/非法不写 `priceFactor`（缺席读回 null），绝不写成默认 1。
+  const priceFactor = model.isFree === true ? 0 : trustedPriceFactorOf(creditMultiplier)
   return {
     ...rest,
     displayName: name,
     maxOutputTokens: maxTokens,
-    priceFactor: typeof creditMultiplier === 'number' ? creditMultiplier : 1,
+    ...priceFactor === null ? {} : { priceFactor },
     // 落盘存**原生**窗口：生效窗口是用户预算决定的事，读回来时重新施加，
     // 所以这里不能写 `model.contextWindow`（那是已应用预算的生效值）。
     contextWindow: nativeContextWindow,
@@ -1346,6 +1370,11 @@ export interface QoderWebCreditUsage {
     /** 最近 30 个本地自然日的完整汇总；自定义日期只组合这些日桶，不读截断明细。 */
     days?: QoderConversationCreditDaySummary[]
   }
+}
+
+/** On-demand answer of {@link QODER_CREDIT_USAGE_PATH}: only the conversation report. */
+export interface QoderWebCreditHistory {
+  conversation: NonNullable<QoderWebCreditUsage['conversation']>
 }
 
 /** The JSON document the plugin card renders. */

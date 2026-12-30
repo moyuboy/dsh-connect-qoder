@@ -21,6 +21,7 @@ import { describe, expect, it } from 'vitest'
 const repoRoot = new URL('../', import.meta.url)
 
 function manifest(): {
+  dependencies?: Record<string, string>
   peerDependencies?: Record<string, string>
   devDependencies?: Record<string, string>
   engines?: Record<string, string>
@@ -65,8 +66,16 @@ const UPPER_BOUND_0_4 = '<0.4.0-0'
  * 未验证的更早 alpha 与新主版本 0.5.0 都不再宣称支持。
  */
 const BRANCH_0_4 = '>=0.4.0-rc.1'
+/**
+ * 0.4.1 线的分支（2026-12-30 对齐）：实机宿主升级到 **0.4.1-alpha.1**。
+ *
+ * 0.4.1 是新的 major.minor.patch 元组；node-semver 标准语义下，0.4.0-rc.1 的
+ * 分支不会为 0.4.1-alpha.1 放行。npm/pnpm 解析 peer 时走标准语义，因此必须为
+ * 0.4.1 元组显式追加带预发布标签的比较符；0.4.0-rc.1 分支保留给既有安装。
+ */
+const BRANCH_0_4_1 = '>=0.4.1-alpha.1'
 const UPPER_BOUND_0_5 = '<0.5.0-0'
-const DECLARED_RANGE = `${LOWER_BOUND} <0.2.0-0 || ${BRANCH_0_2} ${UPPER_BOUND} || >=0.2.1-rc.1 ${UPPER_BOUND} || >=0.2.2-rc.1 ${UPPER_BOUND} || ${BRANCH_0_3} ${UPPER_BOUND_0_4} || ${BRANCH_0_4} ${UPPER_BOUND_0_5}`
+const DECLARED_RANGE = `${LOWER_BOUND} <0.2.0-0 || ${BRANCH_0_2} ${UPPER_BOUND} || >=0.2.1-rc.1 ${UPPER_BOUND} || >=0.2.2-rc.1 ${UPPER_BOUND} || ${BRANCH_0_3} ${UPPER_BOUND_0_4} || ${BRANCH_0_4} ${UPPER_BOUND_0_5} || ${BRANCH_0_4_1} ${UPPER_BOUND_0_5}`
 
 /**
  * Pre-releases that have actually been published for DSH packages, split by the
@@ -142,6 +151,9 @@ const ADMITTED_PRERELEASES = [
   // 0.4.0 线（2026-12-27）：实测基线更新为 0.4.0-rc.1；同元组后续 rc/GA 由
   // >=0.4.0-rc.1 这一支放行，更早的 alpha.1 不再宣称支持。
   '0.4.0-rc.1',
+  // 0.4.0-rc.2 仍是同元组 rc；0.4.1-alpha.1 换到新元组，必须有显式预发布分支。
+  '0.4.0-rc.2',
+  '0.4.1-alpha.1',
 ]
 
 /** Published historical versions, plus representative versions above the ceiling. */
@@ -239,15 +251,16 @@ describe('declared DSH host line', () => {
     // 0.4.0 起主树必须钉在实测宿主上（否则「兼容范围」会被误读成
     // 「所有旧线都验证过」；旧线支持是兼容声明，不是当前测试基线）。
     for (const [name, range] of dshPeers('devDependencies')) {
-      expect(range, `${name} must pin the tested host`).toBe('0.4.0-rc.1')
+      expect(range, `${name} must pin the tested host`).toBe('0.4.1-alpha.1')
     }
   })
 
-  it('devDependencies pin the tested host stack (0.4.0-rc.1 / Node 24.22.3)', () => {
+  it('devDependencies pin the tested host stack (0.4.1-alpha.1 / Node 24.22.3)', () => {
     const dev = manifest().devDependencies ?? {}
-    expect(dev['@deepseek-ai/cordis']).toBe('4.3.0')
-    expect(dev['@deepseek-ai/schemastery']).toBe('3.21.0')
-    expect(dev['@earendil-works/pi-ai']).toBe('1.11.0')
+    expect(dev['@deepseek-ai/cordis']).toBe('4.3.1-alpha.1')
+    expect(dev['@deepseek-ai/schemastery']).toBe('3.21.1-alpha.1')
+    expect(manifest().dependencies?.['@deepseek-ai/schemastery']).toBe('3.21.1-alpha.1')
+    expect(dev['@earendil-works/pi-ai']).toBe('1.12.0')
     expect(dev['react']).toBe('19.3.1')
     expect(dev['react-dom']).toBe('19.3.1')
     expect(dev['@types/react']).toMatch(/^~?19\.3\./)
@@ -269,13 +282,16 @@ describe('declared DSH host line', () => {
   })
 
   it('the upper bound really blocks the next line\'s prereleases', () => {
-    // 天花板是 0.5.0 线（2026-12-27 宿主进 0.4.0-rc.1）；0.4.x 现在放行。
+    // 天花板是 0.5.0 线；0.4.0 rc 与 0.4.1 alpha 均保留在同一 0.4.x 声明内。
     expect(satisfiesRange('0.5.0-0', declaredRange())).toBe(false)
+    expect(satisfiesRange('0.5.0-alpha.1', declaredRange())).toBe(false)
     expect(satisfiesRange('0.5.0-rc.1', declaredRange())).toBe(false)
     expect(satisfiesRange('0.5.0', declaredRange())).toBe(false)
     expect(satisfiesRange('0.4.0-alpha.1', declaredRange())).toBe(false)
     expect(satisfiesRange('0.4.0-rc.1', declaredRange())).toBe(true)
     expect(satisfiesRange('0.4.0', declaredRange())).toBe(true)
+    expect(satisfiesRange('0.4.1-alpha.1', declaredRange())).toBe(true)
+    expect(satisfiesRange('0.4.1', declaredRange())).toBe(true)
     expect(satisfiesRange('0.3.0-rc.1', declaredRange())).toBe(true)
     expect(satisfiesRange('0.3.0', declaredRange())).toBe(true)
     // 0.2.x 线仍放行。
@@ -361,14 +377,15 @@ describe('declared DSH host line', () => {
     expect(hostAdmits('0.3.0')).toBe(true)
   })
 
-  it('host gate: admits the 0.4.0 line the desktop app now ships (0.4.0-rc.1)', () => {
-    // 回归（2026-12-27）：桌面端已运行 0.4.0-rc.1，宿主门禁与 npm 标准语义
-    // 都必须由 `>=0.4.0-rc.1 <0.5.0-0` 分支放行；更早的 alpha.1 已低于下界。
+  it('host gate: admits the 0.4.1-alpha.1 host and keeps the 0.4.0 rc line', () => {
+    // 宿主门禁带 includePrerelease，但仍需确认上限与新元组没有把旧线挡掉。
     const hostAdmits = (v: string): boolean =>
       semver.satisfies(v, declaredRange(), { includePrerelease: true })
     expect(hostAdmits('0.4.0-alpha.1')).toBe(false)
     expect(hostAdmits('0.4.0-rc.1')).toBe(true)
     expect(hostAdmits('0.4.0')).toBe(true)
+    expect(hostAdmits('0.4.1-alpha.1')).toBe(true)
+    expect(hostAdmits('0.4.1')).toBe(true)
   })
 
   it('the two semver readings really differ — documented, not assumed', () => {
@@ -396,6 +413,31 @@ describe('declared DSH host line', () => {
 })
 
 /**
+ * Cordis / Schemastery 是同一宿主栈里的共享运行时。它们的 pre-release 版本同样
+ * 受 node-semver 的元组规则约束：只把 dsh-* 分支补齐，npm 解析 peer 时仍会因这两个
+ * 范围缺少 4.3.1 / 3.21.1 的预发布比较符而报 ERESOLVE。
+ */
+describe('declared Cordis and schemastery runtime lines', () => {
+  it('admits the shipped Cordis 4.3.1-alpha.1 under standard npm peer semantics', () => {
+    const range = manifest().peerDependencies?.['@deepseek-ai/cordis'] ?? ''
+    expect(range).not.toBe('')
+    expect(satisfiesRange('4.3.0', range)).toBe(true)
+    expect(satisfiesRange('4.3.1-alpha.1', range)).toBe(true)
+    expect(satisfiesRange('4.3.1', range)).toBe(true)
+    expect(satisfiesRange('5.0.0', range)).toBe(false)
+  })
+
+  it('admits the shipped schemastery 3.21.1-alpha.1 under standard npm peer semantics', () => {
+    const range = manifest().peerDependencies?.['@deepseek-ai/schemastery'] ?? ''
+    expect(range).not.toBe('')
+    expect(satisfiesRange('3.21.0', range)).toBe(true)
+    expect(satisfiesRange('3.21.1-alpha.1', range)).toBe(true)
+    expect(satisfiesRange('3.21.1', range)).toBe(true)
+    expect(satisfiesRange('4.0.0', range)).toBe(false)
+  })
+})
+
+/**
  * pi-ai 的 peer 范围：**另一条版本线，单独守**。
  *
  * 0.2.1-rc.1 宿主把 pi-ai 从 0.85 换成了 **1.x**（`dsh-llm-pi-ai` 的 dependencies
@@ -412,10 +454,17 @@ describe('declared DSH host line', () => {
  *   `>=1.0.0   <2.0.0` → 1.0.0-rc.1 reject（要这个）
  */
 describe('declared pi-ai line', () => {
-  it('dev pins the tested pi-ai (1.11.0), which the peer range admits', () => {
+  it('dev pins the tested pi-ai (1.12.0), which the peer range admits', () => {
     const dev = piAiRange('devDependencies')
-    expect(dev).toBe('1.11.0')
+    expect(dev).toBe('1.12.0')
     expect(satisfiesRange(dev, piAiRange('peerDependencies'))).toBe(true)
+  })
+
+  it('keeps the modern fixture pinned to the same verified pi-ai as devDependencies', () => {
+    const fixture = JSON.parse(
+      readFileSync(fileURLToPath(new URL('tests/fixtures/pi-ai-modern/package.json', repoRoot)), 'utf8'),
+    ) as { dependencies?: Record<string, string> }
+    expect(fixture.dependencies?.[PI_AI]).toBe(piAiRange('devDependencies'))
   })
 
   it('admits the whole 0.85 legacy line', () => {
@@ -426,7 +475,7 @@ describe('declared pi-ai line', () => {
 
   it('admits the 1.x major the 0.2.1 host ships', () => {
     // 回归：旧范围 `<0.88.0` 把整条 1.x 判 false。宿主 0.2.1-rc.1 装的是 1.x。
-    for (const version of ['1.0.0', '1.0.2', '1.1.0', '1.3.0', '1.9.0', '1.11.0', '1.99.0']) {
+    for (const version of ['1.0.0', '1.0.2', '1.1.0', '1.3.0', '1.9.0', '1.11.0', '1.12.0', '1.99.0']) {
       expect(satisfiesRange(version, piAiRange('peerDependencies')), version).toBe(true)
     }
   })
@@ -447,5 +496,14 @@ describe('declared pi-ai line', () => {
   it('keeps the 0.85 lower bound honest (0.84 has the pre-normalize bug)', () => {
     expect(satisfiesRange('0.84.0', piAiRange('peerDependencies'))).toBe(false)
     expect(satisfiesRange('0.88.0', piAiRange('peerDependencies'))).toBe(false)
+  })
+})
+
+describe('host compatibility fixture provenance', () => {
+  it('host error classifier fixture records the tested DSH release as its source', () => {
+    const fixture = JSON.parse(
+      readFileSync(fileURLToPath(new URL('tests/fixtures/host-piai-classifier.json', repoRoot)), 'utf8'),
+    ) as { source?: { dshVersion?: string } }
+    expect(fixture.source?.dshVersion).toBe('0.4.1-alpha.1')
   })
 })

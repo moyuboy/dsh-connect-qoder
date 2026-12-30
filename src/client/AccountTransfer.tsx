@@ -54,6 +54,19 @@ type Phase =
   | { kind: 'done', message: string }
   | { kind: 'error', message: string }
 
+/**
+ * A successful preview and everything bound to it: the exact file text, the
+ * region it was previewed for, the preview rows and the user's selection.
+ * Confirm submits only this snapshot and never re-reads the file input, so a
+ * later file pick cannot pair another file's text with these row indexes.
+ */
+interface ImportSnapshot {
+  readonly text: string
+  readonly region: QoderWebRegion
+  readonly entries: readonly QoderTransferPreviewEntry[]
+  readonly selected: ReadonlySet<number>
+}
+
 /** Build the default export file name: qoder-accounts-YYYY-MM-DD.json. */
 function exportFileName(): string {
   const pad = (value: number): string => String(value).padStart(2, '0')
@@ -83,14 +96,17 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' })
   const [dialog, setDialog] = useState<'export' | 'import' | undefined>(undefined)
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
-  const [preview, setPreview] = useState<readonly QoderTransferPreviewEntry[] | undefined>(undefined)
-  const [importSelected, setImportSelected] = useState<ReadonlySet<number>>(new Set())
+  const [importSnapshot, setImportSnapshot] = useState<ImportSnapshot | undefined>(undefined)
   const exportWarningId = useId()
   const exportDialogId = useId()
   const importDialogId = useId()
   const fileInput = useRef<HTMLInputElement | null>(null)
   const mounted = useRef(true)
   const regionRef = useRef(region)
+  /** Bumped by every file pick / region swap / dialog reset to discard stale preview responses. */
+  const previewToken = useRef(0)
+  /** Synchronous lock: a second confirm click can land before `importing` renders. */
+  const importInFlight = useRef(false)
   const exportTriggerRef = useRef<HTMLButtonElement | null>(null)
   const importTriggerRef = useRef<HTMLButtonElement | null>(null)
   const exportDialogRef = useRef<HTMLDivElement | null>(null)
@@ -105,24 +121,25 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
    * 区域切换即丢弃当前弹框、勾选与预览：这些状态属于上一个区域。卡片复用
    * 同一个 `AccountTransfer` 实例（只换 region），不重置就会把 CN 的勾选
    * 带到 Global 的导出/导入请求里。进行中的请求在回调里按 regionRef 丢弃
-   * 结果，避免旧区结果写进新区状态。
+   * 结果，并用 previewToken 额外作废在途预览：只比较区域值会把「切到别的
+   * 区再切回来」之后的旧响应误认成当前区域的有效响应。
    */
   useEffect(() => {
     regionRef.current = region
+    previewToken.current += 1
     setDialog(undefined)
     setSelected(new Set())
-    setPreview(undefined)
-    setImportSelected(new Set())
+    setImportSnapshot(undefined)
     setPhase({ kind: 'idle' })
     restoreFocusRef.current = null
   }, [region])
 
   const closeDialog = (): void => {
     if (phase.kind === 'exporting' || phase.kind === 'importing' || phase.kind === 'refreshing') return
+    previewToken.current += 1
     setDialog(undefined)
     setSelected(new Set())
-    setPreview(undefined)
-    setImportSelected(new Set())
+    setImportSnapshot(undefined)
     setPhase({ kind: 'idle' })
   }
 
@@ -180,6 +197,10 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
     if (typeof domain !== 'string') return true
     return knownQoderRegionOfDomain(domain) === region
   }
+  /** 只展示与当前区域一致的快照，区域切换 effect 清理前的首帧也不显示上一区预览。 */
+  const activeImportSnapshot = importSnapshot !== undefined && importSnapshot.region === region
+    ? importSnapshot
+    : undefined
 
   const runExport = async (): Promise<void> => {
     const requestRegion = region
@@ -216,50 +237,80 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
 
   const runImport = async (): Promise<void> => {
     const requestRegion = region
+    // A new file pick immediately drops the previous preview/selection and
+    // invalidates any preview still in flight for the old file.
+    previewToken.current += 1
+    const token = previewToken.current
+    setImportSnapshot(undefined)
     const file = fileInput.current?.files?.[0]
-    if (file === undefined) return
+    if (file === undefined) {
+      setPhase({ kind: 'idle' })
+      return
+    }
     setPhase({ kind: 'importing' })
     try {
       const text = await file.text()
-      if (!mounted.current || regionRef.current !== requestRegion) return
+      if (!mounted.current || regionRef.current !== requestRegion || previewToken.current !== token) return
       const previewAnswer = await transferPost('preview', { text }) as { accounts: readonly QoderTransferPreviewEntry[], total: number }
-      if (!mounted.current || regionRef.current !== requestRegion) return
-      setPreview(previewAnswer.accounts)
-      setImportSelected(new Set(previewAnswer.accounts.filter(previewEntryMatchesRegion).map(entry => entry.index)))
+      if (!mounted.current || regionRef.current !== requestRegion || previewToken.current !== token) return
+      const entries = previewAnswer.accounts
+      setImportSnapshot({
+        text,
+        region: requestRegion,
+        entries,
+        selected: new Set(entries.filter(previewEntryMatchesRegion).map(entry => entry.index)),
+      })
       setPhase({ kind: 'idle' })
     } catch (error) {
-      if (!mounted.current || regionRef.current !== requestRegion) return
+      if (!mounted.current || regionRef.current !== requestRegion || previewToken.current !== token) return
+      setImportSnapshot(undefined)
       setPhase({ kind: 'error', message: t('row.transferError', { message: String((error as Error)?.message ?? error) }) })
     }
   }
 
   const runImportConfirm = async (): Promise<void> => {
+    const snapshot = activeImportSnapshot
     const requestRegion = region
-    const file = fileInput.current?.files?.[0]
-    if (file === undefined) return
-    const text = await file.text()
-    if (!mounted.current || regionRef.current !== requestRegion) return
+    if (snapshot === undefined || snapshot.region !== requestRegion || importInFlight.current) return
+    const indexes = [...snapshot.selected]
+    if (indexes.length === 0) return
+    // Lock and enter `importing` synchronously, before any await: the disabled
+    // button alone only exists after React commits the state update.
+    importInFlight.current = true
+    previewToken.current += 1
     setPhase({ kind: 'importing' })
     try {
-      const indexes = [...importSelected]
-      const answer = await transferPost('import', { text, indexes }) as { imported: number, skipped: number }
+      const answer = await transferPost('import', { text: snapshot.text, indexes }) as { imported: number, skipped: number }
       if (!mounted.current || regionRef.current !== requestRegion) return
-      setPhase({ kind: 'refreshing', message: t('row.transferImported', { imported: answer.imported, skipped: answer.skipped }) })
+      const message = t('row.transferImported', { imported: answer.imported, skipped: answer.skipped })
+      setPhase({ kind: 'refreshing', message })
       await onChanged?.()
       if (!mounted.current || regionRef.current !== requestRegion) return
-      // 先清掉弹框与勾选/预览，再把结果挂在组件外层的状态行上。
+      // 先清掉弹框与快照，再把结果挂在组件外层的状态行上；导入期间新起的
+      // 预览也在这里作废，防止它晚到后把旧预览写回已关闭的弹框。
       // 不能先 setPhase(done) 再调 closeDialog()：closeDialog 的旧闭包会把
       // phase 重置回 idle，成功/跳过数量就永远看不见了。
-      const message = t('row.transferImported', { imported: answer.imported, skipped: answer.skipped })
+      previewToken.current += 1
       setDialog(undefined)
       setSelected(new Set())
-      setPreview(undefined)
-      setImportSelected(new Set())
+      setImportSnapshot(undefined)
       setPhase({ kind: 'done', message })
     } catch (error) {
       if (!mounted.current || regionRef.current !== requestRegion) return
       setPhase({ kind: 'error', message: t('row.transferError', { message: String((error as Error)?.message ?? error) }) })
+    } finally {
+      importInFlight.current = false
     }
+  }
+
+  const toggleImportEntry = (index: number, checked: boolean): void => {
+    setImportSnapshot(current => {
+      if (current === undefined || !current.entries.some(entry => entry.index === index)) return current
+      const next = new Set(current.selected)
+      if (checked) next.add(index)
+      else next.delete(index)
+      return { ...current, selected: next }
+    })
   }
 
   return (
@@ -386,11 +437,11 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
           </div>
 
           {phase.kind === 'refreshing' ? <p className="dsm-qoder-bar-status" role="status">{phase.message}</p> : null}
-          {preview !== undefined ? (
+          {activeImportSnapshot !== undefined ? (
             <>
-              <p>{t('row.transferPreviewTotal', { total: preview.length })}</p>
+              <p>{t('row.transferPreviewTotal', { total: activeImportSnapshot.entries.length })}</p>
               <ul className="dsm-qoder-transfer-list">
-                {preview.map(entry => (
+                {activeImportSnapshot.entries.map(entry => (
                   (() => {
                     const otherRegion = !previewEntryMatchesRegion(entry)
                     return (
@@ -398,13 +449,10 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
                         <label>
                           <input
                             type="checkbox"
-                            checked={importSelected.has(entry.index)}
+                            checked={activeImportSnapshot.selected.has(entry.index)}
                             disabled={otherRegion}
                             onChange={(event) => {
-                              const next = new Set(importSelected)
-                              if (event.target.checked) next.add(entry.index)
-                              else next.delete(entry.index)
-                              setImportSelected(next)
+                              toggleImportEntry(entry.index, event.target.checked)
                             }}
                           />
                           <span>
@@ -423,10 +471,12 @@ export function AccountTransfer({ t, region, accounts, onChanged }: AccountTrans
                 <button
                   type="button"
                   className="dsm-btn dsm-btn-primary"
-                  disabled={importSelected.size === 0 || phase.kind === 'importing'}
+                  disabled={activeImportSnapshot.selected.size === 0 || phase.kind === 'importing'}
                   onClick={() => { void runImportConfirm() }}
                 >
-                  {phase.kind === 'importing' ? t('row.transferImporting') : t('row.transferImportConfirm', { count: importSelected.size })}
+                  {phase.kind === 'importing'
+                    ? t('row.transferImporting')
+                    : t('row.transferImportConfirm', { count: activeImportSnapshot.selected.size })}
                 </button>
               </div>
             </>

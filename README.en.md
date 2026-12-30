@@ -23,7 +23,7 @@ A standalone [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-ha
 >
 > Upstream: [dingminhua/dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder) (MIT, `Copyright (c) 2026 LaoDing`), no longer maintained. This repository has been a **private fork** maintained by [moyuboy](https://github.com/moyuboy) since 2026-12. Its changes are limited to two things:
 >
-> 1. **DeepSeek Harness 0.4.0-rc.1 compatibility**: the 0.4 line is now `>=0.4.0-rc.1 <0.5.0-0`, with the development/test stack aligned to the tested host rc.1 (cordis `4.3.0`, schemastery `3.21.0`, pi-ai `1.11.0`); legacy 0.3.x and earlier compatibility declarations remain. The 0.3 line includes removing the no-longer-present `@deepseek-ai/dsh-client-ui-settings-plugins`, the image budget fields (`requestImageBudgetCount` is now required, `requestImageMaxBytes` became `maxImageBytes`), and react peers widened to 18/19.
+> 1. **DeepSeek Harness 0.4.1-alpha.1 compatibility**: the 0.4 line adds `>=0.4.1-alpha.1 <0.5.0-0` alongside the existing `>=0.4.0-rc.1 <0.5.0-0` branch, with the development/test stack aligned to the tested host (cordis `4.3.1-alpha.1`, schemastery `3.21.1-alpha.1`, pi-ai `1.12.0`); legacy 0.3.x and earlier compatibility declarations remain. The 0.3 line includes removing the no-longer-present `@deepseek-ai/dsh-client-ui-settings-plugins`, the image budget fields (`requestImageBudgetCount` is now required, `requestImageMaxBytes` became `maxImageBytes`), and react peers widened to 18/19.
 > 2. **npm publication with updatable installs**: published to the npm registry as `@moyuboy2026/dsh-connect-qoder`; DSH's plugin manager can discover a newer version when you refresh and update it. For development, `pack:local` + `install_bundle file:` + `verify:installed` still verifies a local build.
 >
 > The npm package is `@moyuboy2026/dsh-connect-qoder`, a different package from the upstream `@dmh2002/dsh-connect-qoder`, so the two do not overwrite each other. The plugin's **configuration identity inside DSH** remains the unscoped entry id `dsh-connect-qoder`, so existing settings, the credential vault and pool data keep working after the name change. The license and upstream copyright notice are unchanged — see the modification notice at the end of [LICENSE](LICENSE). Upstream sync is described at the end of this file.
@@ -85,11 +85,11 @@ Encoding and signing details (custom alphabet, `n/3` rearrangement, `cosy&<SECRE
 
 ## Installation
 
-> **The published package for this repository is `@moyuboy2026/dsh-connect-qoder` on npm.** It is not the upstream package `@dmh2002/dsh-connect-qoder` (latest 1.27.1), which lacks this fork's fixes and whose peer range does not cover DSH 0.3.0 or 0.4.0 — do not install the upstream package. Current runtime baseline: DSH **`0.4.0-rc.1`** (tested on 2026-12-27); the 0.3.x and older lines keep compatibility declarations (see "Supported host line"). Node.js `>=24.22.3` (satisfied by DSH Desktop's bundled runtime).
+> **The published package for this repository is `@moyuboy2026/dsh-connect-qoder` on npm.** It is not the upstream package `@dmh2002/dsh-connect-qoder` (latest 1.27.1), which lacks this fork's fixes and whose peer range does not cover DSH 0.3.0 or 0.4.0 — do not install the upstream package. Current runtime baseline: DSH **`0.4.1-alpha.1`** (tested on 2026-12-30); the 0.3.x and older lines keep compatibility declarations (see "Supported host line"). Node.js `>=24.22.3` (satisfied by DSH Desktop's bundled runtime).
 
 ### From npm (recommended)
 
-In DSH's Plugins page, add the plugin with install spec `@moyuboy2026/dsh-connect-qoder` (or pin a version with `@moyuboy2026/dsh-connect-qoder@1.34.0`). You can also call the plugin manager's `install_bundle` with the same target spec; underneath it runs the profile's pnpm against the npm registry. npm package page: <https://www.npmjs.com/package/@moyuboy2026/dsh-connect-qoder>.
+In DSH's Plugins page, add the plugin with install spec `@moyuboy2026/dsh-connect-qoder` (or pin a version with `@moyuboy2026/dsh-connect-qoder@1.35.0`). You can also call the plugin manager's `install_bundle` with the same target spec; underneath it runs the profile's pnpm against the npm registry. npm package page: <https://www.npmjs.com/package/@moyuboy2026/dsh-connect-qoder>.
 
 ### Updating
 
@@ -334,27 +334,27 @@ pnpm exec dsh-connect-qoder doctor --json        # machine-readable output (incl
 
 | Host | Peer range |
 | --- | --- |
-| DSH (`@deepseek-ai/*`) | `>=0.1.7-rc.1 <0.2.0-0 \|\| >=0.2.0-rc.1 <0.3.0-0 \|\| >=0.2.1-rc.1 <0.3.0-0 \|\| >=0.2.2-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0 \|\| >=0.4.0-rc.1 <0.5.0-0` |
+| DSH (`@deepseek-ai/*`) | `>=0.1.7-rc.1 <0.2.0-0 \|\| >=0.2.0-rc.1 <0.3.0-0 \|\| >=0.2.1-rc.1 <0.3.0-0 \|\| >=0.2.2-rc.1 <0.3.0-0 \|\| >=0.3.0-rc.1 <0.4.0-0 \|\| >=0.4.0-rc.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0` |
 | `@earendil-works/pi-ai` | `>=0.85.0 <0.88.0 \|\| >=1.0.0 <2.0.0` |
 | Node.js | `>=24.22.3` |
 
-> Enforced by `tests/dsh-line.spec.ts`. DSH only ships prereleases, and node-semver admits a prerelease only when some comparator names that exact `major.minor.patch` tuple and carries a prerelease tag: the `0.3.0` line needs its own `>=0.3.0-rc.1 <0.4.0-0` branch and the `0.4.0` line its own `>=0.4.0-rc.1 <0.5.0-0` branch. The earlier 0.4.0-alpha.1 is below the lower bound and is no longer claimed as supported. The upper bound must keep `-0` (`<0.5.0` blocks nothing).
+> Enforced by `tests/dsh-line.spec.ts`. DSH only ships prereleases, and node-semver admits a prerelease only when some comparator names that exact `major.minor.patch` tuple and carries a prerelease tag: the `0.3.0` line needs its own `>=0.3.0-rc.1 <0.4.0-0` branch, the `0.4.0` line needs `>=0.4.0-rc.1 <0.5.0-0`, and the `0.4.1` line needs `>=0.4.1-alpha.1 <0.5.0-0`. The earlier 0.4.0-alpha.1 is below the new branch's lower bound and is no longer claimed as supported. The upper bound must keep `-0` (`<0.5.0` blocks nothing).
 >
-> **Current main line, CI and measured baseline: DSH 0.4.0-rc.1 (2026-12-27).** The `0.3.x` and older ranges are kept as **legacy compatibility** only — not the main test surface for new features, fixes and regressions. npm / pnpm installation uses node-semver's standard reading while the host compatibility gate uses `includePrerelease: true`; `tests/dsh-line.spec.ts` pins both.
+> **Current main line, CI and measured baseline: DSH 0.4.1-alpha.1 (2026-12-30).** The `0.3.x` and older ranges are kept as **legacy compatibility** only — not the main test surface for new features, fixes and regressions. npm / pnpm installation uses node-semver's standard reading while the host compatibility gate uses `includePrerelease: true`; `tests/dsh-line.spec.ts` pins both.
 >
 > **pi-ai gets its own row** because it changed major: Desktop 0.2.1-rc.1 moved pi-ai from 0.85 to 1.x, and the two generations consume different context shapes (1.x normalizes in its Models layer). The declaration and the runtime detection must agree — otherwise you get the silent tool-loss bug fixed in 1.1.0. See [`docs/DSH-0.2.1-RC1-FOLLOWUP.md`](docs/DSH-0.2.1-RC1-FOLLOWUP.md).
 
-### Current host baseline: 0.4.0-rc.1 (measured 2026-12-27)
+### Current host baseline: 0.4.1-alpha.1 (measured 2026-12-30)
 
-The host has moved to **`0.4.0-rc.1`**: installed `@deepseek-ai/dsh-*` packages are rc.1, with cordis `4.3.0`, schemastery `3.21.0` and pi-ai `1.11.0`. This round aligns every direct `dsh-*` dev dependency and pnpm override to rc.1, regenerates the lockfile, and narrows the 0.4 compatibility lower bound to the tested `0.4.0-rc.1`; older alphas are no longer claimed as supported. See [`docs/DSH-0.4.0-RC1-FOLLOWUP.md`](docs/DSH-0.4.0-RC1-FOLLOWUP.md) for the audit and exclusions.
+The host has moved to **`0.4.1-alpha.1`**: installed `@deepseek-ai/dsh-*` packages are `0.4.1-alpha.1`, with Cordis `4.3.1-alpha.1`, Schemastery `3.21.1-alpha.1` and pi-ai `1.12.0`. Development/test dependencies and pnpm overrides are aligned and the lockfile is regenerated; explicit prerelease branches are added for `dsh-*`, Cordis and Schemastery under standard npm semantics while the old 0.4 branch is retained. **No runtime code migration was required.** See [`docs/DSH-0.4.1-ALPHA1-FOLLOWUP.md`](docs/DSH-0.4.1-ALPHA1-FOLLOWUP.md) for the item-by-item check.
 
 | Check | Result |
 | --- | --- |
-| Host and dependency stack | Desktop `0.4.0-rc.1`; every direct `dsh-*` dev dependency / override is pinned to `0.4.0-rc.1`, with cordis `4.3.0`, schemastery `3.21.0`, pi-ai `1.11.0`; Node `24.22.3` |
-| Upgrade guides | Checked the installed `v0.4.0-alpha.3` guide (1 item: TypeScript declarations for LLM maps) and `v0.4.0-alpha.2` (15 items) against the plugin. It declares no LLM map entries, does not use `ctx.agentLoop.create()`, does not inject `timer`, and uses none of the affected Forge, workspace-file, input-trigger or command APIs; no runtime migration was required. The installation ships no rc.1-specific guide |
-| Types and build | With the rc.1 packages actually installed, both host and client `tsc --noEmit`, the build and entry-artifact checks pass |
-| Fixtures | `host-piai-classifier.json` was re-extracted from the installed rc.1 asar; classifier code is unchanged, only source version / asar hash / date changed |
-| Regression | Full vitest: **1760 passed / 18 skipped / 0 failed**; privacy, README parity, DSH-line and locale-symmetry guards pass; pre-release build, pack and installed checks are recorded with the release |
+| Host and dependency stack | Desktop `0.4.1-alpha.1`; every direct `dsh-*` dev dependency / override is pinned to `0.4.1-alpha.1`, with Cordis `4.3.1-alpha.1`, Schemastery `3.21.1-alpha.1`, pi-ai `1.12.0`; Node `24.22.3` |
+| Upgrade guides | Checked `v0.4.0-rc.2` (1 item) and `v0.4.1-alpha.1` (17 items): Cordis fiber lifecycle, settings/client internals, file creation modes and permissions, inbox projections, pi-ai catalog, workspace/presets/scheduling and related surfaces are outside the plugin's call surface; no runtime migration needed |
+| Types and build | With the actual `0.4.1-alpha.1` stack installed, both `tsc --noEmit` projects, the build and entry-artifact checks pass |
+| Fixtures | `host-piai-classifier.json` was re-extracted from the installed `0.4.1-alpha.1` asar (classifier code unchanged; only source version, hash and date changed); the pi-ai modern fixture is aligned to `1.12.0` |
+| Regression | Full `pnpm run check` passes (typecheck, build, privacy, full tests); market-readiness, README parity and DSH-line guards pass |
 
 ### Historical host baseline: 0.4.0-alpha.1 (measured 2026-12-24)
 
@@ -448,7 +448,7 @@ The host moved to `0.2.2-rc.5` (across rc.4 and rc.5). **No runtime code changed
 
 ## Market listing and presentation
 
-The plugin declares an installable `dsh.bundle` manifest (`dsh.bundle.patch: ./cordis.patch.yml`), so `dsh plugin add` works. Community markets usually sync entries from the [Awesome DSH Plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) registry; the submission draft lives in [`awesome-dsh-plugin-submission/dingminhua__dsh-connect-qoder.yml`](awesome-dsh-plugin-submission/dingminhua__dsh-connect-qoder.yml).
+The plugin declares an installable `dsh.bundle` manifest (`dsh.bundle.patch: ./cordis.patch.yml`), so `dsh plugin add` works. Community markets usually sync entries from the [Awesome DSH Plugin](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin) registry; the submission entry for `moyuboy/dsh-connect-qoder` lives in [`awesome-dsh-plugin-submission/moyuboy__dsh-connect-qoder.yml`](awesome-dsh-plugin-submission/moyuboy__dsh-connect-qoder.yml).
 
 **Registry rules** (per [contributing.md](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/blob/main/contributing.md)):
 

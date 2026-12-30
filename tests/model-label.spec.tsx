@@ -27,7 +27,7 @@ import { createQoderModelLabel, findUsageRow, __resetModelLabelCacheForTests } f
 import type { QoderModelLabelProps, QoderModelLabelSlots } from '../src/client/QoderModelLabel.tsx'
 import { parseQoderPromotion } from '../src/promo.ts'
 import type { QoderPromotion } from '../src/promo.ts'
-import type { QoderWebModel } from '../src/status-paths.ts'
+import { QODER_CREDIT_USAGE_PATH, QODER_USAGE_PATH, type QoderWebModel } from '../src/status-paths.ts'
 
 const act: typeof actFromReact = ((React as unknown as { act?: typeof actFromReact }).act
   ?? actTestUtils) as typeof actFromReact
@@ -481,6 +481,16 @@ describe('选择器标签：时钟翻面', () => {
 })
 
 describe('选择器标签：分钟翻面与请求合流', () => {
+  it('只读取轻量 usage 文档，不单独请求按需历史路由', async () => {
+    const { urls } = stubFetch([row()])
+    const mounted = await mount({})
+    expect(urls).toHaveLength(1)
+    expect(urls[0]).toContain(QODER_USAGE_PATH)
+    expect(urls[0]).toContain('detail=fast')
+    expect(urls.some(url => url.includes(QODER_CREDIT_USAGE_PATH))).toBe(false)
+    await mounted.unmount()
+  })
+
   it('快照命中缓存（不发请求）时，窗口边界仍依靠时钟重渲染翻面', async () => {
     // 21:59:30 —— 差 30 秒到 22:00。先挂一个实例把快照写进缓存。
     vi.setSystemTime(new Date('2026-10-21T13:59:30Z'))

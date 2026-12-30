@@ -72,6 +72,50 @@ describe('credit ledger sample arithmetic', () => {
     expect(ledger.buckets.find(bucket => bucket.accountId === 'b')?.samples).toBe(1)
   })
 
+  it('clears root lastError after a failed sample is followed by a successful read', () => {
+    let ledger = applyCreditLedgerSample(emptyCreditLedger(), sample(at(23, 10), { a: read(1000) }))
+    expect(ledger.lastError).toBeUndefined()
+
+    ledger = applyCreditLedgerSample(ledger, sample(at(23, 10, 1), {}, { failed: ['a'] }))
+    expect(ledger.accounts.a?.lastError).toBe('unknown')
+    expect(ledger.lastError).toBe('unknown')
+
+    ledger = applyCreditLedgerSample(ledger, sample(at(23, 10, 2), { a: read(990) }))
+    expect(ledger.accounts.a?.lastError).toBeUndefined()
+    expect(ledger.lastError).toBeUndefined()
+  })
+
+  it('derives root lastError from account states across partial and full recovery', () => {
+    let ledger = applyCreditLedgerSample(emptyCreditLedger(), sample(at(23, 10), { a: read(1000), b: read(500) }))
+    ledger = applyCreditLedgerSample(ledger, sample(at(23, 10, 1), { a: read(990) }, { failed: ['b'] }))
+    expect(ledger.accounts.a?.lastError).toBeUndefined()
+    expect(ledger.accounts.b?.lastError).toBe('unknown')
+    expect(ledger.lastError).toBe('unknown')
+
+    // Another successful sample for account a must not hide b's unresolved failure.
+    ledger = applyCreditLedgerSample(ledger, sample(at(23, 10, 2), { a: read(980) }))
+    expect(ledger.accounts.b?.lastError).toBe('unknown')
+    expect(ledger.lastError).toBe('unknown')
+
+    // All accounts failing keeps an explicit regional error.
+    ledger = applyCreditLedgerSample(ledger, sample(at(23, 10, 3), {}, { failed: ['a', 'b'] }))
+    expect(ledger.accounts.a?.lastError).toBe('unknown')
+    expect(ledger.accounts.b?.lastError).toBe('unknown')
+    expect(ledger.lastError).toBe('unknown')
+
+    // Partial recovery: a is healthy again, b is still failing.
+    ledger = applyCreditLedgerSample(ledger, sample(at(23, 10, 4), { a: read(970) }))
+    expect(ledger.accounts.a?.lastError).toBeUndefined()
+    expect(ledger.accounts.b?.lastError).toBe('unknown')
+    expect(ledger.lastError).toBe('unknown')
+
+    // Full recovery clears the regional error.
+    ledger = applyCreditLedgerSample(ledger, sample(at(23, 10, 5), { a: read(960), b: read(490) }))
+    expect(ledger.accounts.a?.lastError).toBeUndefined()
+    expect(ledger.accounts.b?.lastError).toBeUndefined()
+    expect(ledger.lastError).toBeUndefined()
+  })
+
   it('ignores duplicate and out-of-order samples', () => {
     const first = sample(at(23, 10), { a: read(1000) })
     let ledger = applyCreditLedgerSample(emptyCreditLedger(), first)

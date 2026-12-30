@@ -181,6 +181,57 @@ describe('display names', () => {
   })
 })
 
+describe('可信基准倍率契约（问题 09）', () => {
+  it('明确免费的模型无论原价缺失还是正数都固定为 0', () => {
+    const missing = parseUpstreamModel(rawModel({ is_free: true, price_factor: undefined }))
+    expect(missing.isFree).toBe(true)
+    expect(missing.priceFactor).toBe(0)
+    const positive = parseUpstreamModel(rawModel({ is_free: true, price_factor: 0.4 }))
+    expect(positive.isFree).toBe(true)
+    expect(positive.priceFactor).toBe(0)
+    const invalid = parseUpstreamModel(rawModel({ is_free: true, price_factor: Number.NaN }))
+    expect(invalid.priceFactor).toBe(0)
+  })
+
+  it('付费模型缺失或非法原始倍率保持未知 null，不默认成 1', () => {
+    for (const price of [undefined, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.1]) {
+      const info = parseUpstreamModel(rawModel({ is_free: false, price_factor: price as never }))
+      expect(info.priceFactor, `price_factor=${String(price)}`).toBeNull()
+      expect(info.isFree).toBe(false)
+    }
+  })
+
+  it('付费模型的有限非负原始倍率按原始精度保留（不因显示舍入改变）', () => {
+    expect(parseUpstreamModel(rawModel({ is_free: false, price_factor: 0.004 })).priceFactor).toBe(0.004)
+    const zero = parseUpstreamModel(rawModel({ is_free: false, price_factor: 0 }))
+    expect(zero.priceFactor).toBe(0)
+    expect(zero.isFree).toBe(false)
+  })
+
+  it('fallback 目录与实时目录使用同一套免费/未知/原始精度契约', () => {
+    const base = { key: 'x', displayName: 'X', isVl: false, isReasoning: false }
+    const free = fallbackModelInfo({ ...base, isFree: true, priceFactor: 0.4 } as never)
+    expect(free.isFree).toBe(true)
+    expect(free.priceFactor).toBe(0)
+    const unknown = fallbackModelInfo(base as never)
+    expect(unknown.priceFactor).toBeNull()
+    expect(unknown.isFree).toBe(false)
+    for (const priceFactor of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+      expect(fallbackModelInfo({ ...base, priceFactor } as never).priceFactor).toBeNull()
+    }
+    expect(fallbackModelInfo({ ...base, priceFactor: 0.004 } as never).priceFactor).toBe(0.004)
+    const m4 = fallbackModelInfo(QODER_FALLBACK_MODELS.find(m => m.key === 'mmodel_latest')!)
+    expect(m4.priceFactor).toBe(0.16)
+  })
+
+  it('未知倍率只在展示层回退 x1.00，不改变免费/付费语义', () => {
+    const unknown = { ...fallbackModelInfo(QODER_FALLBACK_MODELS[0]!), priceFactor: null }
+    expect(modelDisplayName(unknown, new Date())).toBe('Qwen3.8-Max · x1.00')
+    expect(modelDisplayName({ ...fallbackModelInfo(QODER_FALLBACK_MODELS[1]!), priceFactor: 0 })).toContain('x0.00')
+    expect(modelDisplayName({ ...fallbackModelInfo(QODER_FALLBACK_MODELS[0]!), priceFactor: 0.79 })).toBe('Qwen3.8-Max · x0.79')
+  })
+})
+
 describe('selection derivation', () => {
   it('initial check marks default and free models only', () => {
     const models = [
