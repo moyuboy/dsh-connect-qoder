@@ -48,6 +48,18 @@ export const QODER_USAGE_PATH = '/plugins/dsh-connect-qoder/usage'
 export const QODER_CREDIT_USAGE_PATH = '/plugins/dsh-connect-qoder/credit-history'
 
 /**
+ * Plugin-owned, read-only reply-credit lookup. The browser queries with the opaque
+ * request references embedded in an assistant message's usage; the Host
+ * resolves them against the conversation ledger and, for still-pending
+ * requests, performs one coalesced balance read for the serving account.
+ *
+ * Deliberately not region-scoped: refs are globally unique, and a message may
+ * have been produced by either provider regardless of the composer's current
+ * selection.
+ */
+export const QODER_ROUND_CREDITS_PATH = '/plugins/dsh-connect-qoder/round-credits'
+
+/**
  * Plugin-owned campaign feed endpoint for one region.
  *
  * Answers the card's activity area: the daily 100-Credits check-in row plus every
@@ -1376,6 +1388,13 @@ export interface QoderWebCreditUsage {
 export interface QoderWebCreditHistory {
   conversation: NonNullable<QoderWebCreditUsage['conversation']>
 }
+
+/** 一次模型请求在回复页脚中的当前积分状态。 */
+export type QoderRoundCreditView =
+  | { state: 'settled', credits: number }
+  | { state: 'pending' }
+  | { state: 'unmeasured' }
+  | { state: 'unknown' }
 
 /** The JSON document the plugin card renders. */
 export type QoderWebUsage =

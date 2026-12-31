@@ -24,6 +24,7 @@ import type { ReactElement } from 'react'
 import { QoderCard } from './QoderCard.tsx'
 import type { QoderCardInjected } from './QoderCard.tsx'
 import { ComposerCreditsGate } from './ComposerCreditsGate.tsx'
+import { QoderTurnCredits } from './TurnCredits.tsx'
 import { createQoderModelLabel, QODER_MODEL_LABEL_PRIORITY, QODER_MODEL_LABEL_PROVIDERS, QODER_MODEL_LABEL_SLOT } from './QoderModelLabel.tsx'
 import { declaredSlotKind, modelLabelSeats, registerModelLabelSeats } from './model-label-seat.ts'
 import type { QoderModelLabelSlots } from './QoderModelLabel.tsx'
@@ -269,6 +270,33 @@ export function apply(ctx: QoderClientContext): void {
     }
 
     /**
+     * 回复页脚（`conversation.chat.assistant-actions`）的按轮积分读数。
+     *
+     * 与 WorkBuddy 的 `registerTurnCredits` 同一槽位与同一读取路径；order 取
+     * 36（WorkBuddy 是 35），两家同时启用时顺序稳定、互不覆盖。
+     * 注册无条件，组件自己判断这条消息的 usage 里有没有 Qoder 的请求引用。
+     */
+    const registerTurnCredits = (): (() => void) | undefined => {
+      try {
+        return ctx.slots.inject('conversation.chat.assistant-actions' as never, () => (ctx.slots as unknown as {
+          register(
+            options: { name: string; id: string; order: number; locale: string; inject: () => { t: typeof t } },
+            component: unknown,
+          ): () => void
+        }).register({
+          name: 'conversation.chat.assistant-actions',
+          id: 'dsh-connect-qoder-turn-credits',
+          order: 36,
+          locale: namespace,
+          inject: () => ({ t }),
+        }, QoderTurnCredits))
+      } catch (error) {
+        console.error('[dsh-connect-qoder] turn credits slot failed to register (host provider unaffected):', error)
+        return undefined
+      }
+    }
+
+    /**
      * 把本插件贡献的所有槽位收口成一组注册，供 `rebindSlots` 统一 dispose/重建。
      * 参考：dingminhua/dsh-connect-workbuddy（MIT）的 `registerAllSlots` ——
      * settings 命名空间的绑定与槽位注册必须**一起**移动：晚到的 namespace 必须
@@ -353,6 +381,7 @@ export function apply(ctx: QoderClientContext): void {
       registerSection(),
       registerComposerCredits(),
       registerStatsCredits(),
+      registerTurnCredits(),
       registerModelLabel(),
       // `registerPanel()` 刻意**不在**这里：它是唯一一个「只在开关打开时才存在」
       // 的座位，因此由 {@link syncPanelRegistration} 单独持有。

@@ -202,28 +202,28 @@ function mount(served: string[] = ['dsh-connect-qoder']): { live: () => string[]
 describe('真实 apply()：侧边栏面板的注册是条件的', () => {
   it('默认（开关关闭）不注册侧边栏行，也不注册 main 页', () => {
     const { live } = mount()
-    // 五个常驻座位仍在册。
-    expect(live()).toHaveLength(5)
+    // 六个常驻座位仍在册（含回复页脚积分）。
+    expect(live()).toHaveLength(6)
     expect(live()).not.toContain(`sidebar.panellist#${QODER_SIDEBAR_PANEL_ID}`)
     expect(live()).not.toContain(`main#${QODER_SIDEBAR_PANEL_ID}`)
   })
 
   it('打开开关后行与页都出现，且 id 与 key 同值（否则点了没反应）', () => {
     const { live } = mount()
-    expect(live()).toHaveLength(5)
+    expect(live()).toHaveLength(6)
     setSidebarPanelWanted(true)
     expect(live()).toContain(`sidebar.panellist#${QODER_SIDEBAR_PANEL_ID}`)
     // 侧边栏按钮点下去选中的是「id 等于自己的 main 面板」：两者必须同值。
     expect(live()).toContain(`main#${QODER_SIDEBAR_PANEL_ID}`)
-    expect(live()).toHaveLength(7)
+    expect(live()).toHaveLength(8)
   })
 
   it('再关掉时两条注册都被撤回（而不是留下一个空白按钮）', () => {
     const { live } = mount()
     setSidebarPanelWanted(true)
-    expect(live()).toHaveLength(7)
+    expect(live()).toHaveLength(8)
     setSidebarPanelWanted(false)
-    expect(live()).toHaveLength(5)
+    expect(live()).toHaveLength(6)
     expect(live()).not.toContain(`sidebar.panellist#${QODER_SIDEBAR_PANEL_ID}`)
     expect(live()).not.toContain(`main#${QODER_SIDEBAR_PANEL_ID}`)
   })
@@ -235,7 +235,7 @@ describe('真实 apply()：侧边栏面板的注册是条件的', () => {
       setSidebarPanelWanted(false)
     }
     setSidebarPanelWanted(true)
-    expect(live()).toHaveLength(7)
+    expect(live()).toHaveLength(8)
   })
 })
 

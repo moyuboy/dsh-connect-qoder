@@ -203,6 +203,8 @@ export interface QoderShimOptions {
   onConversationRequest?: (report: {
     /** 本次 HTTP 请求的唯一标识；统计去重与 React key 都用它。 */
     requestId: string
+    /** 适配器写入的进程内回复引用；缺失表示外部直连或旧调用方。 */
+    ref?: string | undefined
     sessionId?: string | undefined
     accountId: string
     modelKey: string
@@ -592,6 +594,14 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
     const sessionId = (['session_id', 'x-session-affinity', 'x-client-request-id']
       .map(name => req.headers[name])
       .find(value => typeof value === 'string' && value !== '')) as string | undefined
+    /**
+     * 适配器为了把回复页脚关联回这条请求而写的进程内头。只接受受限字符，
+     * 与 sessionId 一样只在本机 shim 使用，不转发给上游。
+     */
+    const rawCreditRef = req.headers['x-dsh-qoder-credit-request']
+    const creditRef = typeof rawCreditRef === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(rawCreditRef)
+      ? rawCreditRef
+      : undefined
 
     if (messages.length === 0) {
       writeJson(res, 400, { error: { message: 'messages is required', code: 'invalid_request_error' } })
@@ -808,6 +818,7 @@ export function createQoderShim(options: QoderShimOptions): QoderShim {
         try {
           options.onConversationRequest?.({
             requestId,
+            ...(creditRef === undefined ? {} : { ref: creditRef }),
             ...(sessionId === undefined ? {} : { sessionId }),
             accountId: serving.accountId,
             modelKey: key,

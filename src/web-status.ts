@@ -33,6 +33,7 @@ import {
   QODER_MODELS_REFRESH_PATH,
   QODER_POOL_PATH,
   QODER_PROBE_PATH,
+  QODER_ROUND_CREDITS_PATH,
   QODER_SAVE_PATH,
   QODER_TRANSFER_PATH,
   QODER_USAGE_PATH,
@@ -65,6 +66,7 @@ import {
   type QoderWebPoolTestRow,
   type QoderWebProbeResult,
   type QoderWebRecovery,
+  type QoderRoundCreditView,
   type QoderTransferRecord,
 } from './status-paths.ts'
 import type { QoderCampaignFeed, QoderRegion } from './upstream.ts'
@@ -305,6 +307,11 @@ export interface QoderWebRouteDeps {
    * 输入框余额轮询与模型标签高频读取，不能每次重算 33 个窗口并携带历史明细。
    */
   creditHistory?(region: QoderRegion): QoderWebCreditHistory | undefined
+  /**
+   * 回复页脚按请求引用查询积分状态；对待结算引用，Host 会合流触发一次
+   * 余额读数后再作答。缺失时路由返回 503，旧宿主上的页脚静默降级。
+   */
+  roundCredits?(refs: readonly string[]): Promise<Record<string, QoderRoundCreditView>> | Record<string, QoderRoundCreditView>
   regionUsable?(region: QoderRegion, usable: boolean): void
   store(region: QoderRegion): QoderAccountDeps
   credentialSources(region: QoderRegion): { settingsPat?: string | undefined, envPat?: string | undefined }
@@ -494,6 +501,22 @@ function requiredRegion(res: ServerResponse, url: string): QoderRegion | undefin
   return region
 }
 
+/** Parse the comma-separated opaque reply refs; undefined means malformed/too many. */
+export function roundCreditRefsOf(url: string): string[] | undefined {
+  let params: URLSearchParams
+  try {
+    params = new URL(url, 'http://localhost').searchParams
+  } catch {
+    return undefined
+  }
+  const raw = params.get('refs')
+  if (raw === null || raw === '') return []
+  const refs = raw.split(',').map(ref => ref.trim()).filter(ref => ref !== '')
+  if (refs.length === 0 || refs.length > 64) return undefined
+  if (refs.some(ref => !/^[A-Za-z0-9_-]{1,128}$/.test(ref))) return undefined
+  return [...new Set(refs)]
+}
+
 /** Project one model into the card's web row. */
 export function webModelOf(m: QoderModelInfo): QoderWebModel {
   return {
@@ -638,6 +661,31 @@ export function registerQoderWebRoutes(ctx: Context, deps: QoderWebRouteDeps): Q
         return json(res, 503, { reason: 'credit-history-unavailable', error: 'credit history unavailable' })
       }
       return json(res, 200, history)
+    } catch (error: unknown) {
+      return json(res, 502, { error: safeMessage(error) })
+    }
+  })
+
+  // -------------------------------------------------------------------------
+  // GET /round-credits — resolve assistant-turn usage refs to ledger state.
+  // -------------------------------------------------------------------------
+  mount(QODER_ROUND_CREDITS_PATH, async (req, res) => {
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    const refs = roundCreditRefsOf(req.url ?? '')
+    if (refs === undefined) return json(res, 400, { error: 'invalid refs' })
+    if (refs.length === 0) return json(res, 400, { error: 'refs required' })
+    if (deps.roundCredits === undefined) {
+      return json(res, 503, { reason: 'round-credits-unavailable', error: 'round credits unavailable' })
+    }
+    try {
+      const resolved = await deps.roundCredits(refs)
+      // 只回传本次点名的引用，内部多算或旧缓存项不得混入浏览器响应。
+      const out: Record<string, QoderRoundCreditView> = {}
+      for (const ref of refs) {
+        const state = resolved[ref]
+        if (state !== undefined) out[ref] = state
+      }
+      return json(res, 200, { refs: out })
     } catch (error: unknown) {
       return json(res, 502, { error: safeMessage(error) })
     }

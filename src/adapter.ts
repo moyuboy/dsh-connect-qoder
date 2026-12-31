@@ -12,11 +12,13 @@
  * @module dsh-connect-qoder/adapter
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
 import { createProvider } from '@earendil-works/pi-ai'
 import type { Api, AuthContext, Context, CredentialStore, Message, Model, Provider, ProviderStreams } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import { resolveRetryPolicy, type RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
-import { ReasoningEffortId, type LlmModelInfo, type LlmResolvedModelInfo, type PreparedAdapterCall } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, type GenerateOptions, type LlmModelInfo, type LlmResolvedModelInfo, type PreparedAdapterCall, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -58,6 +60,67 @@ export const QODER_PROVIDER_DISPLAY_NAMES: Readonly<Record<QoderRegion, string>>
 
 /** Provider idle ceiling while one stream read is outstanding. */
 export const QODER_STREAM_IDLE_TIMEOUT_MS = 300_000
+
+/**
+ * 进程内关联头：适配器把本次模型请求的引用写给回环 shim，shim 再把它随
+ * onConversationRequest 报告回来。它只在本机发往 shim，不转发到 Qoder 上游。
+ */
+export const QODER_CREDIT_REQUEST_HEADER = 'x-dsh-qoder-credit-request'
+
+const creditRequestContext = new AsyncLocalStorage<{ ref: string }>()
+
+/**
+ * 每次请求生成新的稳定引用。头部在 pi-ai 真正调用底层 API 时读取，所以
+ * 必须在迭代器 next() 期间保持 AsyncLocalStorage 上下文（并发工具请求不会串号）。
+ */
+function withCreditHeader(api: ProviderStreams): ProviderStreams {
+  const withHeader = (model: Model<Api>): Model<Api> => {
+    const ref = creditRequestContext.getStore()?.ref
+    if (ref === undefined) return model
+    return {
+      ...model,
+      headers: {
+        ...model.headers,
+        [QODER_CREDIT_REQUEST_HEADER]: ref,
+      },
+    }
+  }
+  return {
+    ...api,
+    stream: (model, context, options) => api.stream(withHeader(model), context, options),
+    streamSimple: (model, context, options) => api.streamSimple(withHeader(model), context, options),
+  }
+}
+
+/** 把本轮请求引用写进宿主最终会持久化的 usage；金额由页脚按引用查询余额账本。 */
+function withTurnCreditFields(chunk: StreamChunk, ref: string): StreamChunk {
+  if (chunk.type !== 'usage') return chunk
+  const accountedUsage = {
+    ...chunk.usage,
+    qoderCredits: null,
+    qoderCreditRef: ref,
+  } as typeof chunk.usage
+  return { ...chunk, usage: accountedUsage }
+}
+
+function creditCapturedStream(open: () => AsyncIterable<StreamChunk>, ref: string): AsyncIterable<StreamChunk> {
+  const iterator = creditRequestContext.run({ ref }, () => open()[Symbol.asyncIterator]())
+  return (async function* (): AsyncIterableIterator<StreamChunk> {
+    let done = false
+    try {
+      for (;;) {
+        const next = await creditRequestContext.run({ ref }, () => iterator.next())
+        if (next.done === true) {
+          done = true
+          return
+        }
+        yield withTurnCreditFields(next.value, ref)
+      }
+    } finally {
+      if (!done) await creditRequestContext.run({ ref }, async () => { await iterator.return?.() })
+    }
+  })()
+}
 
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 
@@ -446,7 +509,21 @@ class DefaultEffortAdapter extends PiAiAdapter {
     return super.prepareCall(provider, model, signal).then(call => ({
       ...call,
       model: this.advertiseDefaultEffort(call.model),
+      stream: options => this.trackTurnCredits(options, () => call.stream(options)),
     }))
+  }
+
+  override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    return this.trackTurnCredits(options, () => super.stream(options))
+  }
+
+  /**
+   * 普通对话请求（有会话且不是辅助用途）才写回复引用。标题生成等辅助请求
+   * 即使有 sessionId 也不应挂到某个回复轮次上，保持 WorkBuddy 的同一判据。
+   */
+  private trackTurnCredits(options: GenerateOptions, open: () => AsyncIterable<StreamChunk>): AsyncIterable<StreamChunk> {
+    if (options.sessionId === undefined || options.purpose !== undefined) return open()
+    return creditCapturedStream(open, `qcr-${randomUUID()}`)
   }
 
   /**
@@ -662,7 +739,7 @@ export function createQoderAdapter(options: QoderAdapterOptions): QoderAdapter {
   const providerName = options.displayName ?? QODER_PROVIDER_DISPLAY_NAMES.cn
 
   const generation = options.piAiGeneration ?? piAiRuntimeInfo()?.generation ?? 'modern'
-  const api = withLegacyContext(openAICompletionsApi(), generation)
+  const api = withCreditHeader(withLegacyContext(openAICompletionsApi(), generation))
 
   const buildModels = (): Model<Api>[] => {
     const baseUrl = `${shim.baseUrl}/v1`

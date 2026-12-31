@@ -1299,6 +1299,25 @@ describe('onConversationRequest usage reporting', () => {
     await bad.text()
     expect(reports.length).toBe(1)
   })
+
+  it('reports the adapter credit reference only when the process-local header is valid', async () => {
+    const reports: Array<Record<string, unknown>> = []
+    const shim = await startShim({
+      onConversationRequest: r => { reports.push(r as unknown as Record<string, unknown>) },
+    })
+    const tagged = await chat(shim, {}, {
+      session_id: 'sess-xyz',
+      'x-dsh-qoder-credit-request': 'qcr-fixture-1',
+    })
+    expect(tagged.status).toBe(200)
+    await tagged.text()
+    expect(reports[0]).toMatchObject({ ref: 'qcr-fixture-1', sessionId: 'sess-xyz' })
+
+    const untagged = await chat(shim, {}, { 'x-dsh-qoder-credit-request': 'bad ref, please' })
+    expect(untagged.status).toBe(200)
+    await untagged.text()
+    expect(reports[1]).not.toHaveProperty('ref')
+  })
 })
 
 describe('有效输出契约（问题 02）：空流 / 仅角色帧 / 仅统计帧不算成功', () => {

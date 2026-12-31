@@ -17,7 +17,7 @@ import {
   type QoderConversationCreditStore,
   type QoderConversationCreditSummary,
 } from '../src/conversation-credit.ts'
-import { QODER_CREDIT_USAGE_PATH, QODER_USAGE_PATH, type QoderWebUsage } from '../src/status-paths.ts'
+import { QODER_CREDIT_USAGE_PATH, QODER_ROUND_CREDITS_PATH, QODER_USAGE_PATH, type QoderWebUsage } from '../src/status-paths.ts'
 
 interface CapturedRoute {
   path: string
@@ -199,15 +199,20 @@ let realFetch: typeof fetch | undefined
 interface HostHarness {
   routes: CapturedRoute[]
   up: (total: number) => void
+  usageReads: () => number
+  setUsageGate: (gate: Promise<void> | undefined) => void
   setTitle: (sessionId: string, title: string) => void
   titleLookups: () => number
   getUsage: (region?: string, detail?: string) => Promise<QoderWebUsage>
   getHistory: (region?: string) => Promise<Record<string, unknown>>
+  callRoute: (path: string, url: string) => Promise<{ status: number, body: unknown }>
 }
 
 async function mountHost(seed: QoderConversationCreditStore, initialTotal: number): Promise<HostHarness> {
   await writePoolDocument('cn', { conversationCredit: seed })
   let currentTotal = initialTotal
+  let usageReads = 0
+  let usageGate: Promise<void> | undefined
   const titles = new Map<string, string>([
     ['sess-alpha', '对话甲'],
     ['sess-beta', '对话乙'],
@@ -224,6 +229,8 @@ async function mountHost(seed: QoderConversationCreditStore, initialTotal: numbe
       })
     }
     if (url.includes('/sash/api/v2/me/usage')) {
+      usageReads += 1
+      if (usageGate !== undefined) await usageGate
       return jsonResponse({ userQuota: { total: currentTotal + 10, used: 10, remaining: currentTotal } })
     }
     if (url.includes('/algo/api/v2/model/list')) return jsonResponse(MODEL_LIST)
@@ -265,6 +272,8 @@ async function mountHost(seed: QoderConversationCreditStore, initialTotal: numbe
   return {
     routes,
     up: (total: number) => { currentTotal = total },
+    usageReads: () => usageReads,
+    setUsageGate: (gate: Promise<void> | undefined) => { usageGate = gate },
     setTitle: (sessionId: string, title: string) => { titles.set(sessionId, title) },
     titleLookups: () => lookups,
     getUsage: async (region = 'cn', detail) => {
@@ -278,6 +287,7 @@ async function mountHost(seed: QoderConversationCreditStore, initialTotal: numbe
       if (answer.status !== 200) throw new Error(`credit history route status ${answer.status}`)
       return answer.body as Record<string, unknown>
     },
+    callRoute: call,
   }
 }
 
@@ -357,5 +367,121 @@ describe('host credit history wiring', () => {
     const after = await host.getHistory('cn') as typeof before
     expect(after.conversation.byPeriod.today.unattributedSpent).toBeCloseTo(10, 6)
     expect(after.conversation.byPeriod.today.totalMeasuredSpent).toBeCloseTo(10, 6)
+  })
+
+  it('resolves a pending reply ref through one on-demand balance sample', async () => {
+    const now = Date.now()
+    const baselineAt = now - 60_000
+    // 上一轮测试也会写同一份池文档；给总账一个同样的基线，避免恢复时
+    // 用更晚的旧读数覆盖本用例的对话起点（那不是生产路径）。
+    await writePoolDocument('cn', {
+      creditLedger: {
+        version: 1,
+        startedAtMs: now - 120_000,
+        lastAttemptAtMs: baselineAt,
+        lastSuccessAtMs: baselineAt,
+        accounts: {
+          [ACCOUNT_ID]: {
+            baseline: { atMs: baselineAt, total: 100, expiringSoon: 0 },
+            lastAttemptAtMs: baselineAt,
+            lastSuccessAtMs: baselineAt,
+          },
+        },
+        buckets: [],
+      },
+    })
+    const eventAt = now + 500
+    const seed = emptyStore(now)
+    seed.startedAtMs = now - 120_000
+    seed.buckets = [{
+      dayStartMs: localDayStartMs(eventAt),
+      events: [{
+        id: 'evt-pending-reply',
+        ref: 'qcr-reply-1',
+        // 挂载期的自动 usage 采样发生在 now 附近；把待结算请求放在它之后，
+        // 这样本用例测到的是 /round-credits 自己触发的那一次补读。
+        atMs: eventAt,
+        sessionId: 'sess-alpha',
+        accountId: ACCOUNT_ID,
+        modelKey: 'qfmodel',
+        inputTokens: 1000,
+        outputTokens: 100,
+        priceFactor: 1,
+      }],
+    }]
+    const host = await mountHost(seed, 100)
+    await delay(Math.max(0, eventAt + 20 - Date.now()))
+    host.up(90)
+    const answer = await host.callRoute(
+      QODER_ROUND_CREDITS_PATH,
+      `${QODER_ROUND_CREDITS_PATH}?refs=qcr-reply-1,qcr-unknown`,
+    )
+    expect(answer.status).toBe(200)
+    expect(answer.body).toEqual({
+      refs: {
+        'qcr-reply-1': { state: 'settled', credits: 10 },
+        'qcr-unknown': { state: 'unknown' },
+      },
+    })
+  })
+
+  it('two chats finishing together coalesce the on-demand balance read and keep their refs separate', async () => {
+    const now = Date.now()
+    const baselineAt = now - 60_000
+    await writePoolDocument('cn', {
+      creditLedger: {
+        version: 1,
+        startedAtMs: now - 120_000,
+        lastAttemptAtMs: baselineAt,
+        lastSuccessAtMs: baselineAt,
+        accounts: {
+          [ACCOUNT_ID]: {
+            baseline: { atMs: baselineAt, total: 100, expiringSoon: 0 },
+            lastAttemptAtMs: baselineAt,
+            lastSuccessAtMs: baselineAt,
+          },
+        },
+        buckets: [],
+      },
+    })
+    const eventAt = now + 500
+    const seed = emptyStore(now)
+    seed.startedAtMs = now - 120_000
+    seed.buckets = [{
+      dayStartMs: localDayStartMs(eventAt),
+      events: [
+        {
+          id: 'evt-chat-a', ref: 'qcr-chat-a', atMs: eventAt, sessionId: 'sess-alpha',
+          accountId: ACCOUNT_ID, modelKey: 'qfmodel', inputTokens: 1000, outputTokens: 100, priceFactor: 1,
+        },
+        {
+          id: 'evt-chat-b', ref: 'qcr-chat-b', atMs: eventAt, sessionId: 'sess-beta',
+          accountId: ACCOUNT_ID, modelKey: 'qfmodel', inputTokens: 1000, outputTokens: 100, priceFactor: 1,
+        },
+      ],
+    }]
+    const host = await mountHost(seed, 100)
+    await delay(Math.max(0, eventAt + 20 - Date.now()))
+    host.up(90)
+
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    host.setUsageGate(gate)
+    const readsBefore = host.usageReads()
+    const first = host.callRoute(QODER_ROUND_CREDITS_PATH, `${QODER_ROUND_CREDITS_PATH}?refs=qcr-chat-a`)
+    const second = host.callRoute(QODER_ROUND_CREDITS_PATH, `${QODER_ROUND_CREDITS_PATH}?refs=qcr-chat-b`)
+    await delay(50)
+    // 两个页脚都在等同一个待结算账号时，只能发出一笔余额读数。
+    expect(host.usageReads()).toBe(readsBefore + 1)
+    release()
+    const [a, b] = await Promise.all([first, second])
+    host.setUsageGate(undefined)
+
+    expect(a.status).toBe(200)
+    expect(b.status).toBe(200)
+    // 同一窗口 10 积分按等权重分给两个会话，各自只看得见自己的引用。
+    expect(a.body).toEqual({ refs: { 'qcr-chat-a': { state: 'settled', credits: 5 } } })
+    expect(b.body).toEqual({ refs: { 'qcr-chat-b': { state: 'settled', credits: 5 } } })
+    expect(host.usageReads()).toBe(readsBefore + 1)
   })
 })

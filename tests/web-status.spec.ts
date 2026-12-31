@@ -26,6 +26,7 @@ import {
   QODER_MODELS_REFRESH_PATH,
   QODER_POOL_PATH,
   QODER_PROBE_PATH,
+  QODER_ROUND_CREDITS_PATH,
   QODER_SAVE_PATH,
   QODER_TRANSFER_PATH,
   QODER_USAGE_PATH,
@@ -247,6 +248,7 @@ describe('registerQoderWebRoutes registration', () => {
     expect(captured.map(entry => entry.path)).toEqual([
       QODER_USAGE_PATH,
       QODER_CREDIT_USAGE_PATH,
+      QODER_ROUND_CREDITS_PATH,
       QODER_ACCOUNT_CREDITS_PATH,
       QODER_CAMPAIGNS_PATH,
       QODER_MODELS_REFRESH_PATH,
@@ -575,6 +577,60 @@ describe('credit usage lightweight document and on-demand history route', () => 
     await handler(request('GET', undefined, `${QODER_CREDIT_USAGE_PATH}?region=cn`), second.res)
     expect(second.status()).toBe(502)
     expect(second.body()).toMatchObject({ error: 'history unavailable' })
+  })
+})
+
+describe('round-credits route', () => {
+  it('resolves the requested refs and strips anything not asked for', async () => {
+    const calls: string[][] = []
+    const captured = await mountRoutes(deps({
+      roundCredits: async (refs) => {
+        calls.push([...refs])
+        return {
+          'qcr-a': { state: 'settled', credits: 1.25 },
+          'qcr-b': { state: 'pending' },
+          'qcr-extra': { state: 'unmeasured' },
+        }
+      },
+    }))
+    const handler = findHandler(captured, QODER_ROUND_CREDITS_PATH)
+    const ok = response()
+    await handler(request('GET', undefined, `${QODER_ROUND_CREDITS_PATH}?refs=qcr-a,qcr-b,qcr-a`), ok.res)
+    expect(ok.status()).toBe(200)
+    expect(calls).toEqual([['qcr-a', 'qcr-b']])
+    expect(ok.body()).toEqual({
+      refs: {
+        'qcr-a': { state: 'settled', credits: 1.25 },
+        'qcr-b': { state: 'pending' },
+      },
+    })
+  })
+
+  it('validates method, origin, missing dep, malformed refs and count limit', async () => {
+    const captured = await mountRoutes(deps({
+      roundCredits: () => ({ 'qcr-a': { state: 'unmeasured' } }),
+    }))
+    const handler = findHandler(captured, QODER_ROUND_CREDITS_PATH)
+    const cases: Array<{ req: ReturnType<typeof request>, status: number }> = [
+      { req: request('POST', undefined, `${QODER_ROUND_CREDITS_PATH}?refs=qcr-a`), status: 405 },
+      { req: request('GET', 'https://evil.example', `${QODER_ROUND_CREDITS_PATH}?refs=qcr-a`), status: 403 },
+      { req: request('GET', undefined, QODER_ROUND_CREDITS_PATH), status: 400 },
+      { req: request('GET', undefined, `${QODER_ROUND_CREDITS_PATH}?refs=bad%20ref`), status: 400 },
+      { req: request('GET', undefined, `${QODER_ROUND_CREDITS_PATH}?refs=${Array.from({ length: 65 }, (_, i) => `qcr-${i}`).join(',')}`), status: 400 },
+    ]
+    for (const { req, status } of cases) {
+      const out = response()
+      await handler(req, out.res)
+      expect(out.status()).toBe(status)
+    }
+    const absent = await mountRoutes(deps())
+    const missing = response()
+    await findHandler(absent, QODER_ROUND_CREDITS_PATH)(
+      request('GET', undefined, `${QODER_ROUND_CREDITS_PATH}?refs=qcr-a`),
+      missing.res,
+    )
+    expect(missing.status()).toBe(503)
+    expect(missing.body()).toMatchObject({ reason: 'round-credits-unavailable' })
   })
 })
 

@@ -4,8 +4,10 @@ import {
   UNASSIGNED_SESSION_KEY,
   applyConversationBalanceSample,
   applyCreditStateBalanceSample,
+  conversationCreditRefStates,
   conversationKeyOf,
   emptyConversationCreditStore,
+  hasRecentPendingConversationEvent,
   hydrateCreditState,
   hydrateConversationCreditStore,
   normalizeConversationCreditStore,
@@ -479,6 +481,111 @@ describe('conversation credit allocation', () => {
       if (previous === undefined) delete process.env.TZ
       else process.env.TZ = previous
     }
+  })
+})
+
+describe('按回复请求引用查询积分状态', () => {
+  it('待结算引用带账号、余额样本关闭后给出分摊额，并通过写前校验保留引用', () => {
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, sampleTotal(100))
+    store = recordConversationRequestEvent(store, ev(BASE + MIN, 'session-a', { id: 'evt-ref-a', ref: 'qcr-ref-a' }))
+
+    expect(conversationCreditRefStates(store, ['qcr-ref-a', 'qcr-missing'])).toEqual(new Map([
+      ['qcr-ref-a', { state: 'pending', accountId: 'acct-a' }],
+    ]))
+    const pendingSave = validateConversationCreditStoreForWrite(store)
+    expect(pendingSave?.buckets[0]?.events[0]?.ref).toBe('qcr-ref-a')
+
+    const settledStore = applyConversationBalanceSample(store, BASE + 2 * MIN, sampleTotal(90))
+    expect(conversationCreditRefStates(settledStore, ['qcr-ref-a'])).toEqual(new Map([
+      ['qcr-ref-a', { state: 'settled', credits: 10 }],
+    ]))
+    const settledSave = validateConversationCreditStoreForWrite(settledStore)
+    expect(settledSave?.aggregates[0]?.recentTurns[0]?.ref).toBe('qcr-ref-a')
+    // 内部引用不进入面板 DTO。
+    const detail = summaryOf(settledStore).rows[0]?.turnsDetail[0]
+    expect(detail).toBeDefined()
+    expect(detail && 'ref' in detail).toBe(false)
+  })
+
+  it('未计量与零分摊是终态，且互不冒充免费', () => {
+    let unmeasured = emptyConversationCreditStore()
+    unmeasured = applyConversationBalanceSample(unmeasured, BASE, sampleTotal(100))
+    unmeasured = recordConversationRequestEvent(unmeasured, ev(BASE + MIN, 'session-a', {
+      id: 'evt-unmeasured', ref: 'qcr-unmeasured', priceFactor: null,
+    }))
+    unmeasured = applyConversationBalanceSample(unmeasured, BASE + 2 * MIN, sampleTotal(90))
+    expect(conversationCreditRefStates(unmeasured, ['qcr-unmeasured']).get('qcr-unmeasured'))
+      .toEqual({ state: 'unmeasured' })
+
+    let zero = emptyConversationCreditStore()
+    zero = applyConversationBalanceSample(zero, BASE, sampleTotal(100))
+    zero = recordConversationRequestEvent(zero, ev(BASE + MIN, 'session-a', { id: 'evt-zero', ref: 'qcr-zero' }))
+    zero = applyConversationBalanceSample(zero, BASE + 2 * MIN, sampleTotal(100))
+    expect(conversationCreditRefStates(zero, ['qcr-zero']).get('qcr-zero'))
+      .toEqual({ state: 'settled', credits: 0 })
+  })
+
+  it('损坏的引用不进入严格落盘快照', () => {
+    const store = emptyConversationCreditStore()
+    const raw = {
+      version: 2,
+      startedAtMs: BASE,
+      accounts: {},
+      buckets: [{
+        dayStartMs: localDayStartMs(BASE),
+        events: [{
+          id: 'evt-bad-ref',
+          ref: '',
+          atMs: BASE,
+          accountId: 'acct-a',
+          modelKey: 'model-x',
+          inputTokens: 1,
+          outputTokens: 1,
+          priceFactor: 1,
+        }],
+      }],
+      aggregates: [],
+      unattributed: [],
+    }
+    expect(validateConversationCreditStoreForWrite(raw)).toBeUndefined()
+    const lax = normalizeConversationCreditStore(raw)
+    expect(lax?.buckets[0]?.events[0]?.ref).toBeUndefined()
+    expect(store.buckets).toEqual([])
+  })
+
+  it('只对宽限期内刚完成的待结算事件延后按需零差额采样', () => {
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, sampleTotal(100))
+    store = recordConversationRequestEvent(store, ev(BASE + MIN, 'session-a', { id: 'evt-recent', ref: 'qcr-recent' }))
+    expect(hasRecentPendingConversationEvent(store, 'acct-a', BASE + MIN, 5_000)).toBe(true)
+    expect(hasRecentPendingConversationEvent(store, 'acct-a', BASE + MIN + 4_999, 5_000)).toBe(true)
+    expect(hasRecentPendingConversationEvent(store, 'acct-a', BASE + MIN + 5_000, 5_000)).toBe(false)
+    expect(hasRecentPendingConversationEvent(store, 'acct-b', BASE + MIN, 5_000)).toBe(false)
+    // 已结算后不再阻止读取；哪怕同一个余额值也能正常记成零分摊。
+    const settled = applyConversationBalanceSample(store, BASE + 2 * MIN, sampleTotal(100))
+    expect(hasRecentPendingConversationEvent(settled, 'acct-a', BASE + 2 * MIN, 5_000)).toBe(false)
+  })
+
+  it('多个会话共用账号的同一扣费窗口按各自请求权重分摊，引用互不串号', () => {
+    let store = emptyConversationCreditStore()
+    store = applyConversationBalanceSample(store, BASE, sampleTotal(100))
+    store = recordConversationRequestEvent(store, ev(BASE + MIN, 'session-a', {
+      id: 'evt-concurrent-a', ref: 'qcr-concurrent-a',
+      inputTokens: 1_000, outputTokens: 100,
+    }))
+    store = recordConversationRequestEvent(store, ev(BASE + 2 * MIN, 'session-b', {
+      id: 'evt-concurrent-b', ref: 'qcr-concurrent-b',
+      inputTokens: 2_000, outputTokens: 100,
+    }))
+    const settled = applyConversationBalanceSample(store, BASE + 3 * MIN, sampleTotal(68))
+    // 权重 1100 : 2100，真实扣减 32；两次请求各拿 11 / 21。
+    expect(conversationCreditRefStates(settled, ['qcr-concurrent-a', 'qcr-concurrent-b'])).toEqual(new Map([
+      ['qcr-concurrent-a', { state: 'settled', credits: 11 }],
+      ['qcr-concurrent-b', { state: 'settled', credits: 21 }],
+    ]))
+    expect(summaryOf(settled).rows.map(row => row.sessionId).sort()).toEqual(['session-a', 'session-b'])
+    expect(summaryOf(settled).pendingTurns).toBe(0)
   })
 })
 

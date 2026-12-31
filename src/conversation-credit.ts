@@ -56,6 +56,11 @@ export const UNASSIGNED_SESSION_KEY = '__unassigned__'
 export interface QoderConversationRequestEvent {
   /** 每次 HTTP 请求唯一的 id（shim 的 `requestId`），也是去重与 React key。 */
   id: string
+  /**
+   * 适配器为一次对话请求生成的稳定引用；只用于把回复页脚关联回这条事件。
+   * 旧数据与外部直连请求没有该字段，不影响按会话统计。
+   */
+  ref?: string | undefined
   /** 请求完成时刻（epoch ms）。 */
   atMs: number
   /** DSH 会话 id（来自 session-affinity 请求头）；缺省归到未分组桶。 */
@@ -80,6 +85,8 @@ export interface QoderConversationRequestEvent {
 
 export interface QoderConversationTurnStat {
   key: string
+  /** 请求引用（仅内部查询用，面板 DTO 不暴露）。 */
+  ref?: string
   atMs: number
   accountId: string
   modelKey: string
@@ -93,6 +100,12 @@ export interface QoderConversationTurnStat {
   /** true 表示窗口已关闭，但余额变化/倍率不足以计量；不是“免费”。 */
   unmeasured?: true
 }
+
+/** 单次模型请求在余额账本中的当前状态。 */
+export type QoderConversationRefState =
+  | { state: 'pending', accountId: string }
+  | { state: 'settled', credits: number }
+  | { state: 'unmeasured' }
 
 export interface QoderConversationStat {
   sessionId: string
@@ -279,6 +292,9 @@ function cleanEvent(raw: unknown, strict: boolean, version: 1 | 2, fallbackId: s
   if (raw['sessionId'] !== undefined && (typeof raw['sessionId'] !== 'string' || raw['sessionId'] === '')) {
     if (strict) return undefined
   }
+  if (raw['ref'] !== undefined && (typeof raw['ref'] !== 'string' || raw['ref'] === '' || raw['ref'].length > 128)) {
+    if (strict) return undefined
+  }
   const price = raw['priceFactor']
   let normalizedPrice: number | null
   if (price === null || price === undefined) {
@@ -318,6 +334,8 @@ function cleanEvent(raw: unknown, strict: boolean, version: 1 | 2, fallbackId: s
   if (cached === undefined) delete out['cachedTokens']
   else out['cachedTokens'] = cached
   if (raw['sessionId'] === undefined || typeof raw['sessionId'] !== 'string' || raw['sessionId'] === '') delete out['sessionId']
+  if (typeof raw['ref'] === 'string' && raw['ref'] !== '' && raw['ref'].length <= 128) out['ref'] = raw['ref']
+  else delete out['ref']
   if (typeof raw['probe'] === 'boolean') out['probe'] = raw['probe']
   else delete out['probe']
   return out as unknown as QoderConversationRequestEvent
@@ -359,6 +377,7 @@ function cleanTurn(raw: unknown, strict: boolean): QoderConversationTurnStat | u
   }
   if (cached === undefined) delete out['cachedTokens']
   else out['cachedTokens'] = cached
+  if (typeof raw['ref'] !== 'string' || raw['ref'] === '' || raw['ref'].length > 128) delete out['ref']
   if (raw['pending'] !== true) delete out['pending']
   if (raw['unmeasured'] !== true) delete out['unmeasured']
   return out as unknown as QoderConversationTurnStat
@@ -708,6 +727,7 @@ function turnForEvent(
 ): QoderConversationTurnStat {
   return {
     key: event.id,
+    ...(event.ref === undefined ? {} : { ref: event.ref }),
     atMs: event.atMs,
     accountId: event.accountId,
     modelKey: event.modelKey,
@@ -719,6 +739,58 @@ function turnForEvent(
     ...(flags.pending === true ? { pending: true } : {}),
     ...(flags.unmeasured === true ? { unmeasured: true } : {}),
   }
+}
+
+/**
+ * 按适配器引用查询请求状态：待结算事件在 buckets，已结算/未计量事件在
+ * aggregates.recentTurns。只扫描本次请求点名的引用；未知引用不出现在结果中，
+ * 由调用方区分“记录已过期/不存在”与“仍在账本里”。
+ */
+export function conversationCreditRefStates(
+  store: QoderConversationCreditStore,
+  refs: readonly string[],
+): Map<string, QoderConversationRefState> {
+  const wanted = new Set(refs)
+  const out = new Map<string, QoderConversationRefState>()
+  if (wanted.size === 0) return out
+  for (const bucket of store.buckets) {
+    for (const event of bucket.events) {
+      if (event.ref === undefined || !wanted.has(event.ref)) continue
+      out.set(event.ref, { state: 'pending', accountId: event.accountId })
+    }
+  }
+  for (const agg of store.aggregates) {
+    for (const turn of agg.recentTurns) {
+      if (turn.ref === undefined || !wanted.has(turn.ref)) continue
+      if (turn.unmeasured === true) out.set(turn.ref, { state: 'unmeasured' })
+      else out.set(turn.ref, { state: 'settled', credits: turn.estimatedCredits })
+    }
+  }
+  return out
+}
+
+/**
+ * 某个账号在 `atMs` 之前 `graceMs` 内是否还有待结算请求。
+ *
+ * 回复页脚按需触发余额采样时，上游若还在异步落账，立刻读到「余额未变」
+ * 会把这一轮错误地永久记成 0，并把稍后到达的扣减摊给下一轮。WorkBuddy 面对
+ * 同类问题会 await 上游的结算 promise；Qoder 没有这个字段，所以页脚采样对
+ * 刚完成请求后的零差额保持克制，交给后续有限重试再确认；正差额仍立即结算。
+ */
+export function hasRecentPendingConversationEvent(
+  store: QoderConversationCreditStore,
+  accountId: string,
+  atMs: number,
+  graceMs: number,
+): boolean {
+  for (const bucket of store.buckets) {
+    for (const event of bucket.events) {
+      if (event.accountId !== accountId) continue
+      const age = atMs - event.atMs
+      if (age >= 0 && age < graceMs) return true
+    }
+  }
+  return false
 }
 
 function emptyAggregateForEvent(event: QoderConversationRequestEvent): QoderConversationBucketAggregate {

@@ -49,11 +49,14 @@ import {
 } from './credit-ledger.ts'
 import {
   applyCreditStateBalanceSample,
+  conversationCreditRefStates,
   createConversationCreditReportCache,
   emptyConversationCreditStore,
+  hasRecentPendingConversationEvent,
   hydrateCreditState,
   recordConversationRequestEvent,
   type QoderConversationCreditStore,
+  type QoderConversationRefState,
   type QoderCreditState,
   type QoderCreditStateOperation,
 } from './conversation-credit.ts'
@@ -82,6 +85,7 @@ import {
   type QoderWebPoolCheckinRow,
   type QoderWebCredits,
   type QoderWebCreditHistory,
+  type QoderRoundCreditView,
   type QoderWebAccountCredit,
   type QoderWebDedicatedPackage,
   type QoderWebRecovery,
@@ -1508,6 +1512,9 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
   const creditWriteChains: Partial<Record<QoderRegion, Promise<void>>> = {}
   const creditHydrated: Partial<Record<QoderRegion, boolean>> = {}
   const creditQueues: Partial<Record<QoderRegion, QoderCreditStateOperation[]>> = {}
+  /** 回复页脚按需触发的逐账号余额读数：同账号并发合流，短时间内不重复打上游。 */
+  const conversationCreditSampleInflight = new Map<string, Promise<void>>()
+  const conversationCreditSampleAttemptAt = new Map<string, number>()
   const activeProbeCount: Partial<Record<QoderRegion, number>> = {}
   const lastProbeAtMs: Partial<Record<QoderRegion, number>> = {}
 
@@ -1645,6 +1652,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
     region: QoderRegion,
     event: {
       requestId: string
+      ref?: string | undefined
       sessionId?: string | undefined
       accountId: string
       modelKey: string
@@ -1695,6 +1703,87 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       store: conversationCreditStores[region] ?? emptyConversationCreditStore(),
       titleOf: sessionTitleOfSessionKey,
     })
+  }
+
+  /**
+   * 回复页脚只查它点名的请求引用。两本区域账本都可能是它的来源，而且
+   * aggregates.recentTurns 已经带了结算状态；引用全局唯一，因此不要求浏览器
+   * 猜当前对话用哪个 provider。
+   */
+  function conversationCreditLookupOf(refs: readonly string[]): Map<string, QoderConversationRefState & { region: QoderRegion }> {
+    const out = new Map<string, QoderConversationRefState & { region: QoderRegion }>()
+    const rank = (state: QoderConversationRefState): number => state.state === 'settled' ? 2 : state.state === 'unmeasured' ? 1 : 0
+    for (const region of QODER_REGIONS) {
+      const store = conversationCreditStores[region]
+      if (store === undefined) continue
+      for (const [ref, state] of conversationCreditRefStates(store, refs)) {
+        const existing = out.get(ref)
+        if (existing === undefined || rank(state) > rank(existing)) out.set(ref, { ...state, region })
+      }
+    }
+    return out
+  }
+
+  /**
+   * 为一条待结算的回复请求补一次真实余额读数。它不改变现有余额差分口径，
+   * 只是把「下一拍」提前到页脚需要时；同账号并发请求共享同一次读取。
+   */
+  async function sampleConversationCreditAccount(region: QoderRegion, accountId: string): Promise<void> {
+    const key = `${region}\u0000${accountId}`
+    const running = conversationCreditSampleInflight.get(key)
+    if (running !== undefined) return running
+    const now = Date.now()
+    if (now - (conversationCreditSampleAttemptAt.get(key) ?? 0) < 1500) return
+    conversationCreditSampleAttemptAt.set(key, now)
+    const promise = (async (): Promise<void> => {
+      const credit = await stacks[region].store.credentialFor(accountId, sourcesOf(region)).catch(() => undefined)
+      if (credit === undefined) return
+      const usage = await stacks[region].upstream.fetchUsage(credit.pat).catch(() => undefined)
+      if (usage === undefined) return
+      const atMs = Date.now()
+      const view = poolCreditsViewOf(region, accountId, usage, atMs)
+      const conversation = conversationCreditStores[region]
+      const baselineTotal = conversation?.accounts[accountId]?.lastBalanceTotal
+      if (conversation !== undefined && baselineTotal !== undefined
+        && Math.abs(view.total - baselineTotal) < 1e-9
+        && hasRecentPendingConversationEvent(conversation, accountId, atMs, 5_000)) {
+        // 刚完成的请求可能还没在上游落账；不把暂时的“余额没变”当成免费。
+        return
+      }
+      recordCreditLedgerSample(region, atMs, [accountId], new Map([[accountId, view]]))
+    })().finally(() => {
+      if (conversationCreditSampleInflight.get(key) === promise) conversationCreditSampleInflight.delete(key)
+    })
+    conversationCreditSampleInflight.set(key, promise)
+    return promise
+  }
+
+  /**
+   * GET /round-credits 的 Host 实现：查询引用 → 对仍待结算的账号触发一次
+   * 合流余额读数 → 再查询。账本还没恢复完时把未知引用答成 pending，让页脚
+   * 的有限重试自然恢复，而不是把历史消息永久判成未计量。
+   */
+  async function roundCreditsOf(refs: readonly string[]): Promise<Record<string, QoderRoundCreditView>> {
+    const requested = [...new Set(refs)]
+    let found = conversationCreditLookupOf(requested)
+    const jobs: Array<Promise<void>> = []
+    for (const state of found.values()) {
+      if (state.state === 'pending') jobs.push(sampleConversationCreditAccount(state.region, state.accountId))
+    }
+    if (jobs.length > 0) {
+      await Promise.all(jobs)
+      found = conversationCreditLookupOf(requested)
+    }
+    const hydrating = QODER_REGIONS.some(region => creditHydrated[region] !== true)
+    const out: Record<string, QoderRoundCreditView> = {}
+    for (const ref of requested) {
+      const state = found.get(ref)
+      if (state === undefined) out[ref] = hydrating ? { state: 'pending' } : { state: 'unknown' }
+      else if (state.state === 'settled') out[ref] = { state: 'settled', credits: state.credits }
+      else if (state.state === 'unmeasured') out[ref] = { state: 'unmeasured' }
+      else out[ref] = { state: 'pending' }
+    }
+    return out
   }
 
   /** The numeric ranking/ledger shape of one fresh usage reading. */
@@ -3291,6 +3380,7 @@ function displayModels(region: QoderRegion): readonly QoderModelInfo[] {
       creditHistory: region => ({
         conversation: conversationCreditWebSummaryOf(region),
       }),
+      roundCredits: refs => roundCreditsOf(refs),
       regionUsable: (region, usable) => {
         if (!usable) log(`region ${region} is signed out`)
       },
